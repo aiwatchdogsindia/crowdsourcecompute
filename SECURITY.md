@@ -15,7 +15,7 @@ For the full protocol threat model and mandatory defenses, see [`spec/SECURITY.m
 **Do not open a public GitHub issue for unpatched security vulnerabilities** (especially prompt-injection escapes, sandbox escapes, authentication bypasses, or supply-chain/SHA-256 verification flaws).
 
 Instead:
-1. Open a private security advisory under **Security -> Advisories -> Report a vulnerability** on `https://github.com/piyushbodaa/crowdsourcecompute/security/advisories/new`.
+1. Open a private security advisory under **Security -> Advisories -> Report a vulnerability** on `https://github.com/aiwatchdogsindia/crowdsourcecompute/security/advisories/new`.
 2. Include reproduction steps, affected component (Hub, Worker CLI, Verifier, or Spec), and impact assessment.
 
 We aim to acknowledge reports within 48 hours and publish fixes with clear advisories.

@@ -4,7 +4,7 @@
 #   curl -fsSL https://crowdsourcecompute.com/install.sh | sh
 set -eu
 
-REPO="${CSC_REPO:-piyushbodaa/crowdsourcecompute}"
+REPO="${CSC_REPO:-aiwatchdogsindia/crowdsourcecompute}"
 VERSION="${CSC_VERSION:-latest}"
 BIN_DIR="${CSC_BIN_DIR:-$HOME/.local/bin}"
 

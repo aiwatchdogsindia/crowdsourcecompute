@@ -1,7 +1,7 @@
 # CrowdsourceCompute Protocol (`crowdsourcecompute/1.0`)
 
-[![CI](https://github.com/piyushbodaa/crowdsourcecompute/actions/workflows/ci.yml/badge.svg)](https://github.com/piyushbodaa/crowdsourcecompute/actions/workflows/ci.yml)
-[![Release](https://github.com/piyushbodaa/crowdsourcecompute/actions/workflows/release.yml/badge.svg)](https://github.com/piyushbodaa/crowdsourcecompute/releases)
+[![CI](https://github.com/aiwatchdogsindia/crowdsourcecompute/actions/workflows/ci.yml/badge.svg)](https://github.com/aiwatchdogsindia/crowdsourcecompute/actions/workflows/ci.yml)
+[![Release](https://github.com/aiwatchdogsindia/crowdsourcecompute/actions/workflows/release.yml/badge.svg)](https://github.com/aiwatchdogsindia/crowdsourcecompute/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Protocol: v1.0](https://img.shields.io/badge/Protocol-crowdsourcecompute%2F1.0-brightgreen.svg)](spec/SPEC.md)
 
@@ -38,12 +38,12 @@ Download the pre-built SHA-256-verified standalone binary:
 
 ```sh
 # Linux (100% static musl — works on Alpine, Debian, Ubuntu, Arch, containers) & macOS:
-curl -fsSL https://raw.githubusercontent.com/piyushbodaa/crowdsourcecompute/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows PowerShell:
-irm https://raw.githubusercontent.com/piyushbodaa/crowdsourcecompute/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.ps1 | iex
 ```
 
 Or simply paste one line into your AI coding agent:

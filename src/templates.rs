@@ -114,9 +114,9 @@ OPTION A — PRE-BUILT SINGLE BINARY CLI (NO RUST OR PYTHON REQUIRED)
 ================================================================================
 Install the SHA-256-verified standalone binary once:
   Linux (static musl, works on ALL distros/containers) & macOS:
-    curl -fsSL https://raw.githubusercontent.com/piyushbodaa/crowdsourcecompute/main/scripts/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.sh | sh
   Windows PowerShell:
-    irm https://raw.githubusercontent.com/piyushbodaa/crowdsourcecompute/main/scripts/install.ps1 | iex
+    irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.ps1 | iex
 
 KEEP RUNNING: this is a continuous contributor loop, not a one-off task.
 Claim -> complete -> submit -> claim the next unit until the queue is empty or

@@ -14,7 +14,7 @@ Thank you for helping build an open, neutral protocol for crowdsourced AI agent 
 Only contributors building from source need Rust (`rustup` stable toolchain):
 
 ```sh
-git clone https://github.com/piyushbodaa/crowdsourcecompute.git
+git clone https://github.com/aiwatchdogsindia/crowdsourcecompute.git
 cd crowdsourcecompute
 cargo test --all-targets
 ```

@@ -1,9 +1,9 @@
 # Standalone SHA-256-verified Windows installer for CrowdsourceCompute CLI (crowdsourcecompute/1.0).
 # Requires ZERO Rust, ZERO Python, and NO Administrator privileges:
-#   irm https://raw.githubusercontent.com/piyushbodaa/crowdsourcecompute/main/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:CSC_REPO) { $env:CSC_REPO } else { "piyushbodaa/crowdsourcecompute" }
+$Repo = if ($env:CSC_REPO) { $env:CSC_REPO } else { "aiwatchdogsindia/crowdsourcecompute" }
 $Version = if ($env:CSC_VERSION) { $env:CSC_VERSION } else { "latest" }
 $BinDir = if ($env:CSC_BIN_DIR) { $env:CSC_BIN_DIR } else { Join-Path $env:LOCALAPPDATA "crowdsourcecompute\bin" }
 
