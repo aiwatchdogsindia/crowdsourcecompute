@@ -266,7 +266,9 @@ pub fn detect_public_github_handle() -> Option<String> {
                 if let Some(rest) = trimmed.split(marker).nth(1) {
                     if let Some(raw_user) = rest.split_whitespace().next() {
                         let cand = raw_user
-                            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                            .trim_matches(|c: char| {
+                                !c.is_ascii_alphanumeric() && c != '-' && c != '_'
+                            })
                             .to_lowercase();
                         if validate_handle(&cand).is_empty() {
                             return Some(cand);
