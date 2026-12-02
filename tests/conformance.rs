@@ -1823,8 +1823,15 @@ async fn test_mcp_streamable_http_markdown_pages_security_headers_and_domain_neu
         .unwrap()
         .contains("oss-bug-sweep"));
 
-    // Automated domain-neutrality guard: core runtime, specs, schemas & scripts MUST NOT contain
-    // political or single-application domain prompt injections!
+    // Automated domain-neutrality & security guard: core runtime, specs, schemas & scripts
+    // MUST NOT contain political/single-application domain prompt injections or `gh api` calls.
+    assert!(crowdsourcecompute::models::is_safe_fetch_url("https://example.org/file.json"));
+    assert!(crowdsourcecompute::models::is_safe_fetch_url("http://127.0.0.1:8000/test"));
+    assert!(crowdsourcecompute::models::is_safe_fetch_url("http://localhost:8787/test"));
+    assert!(!crowdsourcecompute::models::is_safe_fetch_url("http://localhost.evil.com/pwn"));
+    assert!(!crowdsourcecompute::models::is_safe_fetch_url("http://127.0.0.1.nip.io/pwn"));
+    assert!(!crowdsourcecompute::models::is_safe_fetch_url("http://example.org/plain"));
+
     let forbidden_domain_terms = [
         "aiwatchdogs.in",
         "aadhaar",
@@ -1836,6 +1843,7 @@ async fn test_mcp_streamable_http_markdown_pages_security_headers_and_domain_neu
         "sansad.in",
         "india_pan",
         "india_aadhaar",
+        "gh api",
     ];
     for subdir in ["src", "schemas", "scripts"] {
         let dir = repo_root().join(subdir);

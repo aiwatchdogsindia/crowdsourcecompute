@@ -437,7 +437,7 @@ pub fn validate_discovery_artifact(submission: &SubmitRequest) -> Vec<String> {
             violations.push(format!("sources[{idx}].name is required"));
         }
         let url = src.get("url").and_then(|v| v.as_str()).unwrap_or("");
-        if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1")) {
+        if !crate::models::is_safe_fetch_url(url) {
             violations.push(format!("sources[{idx}].url must be an https:// URL"));
         }
         let sha = src.get("sha256").and_then(|v| v.as_str()).unwrap_or("");

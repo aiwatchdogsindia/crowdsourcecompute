@@ -634,6 +634,23 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Returns `true` only for `https://` URLs with a valid host or `http://` targeting exact loopback
+/// (`127.0.0.1`, `localhost`, `::1`). Rejects prefix-spoofed hosts like `http://localhost.evil.com`.
+pub fn is_safe_fetch_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_low = host.trim_matches(['[', ']']).to_lowercase();
+    match parsed.scheme() {
+        "https" => !host_low.is_empty(),
+        "http" => matches!(host_low.as_str(), "127.0.0.1" | "localhost" | "::1"),
+        _ => false,
+    }
+}
+
 pub fn canonical_json_bytes(val: &Value) -> Vec<u8> {
     fn canonicalize(v: &Value) -> Value {
         match v {

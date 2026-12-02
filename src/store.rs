@@ -1423,9 +1423,7 @@ impl Store {
         req: VerifyHandleRequest,
     ) -> Result<Value, DeskError> {
         let proof_url = req.proof_url.trim().to_string();
-        if !proof_url.is_empty()
-            && !(proof_url.starts_with("https://") || proof_url.starts_with("http://127.0.0.1"))
-        {
+        if !proof_url.is_empty() && !crate::models::is_safe_fetch_url(&proof_url) {
             return Err(DeskError::new(
                 422,
                 "invalid_proof_url",

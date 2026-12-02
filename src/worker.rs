@@ -2,9 +2,10 @@
 //! AI-agent bundle materializer, Git Trust-Anchor STOP Checker & cross-platform Runner.
 
 use crate::models::{
-    normalize_harness, normalize_model, sanitize_terminal_text, sha256_hex, validate_handle,
-    BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest, RegisterRequest,
-    ReleaseRequest, SubmitRequest, TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
+    is_safe_fetch_url, normalize_harness, normalize_model, sanitize_terminal_text, sha256_hex,
+    validate_handle, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
+    RegisterRequest, ReleaseRequest, SubmitRequest, TrustAnchor, UnitInput, UsageReportRequest,
+    VerifyHandleRequest,
 };
 use crate::PROTOCOL_VERSION;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -249,15 +250,29 @@ pub fn detect_public_github_handle() -> Option<String> {
             }
         }
     }
-    // 2. `gh api user --jq .login` (only if gh is already authenticated; reads no token files)
+    // 2. `gh auth status` (read-only status output — never calls network APIs or reads token files)
     if let Ok(out) = std::process::Command::new("gh")
-        .args(["api", "user", "--jq", ".login"])
+        .args(["auth", "status"])
         .output()
     {
-        if out.status.success() {
-            let cand = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-            if validate_handle(&cand).is_empty() {
-                return Some(cand);
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for line in combined.lines() {
+            let trimmed = line.trim();
+            for marker in ["account ", "Logged in to github.com as "] {
+                if let Some(rest) = trimmed.split(marker).nth(1) {
+                    if let Some(raw_user) = rest.split_whitespace().next() {
+                        let cand = raw_user
+                            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                            .to_lowercase();
+                        if validate_handle(&cand).is_empty() {
+                            return Some(cand);
+                        }
+                    }
+                }
             }
         }
     }
@@ -504,10 +519,7 @@ pub async fn fetch_and_verify_inputs(
         let bytes = if let Some(ref txt) = inp.inline_text {
             txt.as_bytes().to_vec()
         } else if let Some(ref url) = inp.url {
-            if !(url.starts_with("https://")
-                || url.starts_with("http://127.0.0.1")
-                || url.starts_with("http://localhost"))
-            {
+            if !is_safe_fetch_url(url) {
                 return Err(WorkerError::Integrity(InputIntegrityError(format!(
                     "Refusing insecure input URL '{url}'"
                 ))));

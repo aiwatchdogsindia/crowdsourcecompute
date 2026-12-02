@@ -791,7 +791,7 @@ pub async fn run() -> Result<u8, String> {
             }
         }
         Commands::Fingerprint { target } => {
-            if target.starts_with("https://") || target.starts_with("http://127.0.0.1") {
+            if crate::models::is_safe_fetch_url(&target) {
                 let bytes = reqwest::Client::new()
                     .get(&target)
                     .send()
