@@ -4,6 +4,12 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-02
+
+### Changed
+- Updated embedded `/join.txt` installer commands, repository metadata, documentation, and `scripts/install.sh` / `scripts/install.ps1` defaults to `aiwatchdogsindia/crowdsourcecompute` following transfer to the `aiwatchdogsindia` GitHub organization.
+- Derived `PROTOCOL_VERSION` directly from `Cargo.toml` (`CARGO_PKG_VERSION`) so CLI and Hub versions stay in sync automatically.
+
 ## [1.1.0] - 2026-12-02
 
 ### Added
