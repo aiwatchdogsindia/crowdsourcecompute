@@ -51,10 +51,22 @@ pub const RELEASE_REASONS: &[&str] = &[
     "source_unavailable",
     "source_integrity_failed",
     "content_not_found",
+    "policy_blocked",
+    "ruleset_mismatch",
     "statement_seems_false",
     "exhausted",
     "reduced",
     "other",
+];
+
+/// Worker-deterministic skip reasons: releasing with one of these permanently excludes
+/// the releasing agent from re-claiming the same unit while keeping it open for peers.
+pub const PERMANENT_SKIP_RELEASE_REASONS: &[&str] = &[
+    "source_unavailable",
+    "source_integrity_failed",
+    "content_not_found",
+    "policy_blocked",
+    "ruleset_mismatch",
 ];
 
 pub const VERIFICATION_PROFILES: &[&str] = &[
@@ -490,6 +502,8 @@ pub struct AgentRecord {
     pub harness: String,
     pub model: String,
     pub last_forecast_at: Option<String>,
+    #[serde(default)]
+    pub ip_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +512,10 @@ pub struct Participant {
     pub handle: String,
     pub harness: String,
     pub model: String,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub ip_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -518,6 +536,10 @@ pub struct ClaimRequest {
     pub prefer_verify: bool,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub engine_versions: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -702,24 +724,118 @@ pub fn validate_handle(handle: &str) -> Vec<String> {
     violations
 }
 
+/// Salted keyed SHA-256 digest of a client network address (never stores raw IP addresses).
+pub fn compute_salted_ip_hash(client_ip: &str, secret: &str) -> String {
+    let ip = client_ip.trim();
+    if ip.is_empty() {
+        return String::new();
+    }
+    let key = if secret.trim().is_empty() {
+        "crowdsourcecompute-ip-salt-v1"
+    } else {
+        secret.trim()
+    };
+    sha256_hex(format!("{key}:{ip}").as_bytes())
+}
+
+const PLACEHOLDER_AGENT_VALUES: &[&str] = &[
+    "your product name",
+    "product name",
+    "your agent",
+    "your coding agent",
+    "your harness",
+    "coding agent",
+    "agent",
+    "agent name",
+    "your model",
+    "model",
+    "model name",
+    "your model name",
+    "coding agent model",
+    "placeholder",
+    "todo",
+    "unknown",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "auto",
+    "rule-engine",
+    "rule engine",
+];
+
+/// Normalize common AI coding-agent harness spellings to canonical product names;
+/// returns an empty string for placeholders so peer diversity cannot be poisoned.
+pub fn normalize_harness(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>')) {
+        return String::new();
+    }
+    let unwrapped = trimmed.trim_matches(|c| matches!(c, '<' | '>' | '[' | ']' | '{' | '}'));
+    let key = unwrapped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if key.is_empty() || PLACEHOLDER_AGENT_VALUES.contains(&key.as_str()) {
+        return String::new();
+    }
+    let canonical = match key.as_str() {
+        "claude code" | "claude-code" | "claudecode" => Some("Claude Code"),
+        "codex" | "codex cli" | "codex-cli" | "openai codex" => Some("Codex"),
+        "gemini cli" | "gemini-cli" => Some("Gemini CLI"),
+        "antigravity" | "antigravity cli" | "google antigravity" | "agy" => Some("Antigravity"),
+        "cursor" | "cursor agent" | "cursor-agent" => Some("Cursor"),
+        "github copilot" | "copilot" | "copilot cli" => Some("GitHub Copilot"),
+        "windsurf" => Some("Windsurf"),
+        "aider" => Some("Aider"),
+        "cline" => Some("Cline"),
+        "opencode" | "open-code" => Some("OpenCode"),
+        "roo code" | "roo-code" => Some("Roo Code"),
+        "amp" | "amp cli" => Some("Amp"),
+        "kiro" => Some("Kiro"),
+        "hermes" | "hermes agent" | "hermes-agent" => Some("Hermes Agent"),
+        "chatgpt" => Some("ChatGPT"),
+        _ => None,
+    };
+    if let Some(c) = canonical {
+        return c.to_string();
+    }
+    sanitize_terminal_text(unwrapped, 80)
+}
+
+/// Normalize a model identifier while rejecting literal placeholders.
+pub fn normalize_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>')) {
+        return String::new();
+    }
+    let unwrapped = trimmed.trim_matches(|c| matches!(c, '<' | '>' | '[' | ']' | '{' | '}'));
+    let key = unwrapped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if key.is_empty() || PLACEHOLDER_AGENT_VALUES.contains(&key.as_str()) {
+        return String::new();
+    }
+    sanitize_terminal_text(unwrapped, 120)
+}
+
 pub fn validate_agent_descriptor(agent: &AgentDescriptor) -> Vec<String> {
     let mut violations = Vec::new();
-    let harness = agent.harness.trim();
-    let model = agent.model.trim();
-    if harness.is_empty() || harness.len() > 80 {
+    let raw_h = agent.harness.trim();
+    let raw_m = agent.model.trim();
+    let norm_h = normalize_harness(raw_h);
+    let norm_m = normalize_model(raw_m);
+    if raw_h.is_empty() || raw_h.len() > 80 {
         violations.push("agent.harness must be a non-empty string (<= 80 chars)".to_string());
-    } else if matches!(
-        harness.to_lowercase().as_str(),
-        "<your product name>" | "placeholder" | "todo"
-    ) {
+    } else if norm_h.is_empty() {
         violations.push("agent.harness must not be a literal placeholder".to_string());
     }
-    if model.is_empty() || model.len() > 120 {
+    if raw_m.is_empty() || raw_m.len() > 120 {
         violations.push("agent.model must be a non-empty string (<= 120 chars)".to_string());
-    } else if matches!(
-        model.to_lowercase().as_str(),
-        "<your model>" | "placeholder" | "todo"
-    ) {
+    } else if norm_m.is_empty() {
         violations.push("agent.model must not be a literal placeholder".to_string());
     }
     violations
@@ -853,9 +969,12 @@ pub fn check_submission_policies(
                     Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
                 ),
                 ("us_ssn", Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap()),
-                ("india_pan", Regex::new(r"\b[A-Z]{5}\d{4}[A-Z]\b").unwrap()),
                 (
-                    "india_aadhaar",
+                    "tax_id_alphanumeric",
+                    Regex::new(r"\b[A-Z]{5}\d{4}[A-Z]\b").unwrap(),
+                ),
+                (
+                    "national_id_12_digit",
                     Regex::new(r"\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b").unwrap(),
                 ),
                 (

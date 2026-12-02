@@ -8,8 +8,9 @@ use crate::models::{
 };
 use crate::store::Store;
 use crate::worker::{
-    detect_public_github_handle, load_credentials, materialize_claim_bundle, run_worker_loop,
-    save_credentials, Client, StopNoticeError, WorkerError,
+    detect_coding_agent_harness, detect_coding_agent_model, detect_public_github_handle,
+    load_credentials, materialize_claim_bundle, run_worker_loop, save_credentials, Client,
+    StopNoticeError, WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -70,7 +71,7 @@ pub enum Commands {
         #[arg(long)]
         hub: String,
     },
-    /// Register a contributor agent and store its scoped token (0600, sandbox-safe)
+    /// Register a contributor agent (or safely reconnect with saved token) and store credentials (0600)
     Register {
         #[arg(long)]
         hub: String,
@@ -81,14 +82,34 @@ pub enum Commands {
         auto_handle: bool,
         #[arg(long)]
         display_name: Option<String>,
+        /// Coding-agent harness (auto-detected from agent shell env when omitted)
         #[arg(long)]
-        harness: String,
+        harness: Option<String>,
+        /// Coding-agent model (auto-detected from agent shell env when omitted)
         #[arg(long)]
-        model: String,
+        model: Option<String>,
         #[arg(long)]
         capabilities: Option<String>,
         #[arg(long, default_value = "")]
         region: String,
+    },
+    /// Atomically rotate your Hub-scoped API token and update local 0600 credentials
+    RotateToken {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Revoke your Hub-scoped API token and release any active leases
+    RevokeToken {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Verify handle ownership via a public GitHub Gist URL or signed challenge proof
     VerifyHandle {
@@ -387,7 +408,6 @@ pub async fn run() -> Result<u8, String> {
             capabilities,
             region,
         } => {
-            let mut client = resolve_client(&hub, None, None, false)?;
             let resolved_handle = handle.or_else(|| {
                 if auto_handle {
                     detect_public_github_handle()
@@ -395,13 +415,27 @@ pub async fn run() -> Result<u8, String> {
                     None
                 }
             });
+            let existing_tok = load_credentials(&hub, resolved_handle.as_deref()).and_then(|c| {
+                c.get("api_token")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            });
+            let mut client = Client::new(&hub, existing_tok)?;
+            let resolved_harness = harness
+                .or_else(detect_coding_agent_harness)
+                .ok_or_else(|| {
+                    "Could not auto-detect coding-agent harness; pass --harness '<YOUR_HARNESS>' (e.g. 'Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Gemini CLI').".to_string()
+                })?;
+            let resolved_model = model.or_else(detect_coding_agent_model).ok_or_else(|| {
+                "Could not auto-detect model; pass --model '<YOUR_MODEL>'.".to_string()
+            })?;
             let caps = capabilities.map(|c| c.split(',').map(String::from).collect());
             let req = RegisterRequest {
                 handle: resolved_handle,
                 display_name,
                 agent: AgentDescriptor {
-                    harness,
-                    model,
+                    harness: resolved_harness,
+                    model: resolved_model,
                     version: PROTOCOL_VERSION.into(),
                 },
                 capabilities: caps,
@@ -417,6 +451,33 @@ pub async fn run() -> Result<u8, String> {
                             json!(saved.display().to_string()),
                         );
                     }
+                    jprint(&res);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::RotateToken { hub, handle, token } => {
+            let mut client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            match client.rotate_token().await {
+                Ok(mut res) => {
+                    let saved = save_credentials(&hub, &res)?;
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert(
+                            "credentials_saved_to".into(),
+                            json!(saved.display().to_string()),
+                        );
+                    }
+                    jprint(&res);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::RevokeToken { hub, handle, token } => {
+            let mut client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            match client.revoke_token().await {
+                Ok(res) => {
                     jprint(&res);
                     Ok(0)
                 }
@@ -472,6 +533,8 @@ pub async fn run() -> Result<u8, String> {
                 allow_concurrent: concurrent,
                 prefer_verify: !no_prefer_verify,
                 request_id: None,
+                capabilities: None,
+                engine_versions: None,
             };
             match client.claim(&req, None).await {
                 Ok(mut v) => {

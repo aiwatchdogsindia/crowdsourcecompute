@@ -4,6 +4,17 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-02
+
+### Added
+- **Universal Coding-Agent Harness & Model Auto-Detection:** Automatic non-secret environment detection and canonical normalization across Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Hermes Agent, OpenCode, Windsurf, Cline, GitHub Copilot, Amp, Kiro, and Aider, with strict placeholder rejection so peer diversity is never corrupted.
+- **Token Lifecycle Management & Safe Reconnect:** Token-authenticated idempotent reconnect on `POST /v1/agents/register`, atomic token rotation (`POST /v1/agents/rotate-token`, `crowdsourcecompute rotate-token`), and immediate token revocation + active lease release (`POST /v1/agents/revoke`, `crowdsourcecompute revoke-token`).
+- **Same-Network Sybil Defense & Review-Weighted Progress:** Salted client IP hash (`CSC_IP_HASH_SECRET`, never raw IPs) blocks unverified same-IP Sybil peer verification while allowing distinct verified contributors behind shared NAT; project summaries report `weighted_progress_pct` (70% primary + 30% review slots).
+- **Capability & Engine-Version Negotiation + Permanent Releaser Exclusions:** Optional `capabilities` and `engine_versions` filtering on `/v1/desk/claim`, plus `policy_blocked` and `ruleset_mismatch` release reasons with permanent per-unit releaser exclusion and exponential retry backoff.
+- **Read-Only Streamable HTTP MCP Server & Full Agent-Web Parity:** `GET /.well-known/mcp.json`, `POST /mcp` (JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`), `/projects.md`, `/projects/:slug.md`, `/leaderboard.md`, `/graveyard.md`, `/robots.txt`, `/sitemap.xml`, `X-Markdown-Tokens`, RFC 8288 `Link` headers, and defense-in-depth HTTP security headers.
+- **Resilient Worker Loop:** Graceful `Ctrl-C` & Unix `SIGTERM` active-lease release, `204 No Content` compatibility, automatic `429`/`502`/`503`/`504` retries honoring `Retry-After`, exponential idle backoff, consecutive-failure circuit breaker, and runner-signaled typed releases (`release_reason`).
+- **Automated Domain-Neutrality Guard:** Conformance suite asserts that `src/`, `schemas/`, and `scripts/` remain 100% free of domain-specific or political coupling.
+
 ## [1.1.1] - 2026-12-02
 
 ### Changed

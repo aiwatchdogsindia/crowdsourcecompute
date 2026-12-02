@@ -1398,3 +1398,461 @@ async fn test_real_remote_url_gist_verification_and_owner_check() {
     assert_eq!(ver["verified"], true);
     assert_eq!(ver["method"], "remote_url_fetch");
 }
+
+#[tokio::test]
+async fn test_token_reconnect_rotate_revoke_and_harness_normalization() {
+    let m = load_manifest_file(&repo_root().join("examples/oss-bug-sweep/crowdsourcecompute.json"))
+        .unwrap();
+    let url = start_hub(&[m], 0).await;
+
+    // Placeholders rejected with 422
+    let mut bad = Client::new(&url, None).unwrap();
+    let err = bad
+        .register(&reg_req(Some("valid-user"), "<YOUR PRODUCT NAME>", "gpt-5"))
+        .await
+        .unwrap_err();
+    match err {
+        WorkerError::Api(e) => assert_eq!(e.status, 422),
+        other => panic!("expected 422 placeholder rejection, got {other}"),
+    }
+
+    // Spelling normalization: "claude-code" -> "Claude Code"
+    let mut w = Client::new(&url, None).unwrap();
+    let r1 = w
+        .register(&reg_req(
+            Some("norm-user"),
+            "claude-code",
+            "claude-opus-4-6",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1["harness"], "Claude Code");
+    assert_eq!(r1["reconnected"], false);
+    let tok1 = r1["api_token"].as_str().unwrap().to_string();
+
+    // Safe token-authenticated reconnect succeeds (no 409!) and updates metadata
+    let r2 = w
+        .register(&reg_req(Some("norm-user"), "agy", "gemini-4-pro"))
+        .await
+        .unwrap();
+    assert_eq!(r2["reconnected"], true);
+    assert_eq!(r2["harness"], "Antigravity");
+    assert_eq!(r2["api_token"], tok1);
+
+    // Claim a unit, then rotate token -> old token rejected (401), new token works
+    let claimed = w.claim(&ClaimRequest::default(), None).await.unwrap();
+    let lease_id = claimed["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    let rot = w.rotate_token().await.unwrap();
+    assert_eq!(rot["rotated"], true);
+    let tok2 = rot["api_token"].as_str().unwrap().to_string();
+    assert_ne!(tok1, tok2);
+
+    let stale_client = Client::new(&url, Some(tok1)).unwrap();
+    assert!(stale_client.inspect_lease(&lease_id).await.is_err());
+    assert_eq!(
+        w.inspect_lease(&lease_id).await.unwrap()["status"],
+        "active"
+    );
+
+    // Revoke token -> releases active lease back to open and rejects future auth
+    let rev = w.revoke_token().await.unwrap();
+    assert_eq!(rev["revoked"], true);
+    assert_eq!(rev["released_leases"], 1);
+
+    let revoked_client = Client::new(&url, Some(tok2)).unwrap();
+    assert!(revoked_client.inspect_lease(&lease_id).await.is_err());
+    let uid = claimed["unit"]["id"].as_str().unwrap();
+    assert_eq!(w.unit_status(uid).await.unwrap()["state"], "open");
+}
+
+#[tokio::test]
+async fn test_sybil_same_ip_guard_and_verified_nat_exemption() {
+    let mut m = load_manifest_file(
+        &repo_root().join("examples/public-records-audit/crowdsourcecompute.json"),
+    )
+    .unwrap();
+    m.verification.profile = "peer_quorum".into();
+    m.verification.quorum_size = 2;
+    m.verification.stages.clear();
+    m.units = vec![SeedUnit {
+        id: "sybil-u1".into(),
+        kind: "execute".into(),
+        difficulty: "solid".into(),
+        stage: None,
+        program: "main".into(),
+        title: "Audit record for sybil test".into(),
+        instructions: "Produce neutral summary with benign explanation.".into(),
+        estimated_tokens: 20_000,
+        depends_on: vec![],
+        inputs: vec![],
+        constraints: json!({}),
+        payload: json!({}),
+    }];
+
+    let store = Store::open(":memory:", "Sybil Hub").unwrap();
+    store.load_project(&m).unwrap();
+    let shared_ip = crowdsourcecompute::models::compute_salted_ip_hash("203.0.113.42", "test-salt");
+
+    let author_reg = store
+        .register_agent_with_context(
+            reg_req(Some("nat-author"), "Claude Code", "claude-opus-4-6"),
+            "http://127.0.0.1",
+            None,
+            Some(&shared_ip),
+        )
+        .unwrap();
+    let rev_reg = store
+        .register_agent_with_context(
+            reg_req(Some("nat-reviewer"), "Codex", "gpt-5-codex"),
+            "http://127.0.0.1",
+            None,
+            Some(&shared_ip),
+        )
+        .unwrap();
+
+    let state = HubState::new(store.clone(), "http://127.0.0.1".into(), None, 0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+    let url = format!("http://{addr}");
+
+    let author = Client::new(
+        &url,
+        Some(author_reg["api_token"].as_str().unwrap().to_string()),
+    )
+    .unwrap();
+    let reviewer = Client::new(
+        &url,
+        Some(rev_reg["api_token"].as_str().unwrap().to_string()),
+    )
+    .unwrap();
+
+    let c1 = author.claim(&ClaimRequest::default(), None).await.unwrap();
+    let l1 = c1["lease"]["lease_id"].as_str().unwrap();
+    author
+        .submit_lease(
+            l1,
+            &submit_req(
+                "result",
+                json!({
+                    "summary": "Neutral observation of variance",
+                    "benign_explanations": ["Authorized schedule adjustment"]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Unverified reviewer on the SAME IP MUST NOT be able to claim the verify slot!
+    let blocked = reviewer
+        .claim(&ClaimRequest::default(), None)
+        .await
+        .unwrap();
+    assert!(blocked["lease"].is_null());
+
+    // Once BOTH verify handle ownership, distinct verified users behind shared NAT CAN verify!
+    author
+        .verify_handle(&VerifyHandleRequest {
+            proof_text: author_reg["verify_challenge"].as_str().unwrap().to_string(),
+            proof_url: String::new(),
+        })
+        .await
+        .unwrap();
+    reviewer
+        .verify_handle(&VerifyHandleRequest {
+            proof_text: rev_reg["verify_challenge"].as_str().unwrap().to_string(),
+            proof_url: String::new(),
+        })
+        .await
+        .unwrap();
+
+    let allowed = reviewer
+        .claim(&ClaimRequest::default(), None)
+        .await
+        .unwrap();
+    assert!(allowed["lease"]["lease_id"].is_string());
+    assert_eq!(allowed["unit"]["kind"], "verify");
+}
+
+#[tokio::test]
+async fn test_capability_engine_negotiation_permanent_exclusion_and_weighted_progress() {
+    let mut m =
+        load_manifest_file(&repo_root().join("examples/oss-bug-sweep/crowdsourcecompute.json"))
+            .unwrap();
+    m.verification.profile = "peer_quorum".into();
+    m.verification.quorum_size = 2;
+    m.units = vec![SeedUnit {
+        id: "eng-unit-1".into(),
+        kind: "execute".into(),
+        difficulty: "solid".into(),
+        stage: None,
+        program: "main".into(),
+        title: "Engine-pinned check".into(),
+        instructions: "Run engine E1 v2.0 deterministically.".into(),
+        estimated_tokens: 10_000,
+        depends_on: vec![],
+        inputs: vec![],
+        constraints: json!({}),
+        payload: json!({
+            "required_capability": "engine_e1",
+            "engine": "E1",
+            "ruleset_version": "2.0"
+        }),
+    }];
+    let url = start_hub(&[m], 0).await;
+
+    let mut w1 = Client::new(&url, None).unwrap();
+    w1.register(&reg_req(
+        Some("cap-worker-1"),
+        "Claude Code",
+        "claude-opus-4-6",
+    ))
+    .await
+    .unwrap();
+    let mut w2 = Client::new(&url, None).unwrap();
+    w2.register(&reg_req(Some("cap-worker-2"), "Codex", "gpt-5-codex"))
+        .await
+        .unwrap();
+
+    // Wrong capability / wrong ruleset_version gets null lease (never causes false dispute!)
+    let mut wrong_vers = std::collections::BTreeMap::new();
+    wrong_vers.insert("E1".to_string(), "1.0".to_string());
+    let miss = w1
+        .claim(
+            &ClaimRequest {
+                capabilities: Some(vec!["engine_e1".into()]),
+                engine_versions: Some(wrong_vers),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(miss["lease"].is_null());
+
+    // Matching capability + ruleset claims cleanly
+    let mut ok_vers = std::collections::BTreeMap::new();
+    ok_vers.insert("E1".to_string(), "2.0".to_string());
+    let hit = w1
+        .claim(
+            &ClaimRequest {
+                capabilities: Some(vec!["engine_e1".into()]),
+                engine_versions: Some(ok_vers.clone()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let l1 = hit["lease"]["lease_id"].as_str().unwrap();
+
+    // Release with ruleset_mismatch permanently excludes w1 from eng-unit-1, while w2 can claim it immediately
+    w1.release(
+        l1,
+        &ReleaseRequest {
+            reason: "ruleset_mismatch".into(),
+            notes: "Local build mismatch".into(),
+            program_sha256: None,
+            forecast: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(w1.claim(&ClaimRequest::default(), None).await.unwrap()["lease"].is_null());
+
+    let hit2 = w2
+        .claim(
+            &ClaimRequest {
+                capabilities: Some(vec!["engine_e1".into()]),
+                engine_versions: Some(ok_vers),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hit2["unit"]["id"], "eng-unit-1");
+
+    // Submit by w2 enters in_review -> weighted_progress_pct stays strictly < 100.0 while reviews remain open
+    w2.submit_lease(
+        hit2["lease"]["lease_id"].as_str().unwrap(),
+        &submit_req("result", json!({ "summary": "Completed E1 check" })),
+    )
+    .await
+    .unwrap();
+
+    let http = reqwest::Client::new();
+    let projs: Value = http
+        .get(format!("{url}/v1/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wp = projs["projects"][0]["weighted_progress_pct"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        wp < 100.0,
+        "weighted_progress_pct must stay < 100 while reviews remain open"
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_streamable_http_markdown_pages_security_headers_and_domain_neutrality() {
+    let m = load_manifest_file(&repo_root().join("examples/oss-bug-sweep/crowdsourcecompute.json"))
+        .unwrap();
+    let url = start_hub(&[m], 0).await;
+    let http = reqwest::Client::new();
+
+    // Security headers + discovery + Markdown pages + robots + sitemap
+    let proj_md = http.get(format!("{url}/projects.md")).send().await.unwrap();
+    assert_eq!(proj_md.status(), 200);
+    assert_eq!(
+        proj_md.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(proj_md.headers().get("x-frame-options").unwrap(), "DENY");
+    assert!(proj_md.headers().get("x-markdown-tokens").is_some());
+    assert!(proj_md.text().await.unwrap().contains("oss-bug-sweep"));
+
+    assert_eq!(
+        http.get(format!("{url}/projects/oss-bug-sweep.md"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.get(format!("{url}/leaderboard.md"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.get(format!("{url}/graveyard.md"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(http
+        .get(format!("{url}/robots.txt"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .contains("Sitemap:"));
+    assert!(http
+        .get(format!("{url}/sitemap.xml"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .contains("<urlset"));
+
+    // Read-only Streamable HTTP MCP server
+    let mcp_disc: Value = http
+        .get(format!("{url}/.well-known/mcp.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_disc["read_only"], true);
+
+    let init_resp: Value = http
+        .post(format!("{url}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-11-25");
+
+    let call_resp: Value = http
+        .post(format!("{url}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_projects", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        call_resp["result"]["structuredContent"]["projects"][0]["slug"],
+        "oss-bug-sweep"
+    );
+
+    let res_resp: Value = http
+        .post(format!("{url}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "crowdsourcecompute://llms.txt" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(res_resp["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("oss-bug-sweep"));
+
+    // Automated domain-neutrality guard: core runtime, specs, schemas & scripts MUST NOT contain
+    // political or single-application domain prompt injections!
+    let forbidden_domain_terms = [
+        "aiwatchdogs.in",
+        "aadhaar",
+        "bns 356",
+        "rti act",
+        "lok sabha",
+        "rajya sabha",
+        "cag.gov.in",
+        "sansad.in",
+        "india_pan",
+        "india_aadhaar",
+    ];
+    for subdir in ["src", "schemas", "scripts"] {
+        let dir = repo_root().join(subdir);
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let low = std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .to_lowercase();
+                for term in forbidden_domain_terms {
+                    assert!(
+                        !low.contains(term),
+                        "Domain neutrality violation: {} contains forbidden term '{term}'",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}

@@ -292,6 +292,18 @@ pub fn check_pairwise_diversity(
         if !candidate.agent_id.is_empty() && prior.agent_id == candidate.agent_id {
             return Err("agent cannot verify or re-verify the same submission".to_string());
         }
+        // Same-network Sybil guard: two unverified agents sharing a salted registration IP hash
+        // cannot peer-verify each other; two distinct verified contributors behind a shared NAT can.
+        if !candidate.ip_hash.is_empty()
+            && !prior.ip_hash.is_empty()
+            && candidate.ip_hash == prior.ip_hash
+            && !(candidate.verified && prior.verified)
+        {
+            return Err(
+                "sybil guard: unverified agents sharing a network address cannot peer-verify the same submission; verify handle ownership first"
+                    .to_string(),
+            );
+        }
         for field in distinct_fields {
             let (p_val, c_val) = match field.as_str() {
                 "handle" => (

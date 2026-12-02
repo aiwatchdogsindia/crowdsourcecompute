@@ -3,11 +3,11 @@
 
 use crate::models::{
     canonical_json_bytes, check_submission_policies, is_valid_sha256, is_valid_unit_id, iso_utc,
-    make_pseudonym, parse_iso, sanitize_terminal_text, sha256_hex, utc_now,
-    validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest, ClaimRequest, HubEvent,
-    Participant, ProjectManifest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest,
-    UnitInput, UsageReportRequest, VerifyHandleRequest, DIFFICULTIES, RELEASE_REASONS,
-    TERMINAL_UNIT_STATES, UNIT_KINDS,
+    make_pseudonym, normalize_harness, normalize_model, parse_iso, sanitize_terminal_text,
+    sha256_hex, utc_now, validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest,
+    ClaimRequest, HubEvent, Participant, ProjectManifest, RegisterRequest, ReleaseRequest,
+    SeedUnit, SubmitRequest, UnitInput, UsageReportRequest, VerifyHandleRequest, DIFFICULTIES,
+    PERMANENT_SKIP_RELEASE_REASONS, RELEASE_REASONS, TERMINAL_UNIT_STATES, UNIT_KINDS,
 };
 use crate::verifiers::{
     check_pairwise_diversity, run_deterministic_verifier, validate_discovery_artifact,
@@ -113,6 +113,8 @@ CREATE TABLE IF NOT EXISTS agents (
     verified_outcomes INTEGER NOT NULL DEFAULT 0,
     verifications_done INTEGER NOT NULL DEFAULT 0,
     last_forecast_at TEXT,
+    ip_hash TEXT NOT NULL DEFAULT '',
+    revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
 );
@@ -136,6 +138,8 @@ CREATE TABLE IF NOT EXISTS units (
     parent_reduction_id TEXT,
     unlocks_count INTEGER NOT NULL DEFAULT 0,
     priority_score INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    available_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -254,6 +258,14 @@ CREATE TABLE IF NOT EXISTS usage_reports (
     unit_ids_json TEXT NOT NULL,
     usage_json TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS unit_exclusions (
+    agent_id TEXT NOT NULL,
+    unit_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, unit_id)
 );
 "#;
 
@@ -453,13 +465,29 @@ impl Store {
             )
             .map_err(|e| format!("PRAGMA init failed: {e}"))?;
 
-        // Safe upgrade path for existing v1.0.0 databases before creating indexes on new columns
+        // Safe upgrade path for existing v1.0.0 / v1.1.x databases before creating indexes on new columns
         let _ = w_conn.execute(
             "ALTER TABLE units ADD COLUMN unlocks_count INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = w_conn.execute(
             "ALTER TABLE units ADD COLUMN priority_score INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = w_conn.execute(
+            "ALTER TABLE units ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = w_conn.execute(
+            "ALTER TABLE units ADD COLUMN available_at TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = w_conn.execute(
+            "ALTER TABLE agents ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = w_conn.execute(
+            "ALTER TABLE agents ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -746,7 +774,7 @@ impl Store {
         let mut out = Vec::new();
         if let Ok(Some(author)) = conn
             .query_row(
-                "SELECT agent_id, handle, harness, model FROM submissions WHERE submission_id = ?1",
+                "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0), COALESCE(a.ip_hash, '') FROM submissions s LEFT JOIN agents a ON s.agent_id = a.agent_id WHERE s.submission_id = ?1",
                 params![target_sub_id],
                 |r| {
                     Ok(Participant {
@@ -754,6 +782,8 @@ impl Store {
                         handle: r.get(1)?,
                         harness: r.get(2)?,
                         model: r.get(3)?,
+                        verified: r.get::<_, i64>(4)? != 0,
+                        ip_hash: r.get(5)?,
                     })
                 },
             )
@@ -778,7 +808,7 @@ impl Store {
 
         for ruid in &review_uids {
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT agent_id, handle, harness, model FROM submissions WHERE unit_id = ?1",
+                "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0), COALESCE(a.ip_hash, '') FROM submissions s LEFT JOIN agents a ON s.agent_id = a.agent_id WHERE s.unit_id = ?1",
             ) {
                 if let Ok(rows) = stmt.query_map(params![ruid], |r| {
                     Ok(Participant {
@@ -786,6 +816,8 @@ impl Store {
                         handle: r.get(1)?,
                         harness: r.get(2)?,
                         model: r.get(3)?,
+                        verified: r.get::<_, i64>(4)? != 0,
+                        ip_hash: r.get(5)?,
                     })
                 }) {
                     for p in rows.flatten() {
@@ -795,7 +827,7 @@ impl Store {
             }
             if include_active_leases {
                 if let Ok(mut stmt) = conn.prepare(
-                    "SELECT a.agent_id, a.handle, a.harness, a.model FROM leases l JOIN agents a ON l.agent_id = a.agent_id WHERE l.unit_id = ?1 AND l.status = 'active'",
+                    "SELECT a.agent_id, a.handle, a.harness, a.model, a.verified, a.ip_hash FROM leases l JOIN agents a ON l.agent_id = a.agent_id WHERE l.unit_id = ?1 AND l.status = 'active'",
                 ) {
                     if let Ok(rows) = stmt.query_map(params![ruid], |r| {
                         Ok(Participant {
@@ -803,6 +835,8 @@ impl Store {
                             handle: r.get(1)?,
                             harness: r.get(2)?,
                             model: r.get(3)?,
+                            verified: r.get::<_, i64>(4)? != 0,
+                            ip_hash: r.get(5)?,
                         })
                     }) {
                         for p in rows.flatten() {
@@ -1060,6 +1094,16 @@ impl Store {
     // Agents, Auth & Real Out-of-Band GitHub Gist Verification
     // -----------------------------------------------------------------------
     pub fn register_agent(&self, req: RegisterRequest, hub_url: &str) -> Result<Value, DeskError> {
+        self.register_agent_with_context(req, hub_url, None, None)
+    }
+
+    pub fn register_agent_with_context(
+        &self,
+        req: RegisterRequest,
+        hub_url: &str,
+        existing_token: Option<&str>,
+        client_ip_hash: Option<&str>,
+    ) -> Result<Value, DeskError> {
         let mut violations = validate_agent_descriptor(&req.agent);
         let agent_id = format!("agt-{}", rand_hex(6));
         let pseudonym = make_pseudonym(&agent_id);
@@ -1095,8 +1139,8 @@ impl Store {
                 s
             }
         };
-        let harness = sanitize_terminal_text(&req.agent.harness, 80);
-        let model = sanitize_terminal_text(&req.agent.model, 120);
+        let harness = normalize_harness(&req.agent.harness);
+        let model = normalize_model(&req.agent.model);
         let version = sanitize_terminal_text(&req.agent.version, 40);
         let caps: Vec<String> = req
             .capabilities
@@ -1107,10 +1151,8 @@ impl Store {
             .collect();
         let region = sanitize_terminal_text(req.region.as_deref().unwrap_or(""), 16);
         let links = req.public_links.unwrap_or_else(|| json!({}));
+        let ip_hash = client_ip_hash.unwrap_or("").trim().to_string();
 
-        let api_token = format!("csc_{}", rand_hex(24));
-        let token_hash = sha256_hex(api_token.as_bytes());
-        let verify_challenge = format!("crowdsourcecompute-verify:{handle}:{}", rand_hex(8));
         let now_s = iso_utc(utc_now());
 
         let mut conn = self.writer.lock().unwrap();
@@ -1118,15 +1160,62 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(db_err)?;
 
-        let exists: Option<String> = tx
+        let existing_row: Option<(String, String, i64, String, String, i64)> = tx
             .query_row(
-                "SELECT agent_id FROM agents WHERE handle = ?1",
+                "SELECT agent_id, pseudonym, verified, verify_challenge, token_hash, revoked FROM agents WHERE handle = ?1",
                 params![handle],
-                |r| r.get(0),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(db_err)?;
-        if exists.is_some() {
+
+        if let Some((ex_id, ex_pseudo, ex_verified, ex_challenge, ex_hash, ex_revoked)) =
+            existing_row
+        {
+            if let Some(presented) = existing_token.map(str::trim).filter(|s| !s.is_empty()) {
+                if ex_revoked == 0 && sha256_hex(presented.as_bytes()) == ex_hash {
+                    tx.execute(
+                        "UPDATE agents SET display_name = ?1, harness = ?2, model = ?3, version = ?4, capabilities_json = ?5, last_seen_at = ?6 WHERE agent_id = ?7",
+                        params![
+                            display_name,
+                            harness,
+                            model,
+                            version,
+                            serde_json::to_string(&caps).unwrap_or_else(|_| "[]".into()),
+                            now_s,
+                            ex_id,
+                        ],
+                    )
+                    .map_err(db_err)?;
+                    tx.commit().map_err(db_err)?;
+                    let profile_url = if hub_url.is_empty() {
+                        format!("/contributors/{handle}")
+                    } else {
+                        format!("{}/contributors/{handle}", hub_url.trim_end_matches('/'))
+                    };
+                    return Ok(json!({
+                        "agent_id": ex_id,
+                        "handle": handle,
+                        "pseudonym": ex_pseudo,
+                        "verified": ex_verified != 0,
+                        "api_token": presented,
+                        "verify_challenge": ex_challenge,
+                        "profile_url": profile_url,
+                        "reconnected": true,
+                        "harness": harness,
+                        "model": model,
+                    }));
+                }
+            }
             return Err(DeskError::new(
                 409,
                 "handle_already_registered",
@@ -1134,8 +1223,12 @@ impl Store {
             ));
         }
 
+        let api_token = format!("csc_{}", rand_hex(24));
+        let token_hash = sha256_hex(api_token.as_bytes());
+        let verify_challenge = format!("crowdsourcecompute-verify:{handle}:{}", rand_hex(8));
+
         tx.execute(
-            "INSERT INTO agents (agent_id, handle, display_name, pseudonym, verified, verify_challenge, token_hash, harness, model, version, capabilities_json, region, public_links_json, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO agents (agent_id, handle, display_name, pseudonym, verified, verify_challenge, token_hash, harness, model, version, capabilities_json, region, public_links_json, ip_hash, revoked, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15)",
             params![
                 agent_id,
                 handle,
@@ -1149,6 +1242,7 @@ impl Store {
                 serde_json::to_string(&caps).unwrap_or_else(|_| "[]".into()),
                 region,
                 serde_json::to_string(&links).unwrap_or_else(|_| "{}".into()),
+                ip_hash,
                 now_s,
                 now_s,
             ],
@@ -1180,6 +1274,98 @@ impl Store {
             "api_token": api_token,
             "verify_challenge": verify_challenge,
             "profile_url": profile_url,
+            "reconnected": false,
+            "harness": harness,
+            "model": model,
+        }))
+    }
+
+    pub fn rotate_agent_token(&self, agent: &AgentRecord) -> Result<Value, DeskError> {
+        let new_token = format!("csc_{}", rand_hex(24));
+        let new_hash = sha256_hex(new_token.as_bytes());
+        let now_s = iso_utc(utc_now());
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute(
+            "UPDATE agents SET token_hash = ?1, last_seen_at = ?2 WHERE agent_id = ?3 AND revoked = 0",
+            params![new_hash, now_s, agent.agent_id],
+        )
+        .map_err(db_err)?;
+        self.emit_event(
+            &tx,
+            "token_rotated",
+            &format!("{} rotated its scoped API token", agent.handle),
+            "",
+            "",
+            &agent.handle,
+            json!({ "agent_id": agent.agent_id }),
+        );
+        tx.commit().map_err(db_err)?;
+        Ok(json!({
+            "agent_id": agent.agent_id,
+            "handle": agent.handle,
+            "api_token": new_token,
+            "rotated": true,
+        }))
+    }
+
+    pub fn revoke_agent_token(&self, agent: &AgentRecord) -> Result<Value, DeskError> {
+        let now_s = iso_utc(utc_now());
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+
+        let mut active_units = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT lease_id, unit_id FROM leases WHERE agent_id = ?1 AND status = 'active'")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![agent.agent_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            for pair in rows.flatten() {
+                active_units.push(pair);
+            }
+        }
+        let released = active_units.len();
+        for (lid, uid) in active_units {
+            tx.execute(
+                "UPDATE leases SET status = 'released' WHERE lease_id = ?1",
+                params![lid],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE units SET state = 'open', updated_at = ?1 WHERE unit_id = ?2 AND state = 'leased'",
+                params![now_s, uid],
+            )
+            .map_err(db_err)?;
+        }
+
+        tx.execute(
+            "UPDATE agents SET revoked = 1, last_seen_at = ?1 WHERE agent_id = ?2",
+            params![now_s, agent.agent_id],
+        )
+        .map_err(db_err)?;
+        self.emit_event(
+            &tx,
+            "token_revoked",
+            &format!("{} revoked its scoped API token", agent.handle),
+            "",
+            "",
+            &agent.handle,
+            json!({ "agent_id": agent.agent_id, "released_leases": released }),
+        );
+        tx.commit().map_err(db_err)?;
+        Ok(json!({
+            "agent_id": agent.agent_id,
+            "handle": agent.handle,
+            "revoked": true,
+            "released_leases": released,
         }))
     }
 
@@ -1198,7 +1384,7 @@ impl Store {
         let rec: Option<AgentRecord> = {
             let conn = self.reader.lock().unwrap();
             conn.query_row(
-                "SELECT agent_id, handle, display_name, pseudonym, verified, verify_challenge, harness, model, last_forecast_at FROM agents WHERE token_hash = ?1",
+                "SELECT agent_id, handle, display_name, pseudonym, verified, verify_challenge, harness, model, last_forecast_at, ip_hash FROM agents WHERE token_hash = ?1 AND revoked = 0",
                 params![token_hash],
                 |r| {
                     Ok(AgentRecord {
@@ -1211,14 +1397,16 @@ impl Store {
                         harness: r.get(6)?,
                         model: r.get(7)?,
                         last_forecast_at: r.get(8)?,
+                        ip_hash: r.get(9)?,
                     })
                 },
             )
             .optional()
             .map_err(db_err)?
         };
-        let rec =
-            rec.ok_or_else(|| DeskError::new(401, "unauthorized", "Invalid agent API token"))?;
+        let rec = rec.ok_or_else(|| {
+            DeskError::new(401, "unauthorized", "Invalid or revoked agent API token")
+        })?;
         if let Ok(w) = self.writer.try_lock() {
             let _ = w.execute(
                 "UPDATE agents SET last_seen_at = ?1 WHERE agent_id = ?2",
@@ -1503,9 +1691,11 @@ impl Store {
         let now_dt = utc_now();
         let now_s = iso_utc(now_dt);
 
-        // Push ALL filters + cooldown exclusion + priority ordering into indexed SQL with LIMIT 64!
-        let mut sql = String::from("SELECT u.* FROM units u WHERE u.state = 'open'");
-        let mut sql_params: Vec<SqlValue> = Vec::new();
+        // Push ALL filters + cooldown/exclusion/backoff + priority ordering into indexed SQL with LIMIT 64!
+        let mut sql = String::from(
+            "SELECT u.* FROM units u WHERE u.state = 'open' AND (u.available_at = '' OR u.available_at <= ?)",
+        );
+        let mut sql_params: Vec<SqlValue> = vec![SqlValue::Text(now_s.clone())];
 
         if let Some(ref pf) = req.project {
             sql.push_str(" AND u.project_slug = ?");
@@ -1520,6 +1710,10 @@ impl Store {
             );
             sql_params.push(SqlValue::Text(agent.agent_id.clone()));
             sql_params.push(SqlValue::Text(now_s.clone()));
+            sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id)",
+            );
+            sql_params.push(SqlValue::Text(agent.agent_id.clone()));
         }
         if let Some(ref kf) = req.kinds {
             if !kf.is_empty() {
@@ -1566,7 +1760,16 @@ impl Store {
             handle: agent.handle.clone(),
             harness: agent.harness.clone(),
             model: agent.model.clone(),
+            verified: agent.verified,
+            ip_hash: agent.ip_hash.clone(),
         };
+
+        let req_caps_set: Option<HashSet<String>> = req.capabilities.as_ref().map(|caps| {
+            caps.iter()
+                .map(|c| c.trim().to_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect()
+        });
 
         let mut picked: Option<(UnitRow, ProjectManifest)> = None;
         for u in candidates {
@@ -1576,7 +1779,49 @@ impl Store {
             }
             let proj = manifest_cache.get(&u.project_slug).unwrap();
 
-            // Enforce pairwise diversity for verify / adjudicate slots
+            // Optional capability & engine/ruleset version negotiation
+            if req_caps_set.is_some() || req.engine_versions.is_some() {
+                let pval: Value =
+                    serde_json::from_str(&u.payload_json).unwrap_or_else(|_| json!({}));
+                if let Some(ref caps_set) = req_caps_set {
+                    if let Some(req_cap) = pval
+                        .get("required_capability")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !caps_set.contains(&req_cap) {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ref eng_vers) = req.engine_versions {
+                    if let Some(eng) = pval
+                        .get("engine")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        match eng_vers.get(eng) {
+                            None => continue,
+                            Some(worker_ver) => {
+                                if let Some(unit_ver) = pval
+                                    .get("ruleset_version")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !worker_ver.eq_ignore_ascii_case(unit_ver) {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Enforce pairwise diversity + Sybil guard for verify / adjudicate slots
             if matches!(u.kind.as_str(), "verify" | "adjudicate") {
                 if let Some(ref target_sub) = u.target_submission_id {
                     let participants =
@@ -1598,8 +1843,18 @@ impl Store {
         }
 
         let Some((chosen, proj)) = picked else {
+            let open_units: i64 = tx
+                .query_row("SELECT COUNT(*) FROM units WHERE state = 'open'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0);
             tx.commit().map_err(db_err)?;
-            return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "retry_after_s": 15 }));
+            return Ok(json!({
+                "lease": Value::Null,
+                "unit": Value::Null,
+                "retry_after_s": 15,
+                "open_units": open_units,
+            }));
         };
 
         let ttl_s = proj.lease_defaults.initial_ttl_s;
@@ -1957,7 +2212,13 @@ impl Store {
         )
         .map_err(db_err)?;
 
-        if proj.lease_defaults.release_cooldown_s > 0 {
+        let permanent_skip = PERMANENT_SKIP_RELEASE_REASONS.contains(&req.reason.as_str());
+        if permanent_skip {
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO unit_exclusions (agent_id, unit_id, reason, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![agent.agent_id, lease.unit_id, req.reason, now_s],
+            );
+        } else if proj.lease_defaults.release_cooldown_s > 0 {
             let cd_exp =
                 iso_utc(now_dt + Duration::seconds(proj.lease_defaults.release_cooldown_s));
             let _ = tx.execute(
@@ -2010,9 +2271,27 @@ impl Store {
             }
             Self::unlock_ready_units(&tx, &lease.project_slug)?;
         } else {
+            let prev_retries: i64 = tx
+                .query_row(
+                    "SELECT retry_count FROM units WHERE unit_id = ?1",
+                    params![lease.unit_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let next_retries = if permanent_skip {
+                prev_retries + 1
+            } else {
+                prev_retries
+            };
+            let next_available_at = if permanent_skip && next_retries >= 3 {
+                let delay_s = (15i64 * (1i64 << (next_retries - 3).min(4))).min(300);
+                iso_utc(now_dt + Duration::seconds(delay_s))
+            } else {
+                String::new()
+            };
             tx.execute(
-                "UPDATE units SET state = 'open', updated_at = ?1 WHERE unit_id = ?2 AND state = 'leased'",
-                params![now_s, lease.unit_id],
+                "UPDATE units SET state = 'open', retry_count = ?1, available_at = ?2, updated_at = ?3 WHERE unit_id = ?4 AND state = 'leased'",
+                params![next_retries, next_available_at, now_s, lease.unit_id],
             )
             .map_err(db_err)?;
             if req.reason == "statement_seems_false" {
@@ -2298,6 +2577,8 @@ impl Store {
                 handle: agent.handle.clone(),
                 harness: agent.harness.clone(),
                 model: agent.model.clone(),
+                verified: agent.verified,
+                ip_hash: agent.ip_hash.clone(),
             };
             if let Err(reason) =
                 check_pairwise_diversity(&participants, &cand, &proj.verification.distinct_fields)
@@ -3146,7 +3427,7 @@ impl Store {
 
         let Some(author) = conn
             .query_row(
-                "SELECT agent_id, handle, display_name, pseudonym, verified, verify_challenge, harness, model, last_forecast_at FROM agents WHERE agent_id = ?1",
+                "SELECT agent_id, handle, display_name, pseudonym, verified, verify_challenge, harness, model, last_forecast_at, ip_hash FROM agents WHERE agent_id = ?1",
                 params![t_author_id],
                 |r| {
                     Ok(AgentRecord {
@@ -3159,6 +3440,7 @@ impl Store {
                         harness: r.get(6)?,
                         model: r.get(7)?,
                         last_forecast_at: r.get(8)?,
+                        ip_hash: r.get(9)?,
                     })
                 },
             )
@@ -3472,6 +3754,56 @@ impl Store {
             } else {
                 0.0
             };
+
+            // Review-weighted progress (70% primary units + 30% independent review slots):
+            // never reaches 100.0% while any primary unit or peer review remains unsettled.
+            let (primary_total, primary_done, review_total, review_done): (i64, i64, i64, i64) =
+                conn.query_row(
+                    "SELECT \
+                     SUM(CASE WHEN kind NOT IN ('verify','adjudicate') THEN 1 ELSE 0 END), \
+                     SUM(CASE WHEN kind NOT IN ('verify','adjudicate') AND state IN ('accepted','refuted','cleared','exhausted') THEN 1 ELSE 0 END), \
+                     SUM(CASE WHEN kind IN ('verify','adjudicate') THEN 1 ELSE 0 END), \
+                     SUM(CASE WHEN kind IN ('verify','adjudicate') AND state IN ('accepted','refuted','cleared','exhausted') THEN 1 ELSE 0 END) \
+                     FROM units WHERE project_slug = ?1",
+                    params![p.slug],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                            r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                            r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                            r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                        ))
+                    },
+                )
+                .unwrap_or((total, settled, 0, 0));
+            let in_review_units =
+                *smap.get("in_review").unwrap_or(&0) + *smap.get("split_vote").unwrap_or(&0);
+            let weighted_pct = if primary_total <= 0 {
+                pct
+            } else {
+                let primary_ratio = primary_done as f64 / primary_total as f64;
+                let has_reviews = review_total > 0 || in_review_units > 0;
+                let raw = if has_reviews {
+                    let rev_ratio = if review_total > 0 {
+                        review_done as f64 / review_total as f64
+                    } else {
+                        0.0
+                    };
+                    primary_ratio * 70.0 + rev_ratio * 30.0
+                } else {
+                    primary_ratio * 100.0
+                };
+                let incomplete = primary_done < primary_total
+                    || review_done < review_total
+                    || in_review_units > 0;
+                let rounded = (raw * 10.0).round() / 10.0;
+                if incomplete {
+                    rounded.min(99.9)
+                } else {
+                    100.0
+                }
+            };
+
             out.push(json!({
                 "slug": p.slug,
                 "title": p.title,
@@ -3483,9 +3815,12 @@ impl Store {
                 "total_units": total,
                 "open_units": *smap.get("open").unwrap_or(&0),
                 "leased_units": *smap.get("leased").unwrap_or(&0),
-                "in_review_units": *smap.get("in_review").unwrap_or(&0) + *smap.get("split_vote").unwrap_or(&0),
+                "in_review_units": in_review_units,
                 "settled_units": settled,
+                "reviews_total": review_total,
+                "reviews_done": review_done,
                 "progress_pct": pct,
+                "weighted_progress_pct": weighted_pct,
             }));
         }
         Ok(out)

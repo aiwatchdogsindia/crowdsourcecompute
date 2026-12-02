@@ -2,13 +2,16 @@
 
 use crate::manifest::validate_manifest;
 use crate::models::{
-    BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest, RegisterRequest,
-    ReleaseRequest, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
+    compute_salted_ip_hash, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
+    RegisterRequest, ReleaseRequest, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::store::{DeskError, Store};
 use crate::templates::{
-    render_api_catalog, render_atom_feed, render_dashboard_html, render_enlist_txt,
-    render_home_markdown, render_join_txt, render_llms_txt, render_well_known,
+    estimate_markdown_tokens, handle_mcp_jsonrpc, render_api_catalog, render_atom_feed,
+    render_dashboard_html, render_enlist_txt, render_graveyard_markdown, render_home_markdown,
+    render_join_txt, render_leaderboard_markdown, render_llms_txt, render_mcp_discovery,
+    render_project_detail_markdown, render_projects_markdown, render_robots_txt,
+    render_sitemap_xml, render_well_known,
 };
 use crate::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -216,8 +219,13 @@ async fn protocol_middleware(
         }
     }
 
+    let req_path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
     attach_protocol_headers(&mut resp);
+    if req_path.starts_with("/v1/desk/") || req_path.starts_with("/v1/agents/") {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     resp
 }
 
@@ -231,6 +239,64 @@ fn attach_protocol_headers(resp: &mut Response) {
         HeaderName::from_static("x-crowdsourcecompute-data-boundary"),
         HeaderValue::from_static(DATA_BOUNDARY_HEADER),
     );
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    hdrs.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    hdrs.entry(header::LINK).or_insert_with(|| {
+        HeaderValue::from_static(
+            "</llms.txt>; rel=\"describedby\"; type=\"text/plain\", </.well-known/api-catalog>; rel=\"api-catalog\", </mcp>; rel=\"mcp\"",
+        )
+    });
+}
+
+fn extract_client_ip_hash(headers: &HeaderMap) -> Option<String> {
+    let trust_proxy = std::env::var("CSC_TRUST_PROXY")
+        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let raw_ip = if trust_proxy {
+        headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    } else {
+        None
+    };
+    raw_ip.map(|ip| {
+        let secret = std::env::var("CSC_IP_HASH_SECRET").unwrap_or_default();
+        compute_salted_ip_hash(ip, &secret)
+    })
+}
+
+fn markdown_response(body: String) -> Response {
+    let tokens = estimate_markdown_tokens(&body).to_string();
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        body,
+    )
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&tokens) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-markdown-tokens"), hv);
+    }
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept"));
+    resp
 }
 
 pub fn build_router(state: HubState) -> Router {
@@ -240,10 +306,14 @@ pub fn build_router(state: HubState) -> Router {
         .allow_headers(Any);
 
     Router::new()
-        // Discovery & Human/Agent Parity
+        // Discovery, Crawlers, MCP & Human/Agent Parity
         .route("/health", get(h_health))
         .route("/.well-known/crowdsourcecompute.json", get(h_well_known))
         .route("/.well-known/api-catalog", get(h_api_catalog))
+        .route("/.well-known/mcp.json", get(h_well_known_mcp))
+        .route("/mcp", get(h_well_known_mcp).post(h_mcp_post))
+        .route("/robots.txt", get(h_robots_txt))
+        .route("/sitemap.xml", get(h_sitemap_xml))
         .route("/join.txt", get(h_join_txt))
         .route("/enlist.txt", get(h_enlist_txt))
         .route("/llms.txt", get(h_llms_txt))
@@ -251,9 +321,15 @@ pub fn build_router(state: HubState) -> Router {
         .route("/", get(h_home))
         .route("/index.html", get(h_home))
         .route("/index.md", get(h_home_md))
+        .route("/projects.md", get(h_projects_md))
+        .route("/projects/:slug_md", get(h_project_detail_md))
+        .route("/leaderboard.md", get(h_leaderboard_md))
+        .route("/graveyard.md", get(h_graveyard_md))
         // Auth & Identity
         .route("/v1/agents/register", post(h_register))
         .route("/v1/agents/verify", post(h_verify_handle))
+        .route("/v1/agents/rotate-token", post(h_rotate_token))
+        .route("/v1/agents/revoke", post(h_revoke_token))
         // Desk Verbs
         .route("/v1/desk/claim", post(h_claim))
         .route("/v1/desk/usage", post(h_usage))
@@ -355,6 +431,39 @@ async fn h_atom_feed(State(state): State<HubState>, headers: HeaderMap) -> Respo
         .into_response()
 }
 
+async fn h_well_known_mcp(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    Json(render_mcp_discovery(&state.store, &state.hub_url(&headers))).into_response()
+}
+
+async fn h_mcp_post(State(state): State<HubState>, headers: HeaderMap, body: String) -> Response {
+    let (status_u16, val) = handle_mcp_jsonrpc(&state.store, &state.hub_url(&headers), &body);
+    let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
+    let mut resp = (status, Json(val)).into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("mcp-protocol-version"),
+        HeaderValue::from_static("2025-11-25"),
+    );
+    resp
+}
+
+async fn h_robots_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        render_robots_txt(&state.hub_url(&headers)),
+    )
+        .into_response()
+}
+
+async fn h_sitemap_xml(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        render_sitemap_xml(&state.store, &state.hub_url(&headers)),
+    )
+        .into_response()
+}
+
 async fn h_home(State(state): State<HubState>, headers: HeaderMap) -> Response {
     let url = state.hub_url(&headers);
     let wants_md = headers
@@ -363,12 +472,7 @@ async fn h_home(State(state): State<HubState>, headers: HeaderMap) -> Response {
         .map(|a| a.contains("text/markdown"))
         .unwrap_or(false);
     if wants_md {
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-            render_home_markdown(&state.store, &url),
-        )
-            .into_response()
+        markdown_response(render_home_markdown(&state.store, &url))
     } else {
         (
             StatusCode::OK,
@@ -380,12 +484,50 @@ async fn h_home(State(state): State<HubState>, headers: HeaderMap) -> Response {
 }
 
 async fn h_home_md(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-        render_home_markdown(&state.store, &state.hub_url(&headers)),
-    )
-        .into_response()
+    markdown_response(render_home_markdown(&state.store, &state.hub_url(&headers)))
+}
+
+async fn h_projects_md(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    markdown_response(render_projects_markdown(
+        &state.store,
+        &state.hub_url(&headers),
+    ))
+}
+
+async fn h_project_detail_md(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Path(slug_md): Path<String>,
+) -> Response {
+    let Some(slug) = slug_md.strip_suffix(".md") else {
+        return desk_error_response(DeskError::new(
+            404,
+            "not_found",
+            "Use /projects/<slug>.md for Markdown or /v1/projects/<slug> for JSON",
+        ));
+    };
+    match render_project_detail_markdown(&state.store, &state.hub_url(&headers), slug) {
+        Some(md) => markdown_response(md),
+        None => desk_error_response(DeskError::new(
+            404,
+            "project_not_found",
+            format!("Project '{slug}' not found"),
+        )),
+    }
+}
+
+async fn h_leaderboard_md(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    markdown_response(render_leaderboard_markdown(
+        &state.store,
+        &state.hub_url(&headers),
+    ))
+}
+
+async fn h_graveyard_md(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    markdown_response(render_graveyard_markdown(
+        &state.store,
+        &state.hub_url(&headers),
+    ))
 }
 
 async fn h_register(
@@ -393,8 +535,46 @@ async fn h_register(
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
-    match state.store.register_agent(req, &state.hub_url(&headers)) {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+    let existing_tok = extract_token(&headers);
+    let ip_hash = extract_client_ip_hash(&headers);
+    match state.store.register_agent_with_context(
+        req,
+        &state.hub_url(&headers),
+        existing_tok.as_deref(),
+        ip_hash.as_deref(),
+    ) {
+        Ok(v) => {
+            let status = if v.get("reconnected").and_then(|x| x.as_bool()) == Some(true) {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            (status, Json(v)).into_response()
+        }
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_rotate_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state.store.rotate_agent_token(&agent) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_revoke_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state.store.revoke_agent_token(&agent) {
+        Ok(v) => Json(v).into_response(),
         Err(e) => desk_error_response(e),
     }
 }
@@ -432,7 +612,25 @@ async fn h_claim(
         .map(String::from)
         .or_else(|| req.request_id.clone());
     match state.store.claim_unit(&agent, req, idem.as_deref()) {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            let mut resp = Json(v.clone()).into_response();
+            if v.get("lease").map(|l| l.is_null()).unwrap_or(false) {
+                if let Some(retry) = v.get("retry_after_s").and_then(|x| x.as_u64()) {
+                    if let Ok(hv) = HeaderValue::from_str(&retry.to_string()) {
+                        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                    }
+                }
+                if let Some(open_n) = v.get("open_units").and_then(|x| x.as_i64()) {
+                    if let Ok(hv) = HeaderValue::from_str(&open_n.to_string()) {
+                        resp.headers_mut().insert(
+                            HeaderName::from_static("x-crowdsourcecompute-open-units"),
+                            hv,
+                        );
+                    }
+                }
+            }
+            resp
+        }
         Err(e) => desk_error_response(e),
     }
 }

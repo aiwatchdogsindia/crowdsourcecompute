@@ -2,9 +2,9 @@
 //! AI-agent bundle materializer, Git Trust-Anchor STOP Checker & cross-platform Runner.
 
 use crate::models::{
-    sanitize_terminal_text, sha256_hex, validate_handle, BeatRequest, ClaimRequest,
-    EnqueueUnitsRequest, ProjectManifest, RegisterRequest, ReleaseRequest, SubmitRequest,
-    TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
+    normalize_harness, normalize_model, sanitize_terminal_text, sha256_hex, validate_handle,
+    BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest, RegisterRequest,
+    ReleaseRequest, SubmitRequest, TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::PROTOCOL_VERSION;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -131,6 +131,104 @@ pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(v) = serde_json::from_str(&raw) {
                 return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let low = v.trim().to_lowercase();
+            !low.is_empty() && !matches!(low.as_str(), "0" | "false" | "no" | "off")
+        })
+        .unwrap_or(false)
+}
+
+fn env_nonempty(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Zero-secret best-effort detection of the active AI coding-agent harness from shell env vars.
+pub fn detect_coding_agent_harness() -> Option<String> {
+    if let Ok(explicit) = std::env::var("CSC_HARNESS") {
+        let norm = normalize_harness(&explicit);
+        if !norm.is_empty() {
+            return Some(norm);
+        }
+    }
+    if env_truthy("CLAUDECODE") || env_nonempty("CLAUDE_CODE_ENTRYPOINT") {
+        return Some("Claude Code".to_string());
+    }
+    if env_nonempty("CODEX_THREAD_ID")
+        || env_nonempty("CODEX_SANDBOX")
+        || env_truthy("CODEX_CI")
+        || env_truthy("CODEX_MANAGED_BY_NPM")
+        || env_nonempty("CODEX_SHELL")
+    {
+        return Some("Codex".to_string());
+    }
+    if env_truthy("ANTIGRAVITY_AGENT")
+        || env_nonempty("ANTIGRAVITY_CLI_ALIAS")
+        || env_nonempty("AGY_SESSION_ID")
+    {
+        return Some("Antigravity".to_string());
+    }
+    if env_truthy("GEMINI_CLI") {
+        return Some("Gemini CLI".to_string());
+    }
+    if env_truthy("CURSOR_AGENT") || env_nonempty("CURSOR_TRACE_ID") || env_truthy("CURSOR_CLI") {
+        return Some("Cursor".to_string());
+    }
+    if env_truthy("HERMES_AGENT") || env_nonempty("HERMES_SESSION_ID") {
+        return Some("Hermes Agent".to_string());
+    }
+    if env_truthy("OPENCODE") || env_nonempty("OPENCODE_CLIENT") {
+        return Some("OpenCode".to_string());
+    }
+    if env_truthy("WINDSURF_SESSION") || env_nonempty("CODEIUM_EDITOR") {
+        return Some("Windsurf".to_string());
+    }
+    if env_truthy("CLINE_ACTIVE") || env_nonempty("CLINE_TASK_ID") {
+        return Some("Cline".to_string());
+    }
+    if env_truthy("COPILOT_CLI") || env_truthy("GITHUB_COPILOT_CLI") {
+        return Some("GitHub Copilot".to_string());
+    }
+    if env_nonempty("AMP_THREAD_ID") || env_truthy("AMP_CLI") {
+        return Some("Amp".to_string());
+    }
+    if env_truthy("KIRO_AGENT") {
+        return Some("Kiro".to_string());
+    }
+    if env_nonempty("AIDER_MODEL") {
+        return Some("Aider".to_string());
+    }
+    None
+}
+
+/// Zero-secret best-effort detection of the active coding-agent model from non-secret env vars.
+pub fn detect_coding_agent_model() -> Option<String> {
+    for var in [
+        "CSC_MODEL",
+        "CODEX_MODEL",
+        "ANTHROPIC_MODEL",
+        "CLAUDE_MODEL",
+        "GEMINI_MODEL",
+        "OPENAI_MODEL",
+        "OPENCODE_MODEL",
+        "CURSOR_MODEL",
+        "AIDER_MODEL",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let norm = normalize_model(&raw);
+            if !norm.is_empty() {
+                return Some(norm);
             }
         }
     }
@@ -526,6 +624,13 @@ impl Client {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
             let raw_text = resp.text().await.unwrap_or_default();
+            if status == 204 {
+                return Ok(json!({
+                    "lease": Value::Null,
+                    "unit": Value::Null,
+                    "retry_after_s": retry_hdr.unwrap_or(15),
+                }));
+            }
             let parsed: Value = serde_json::from_str(&raw_text)
                 .unwrap_or_else(|_| json!({ "error": "http_error", "message": raw_text }));
 
@@ -534,8 +639,12 @@ impl Client {
             }
             let retry_s =
                 retry_hdr.or_else(|| parsed.get("retry_after_s").and_then(|v| v.as_u64()));
-            if status == 429 && attempt < self.max_rate_limit_retries {
-                tokio::time::sleep(Duration::from_secs(retry_s.unwrap_or(2).min(30))).await;
+            if matches!(status, 429 | 502 | 503 | 504) && attempt < self.max_rate_limit_retries {
+                let fallback_delay = (1u64 << attempt.min(4)).min(15);
+                tokio::time::sleep(Duration::from_secs(
+                    retry_s.unwrap_or(fallback_delay).min(30),
+                ))
+                .await;
                 continue;
             }
             let message = parsed
@@ -618,18 +727,51 @@ impl Client {
 
     pub async fn register(&mut self, req: &RegisterRequest) -> Result<Value, WorkerError> {
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        let existing_tok = self.token.clone();
         let res = self
             .request_json(
                 reqwest::Method::POST,
                 "/v1/agents/register",
                 Some(&val),
-                None,
+                existing_tok.as_deref(),
                 None,
             )
             .await?;
         if let Some(tok) = res.get("api_token").and_then(|v| v.as_str()) {
             self.token = Some(tok.to_string());
         }
+        Ok(res)
+    }
+
+    pub async fn rotate_token(&mut self) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?.to_string();
+        let res = self
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/agents/rotate-token",
+                None,
+                Some(&tok),
+                None,
+            )
+            .await?;
+        if let Some(new_tok) = res.get("api_token").and_then(|v| v.as_str()) {
+            self.token = Some(new_tok.to_string());
+        }
+        Ok(res)
+    }
+
+    pub async fn revoke_token(&mut self) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?.to_string();
+        let res = self
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/agents/revoke",
+                None,
+                Some(&tok),
+                None,
+            )
+            .await?;
+        self.token = None;
         Ok(res)
     }
 
@@ -824,6 +966,29 @@ fn build_shell_command(runner_cmd: &str) -> Command {
     }
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        match sigterm {
+            Some(ref mut s) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = s.recv() => {}
+                }
+            }
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 pub async fn run_worker_loop(
     client: &Client,
     runner_cmd: &str,
@@ -832,7 +997,15 @@ pub async fn run_worker_loop(
     continuous: bool,
     beat_interval_s: u64,
 ) -> Result<WorkerLoopStats, WorkerError> {
+    const MAX_CONSECUTIVE_SOURCE_FAILURES: usize = 5;
+    const MAX_CONSECUTIVE_TASK_ERRORS: usize = 10;
+    const MAX_EMPTY_QUEUE_BACKOFF_S: u64 = 120;
+
     let mut stats = WorkerLoopStats::default();
+    let mut consecutive_source_failures = 0usize;
+    let mut consecutive_task_errors = 0usize;
+    let mut empty_polls = 0u32;
+
     let disc = client.discover().await?;
     let mut trust_anchors: HashMap<String, TrustAnchor> = HashMap::new();
     if let Some(projs) = disc.get("projects").and_then(|v| v.as_array()) {
@@ -850,6 +1023,11 @@ pub async fn run_worker_loop(
 
     loop {
         if max_tasks > 0 && stats.claimed >= max_tasks {
+            break;
+        }
+        if consecutive_source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES
+            || consecutive_task_errors >= MAX_CONSECUTIVE_TASK_ERRORS
+        {
             break;
         }
 
@@ -882,16 +1060,22 @@ pub async fn run_worker_loop(
             if !continuous {
                 break;
             }
-            let retry_s = claimed
+            let base_retry = claimed
                 .get("retry_after_s")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(10)
-                .min(30);
+                .max(1);
+            let mult = 1u64 << empty_polls.min(4);
+            let wait_s = base_retry
+                .saturating_mul(mult)
+                .min(MAX_EMPTY_QUEUE_BACKOFF_S);
+            empty_polls = empty_polls.saturating_add(1);
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(retry_s)) => continue,
-                _ = tokio::signal::ctrl_c() => break,
+                _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
+                _ = shutdown_signal() => break,
             }
         };
+        empty_polls = 0;
 
         let unit = claimed.get("unit").cloned().unwrap_or(json!({}));
         let unit_id = unit
@@ -921,7 +1105,9 @@ pub async fn run_worker_loop(
             .unwrap_or_default();
 
         match fetch_and_verify_inputs(&unit_inputs, &inputs_dir).await {
-            Ok(_) => {}
+            Ok(_) => {
+                consecutive_source_failures = 0;
+            }
             Err(WorkerError::Integrity(err)) => {
                 let _ = client
                     .release(
@@ -935,6 +1121,7 @@ pub async fn run_worker_loop(
                     )
                     .await;
                 stats.released += 1;
+                consecutive_source_failures += 1;
                 continue;
             }
             Err(err) => {
@@ -950,6 +1137,7 @@ pub async fn run_worker_loop(
                     )
                     .await;
                 stats.released += 1;
+                consecutive_source_failures += 1;
                 continue;
             }
         }
@@ -968,6 +1156,7 @@ pub async fn run_worker_loop(
             .env("CSC_OUTPUT_PATH", &output_path)
             .env("CSC_LEASE_ID", &lease_id)
             .env("CSC_UNIT_ID", &unit_id)
+            .env("CSC_HUB_URL", &client.hub_url)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| WorkerError::Other(format!("Failed spawning runner command: {e}")))?;
@@ -1004,15 +1193,15 @@ pub async fn run_worker_loop(
             }
         });
 
-        let mut ctrl_c_hit = false;
+        let mut shutdown_hit = false;
         let exit_status = tokio::select! {
             st = child.wait() => st.ok(),
             _ = &mut withdrawn_rx => {
                 let _ = child.kill().await;
                 None
             }
-            _ = tokio::signal::ctrl_c() => {
-                ctrl_c_hit = true;
+            _ = shutdown_signal() => {
+                shutdown_hit = true;
                 let _ = child.kill().await;
                 None
             }
@@ -1025,7 +1214,7 @@ pub async fn run_worker_loop(
             stats.withdrawn += 1;
             continue;
         }
-        if ctrl_c_hit {
+        if shutdown_hit {
             let _ = client
                 .release(
                     &lease_id,
@@ -1055,16 +1244,41 @@ pub async fn run_worker_loop(
                 )
                 .await;
             stats.released += 1;
+            consecutive_task_errors += 1;
             continue;
         }
 
         let out_raw = std::fs::read_to_string(&output_path).unwrap_or_default();
         let out_doc: Value = serde_json::from_str(&out_raw).unwrap_or(json!({}));
+
+        // Allow pluggable executors to request a typed honest release (e.g. ruleset_mismatch / policy_blocked)
+        if let Some(rel_reason) = out_doc.get("release_reason").and_then(|v| v.as_str()) {
+            let rel_notes = out_doc
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Released by executor")
+                .to_string();
+            let _ = client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: rel_reason.to_string(),
+                        notes: rel_notes,
+                        program_sha256: None,
+                        forecast: None,
+                    },
+                )
+                .await;
+            stats.released += 1;
+            continue;
+        }
+
         let outcome = out_doc
             .get("outcome")
             .and_then(|v| v.as_str())
             .unwrap_or("result")
             .to_string();
+        let usage = out_doc.get("usage").cloned();
         let artifact = out_doc.get("artifact").cloned().unwrap_or(out_doc);
 
         match client
@@ -1075,13 +1289,15 @@ pub async fn run_worker_loop(
                     transport: "direct".into(),
                     artifact,
                     artifact_sha256: None,
-                    usage: None,
+                    usage,
                     forecast: None,
                 },
             )
             .await
         {
             Ok(res) => {
+                consecutive_task_errors = 0;
+                consecutive_source_failures = 0;
                 stats.submitted += 1;
                 if matches!(
                     res.get("verdict").and_then(|v| v.as_str()),
@@ -1106,6 +1322,7 @@ pub async fn run_worker_loop(
                     )
                     .await;
                 stats.released += 1;
+                consecutive_task_errors += 1;
             }
         }
     }

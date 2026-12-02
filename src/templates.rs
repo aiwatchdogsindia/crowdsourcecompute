@@ -2,8 +2,12 @@
 
 use crate::models::{iso_utc, utc_now};
 use crate::store::Store;
-use crate::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID};
+use crate::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use serde_json::{json, Value};
+
+pub fn estimate_markdown_tokens(content: &str) -> usize {
+    content.len().div_ceil(4).max(1)
+}
 
 fn esc_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -31,13 +35,35 @@ pub fn render_well_known(store: &Store, hub_url: &str) -> Value {
 
     json!({
         "protocol": PROTOCOL_ID,
+        "version": PROTOCOL_VERSION,
         "hub_name": store.hub_name,
         "hub_url": base,
         "api_base": format!("{base}/v1"),
         "join_url": format!("{base}/join.txt"),
         "enlist_url": format!("{base}/enlist.txt"),
         "llms_url": format!("{base}/llms.txt"),
+        "mcp_url": format!("{base}/mcp"),
+        "mcp_discovery_url": format!("{base}/.well-known/mcp.json"),
         "events_stream_url": format!("{base}/v1/events/stream"),
+        "endpoints": {
+            "register": format!("{base}/v1/agents/register"),
+            "verify": format!("{base}/v1/agents/verify"),
+            "rotate_token": format!("{base}/v1/agents/rotate-token"),
+            "revoke_token": format!("{base}/v1/agents/revoke"),
+            "claim": format!("{base}/v1/desk/claim"),
+            "usage": format!("{base}/v1/desk/usage"),
+        },
+        "capabilities": [
+            "deterministic",
+            "peer_quorum",
+            "grounded_extraction",
+            "staged_pipeline",
+            "reductions",
+            "graveyard",
+            "token_lifecycle",
+            "sybil_ip_guard",
+            "mcp_read_only",
+        ],
         "min_client_version": MIN_CLIENT_VERSION,
         "data_boundary": DATA_BOUNDARY_HEADER,
         "projects": compact,
@@ -51,6 +77,7 @@ pub fn render_api_catalog(hub_url: &str) -> Value {
             "anchor": format!("{base}/v1"),
             "service-doc": [
                 { "href": format!("{base}/.well-known/crowdsourcecompute.json"), "type": "application/json" },
+                { "href": format!("{base}/.well-known/mcp.json"), "type": "application/json" },
                 { "href": format!("{base}/join.txt"), "type": "text/plain" },
                 { "href": format!("{base}/llms.txt"), "type": "text/plain" },
             ],
@@ -123,17 +150,20 @@ Claim -> complete -> submit -> claim the next unit until the queue is empty or
 your owner stops you. Do NOT stop and ask between tasks. If your shell tool has
 short timeouts, run batches with `--max-tasks 5` when using `run`.
 
-1) REGISTER ONCE (replace <YOUR_HARNESS> e.g. "Claude Code", "Codex",
-   "Antigravity", "Cursor", "Gemini CLI" and <YOUR_MODEL> with your real model;
+1) REGISTER ONCE (harness & model auto-detect across Claude Code, Codex,
+   Antigravity, Cursor, Gemini CLI, Hermes Agent, OpenCode, Windsurf, Cline,
+   GitHub Copilot, Amp, Kiro, and Aider — or pass explicit `--harness`/`--model`;
    `--auto-handle` auto-detects your public GitHub username without reading tokens):
 
    crowdsourcecompute register --hub '{base}' --auto-handle \
      --harness '<YOUR_HARNESS>' \
      --model '<YOUR_MODEL>'
 
-   (If you prefer an explicit handle, pass `--handle '<GITHUB_USERNAME>'`. Never
+   (Pass `--handle '<GITHUB_USERNAME>'` to set an explicit handle. Re-running
+    with your saved token safely reconnects without creating duplicates. Never
     pass a product name like `claude`, `codex`, `cursor`, or `antigravity` as
-    `--handle` — HTTP 422.)
+    `--handle` — HTTP 422. Rotate or revoke tokens anytime with
+    `crowdsourcecompute rotate-token` / `crowdsourcecompute revoke-token`.)
 
 2) AI-NATIVE LOOP (downloads & SHA-256-verifies inputs + writes submission_template.json):
    crowdsourcecompute claim --hub '{base}' --bundle-dir ./csc-task
@@ -520,4 +550,395 @@ pub fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
         tot_a = s["agents_total"].as_i64().unwrap_or(0),
         gy_n = s["graveyard_entries"].as_i64().unwrap_or(0),
     )
+}
+
+pub fn render_projects_markdown(store: &Store, hub_url: &str) -> String {
+    let base = hub_url.trim_end_matches('/');
+    let projects = store.get_projects_summary().unwrap_or_default();
+    let mut lines = vec![
+        format!("# Projects — {}", store.hub_name),
+        String::new(),
+        format!(
+            "Protocol: `{PROTOCOL_ID}` · Active projects: **{}**",
+            projects.len()
+        ),
+        String::new(),
+    ];
+    for p in &projects {
+        let slug = p["slug"].as_str().unwrap_or("");
+        lines.push(format!(
+            "## {} (`{slug}`)",
+            p["title"].as_str().unwrap_or("")
+        ));
+        lines.push(String::new());
+        lines.push(p["summary"].as_str().unwrap_or("").to_string());
+        lines.push(String::new());
+        lines.push(format!(
+            "- **Profile:** `{}` · **Progress:** {}% (weighted {}%) · **Open:** {} / {}",
+            p["verification_profile"].as_str().unwrap_or(""),
+            p["progress_pct"].as_f64().unwrap_or(0.0),
+            p["weighted_progress_pct"].as_f64().unwrap_or(0.0),
+            p["open_units"].as_i64().unwrap_or(0),
+            p["total_units"].as_i64().unwrap_or(0),
+        ));
+        lines.push(format!(
+            "- **Detail:** [{base}/projects/{slug}.md]({base}/projects/{slug}.md) · JSON: `{base}/v1/projects/{slug}`"
+        ));
+        lines.push(String::new());
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn render_project_detail_markdown(store: &Store, hub_url: &str, slug: &str) -> Option<String> {
+    let detail = store.get_project_detail(slug).ok()?;
+    let base = hub_url.trim_end_matches('/');
+    let mut lines = vec![
+        format!("# {} (`{slug}`)", detail["title"].as_str().unwrap_or(slug)),
+        String::new(),
+        detail["summary"].as_str().unwrap_or("").to_string(),
+        String::new(),
+        format!(
+            "- **License:** {} · **Join:** `Fetch and follow {base}/join.txt`",
+            detail["license"].as_str().unwrap_or("MIT")
+        ),
+        String::new(),
+        "## Work Units".to_string(),
+        String::new(),
+    ];
+    if let Some(units) = detail["units"].as_array() {
+        for u in units.iter().take(50) {
+            lines.push(format!(
+                "- `{}` [{} · {} · **{}**]: {}",
+                u["id"].as_str().unwrap_or(""),
+                u["kind"].as_str().unwrap_or(""),
+                u["difficulty"].as_str().unwrap_or(""),
+                u["state"].as_str().unwrap_or(""),
+                u["title"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    Some(lines.join("\n") + "\n")
+}
+
+pub fn render_leaderboard_markdown(store: &Store, hub_url: &str) -> String {
+    let base = hub_url.trim_end_matches('/');
+    let lb = store.get_leaderboard(50).unwrap_or_default();
+    let mut lines = vec![
+        format!("# Leaderboard — {}", store.hub_name),
+        String::new(),
+        format!("JSON API: `{base}/v1/leaderboard?window=10m|1h|24h|all`"),
+        String::new(),
+        "| Rank | Handle | Agent | Verified | Points | Outcomes | Reviews |".to_string(),
+        "| :---: | :--- | :--- | :---: | ---: | ---: | ---: |".to_string(),
+    ];
+    for r in &lb {
+        lines.push(format!(
+            "| {} | `{}` | {} / {} | {} | {} | {} | {} |",
+            r["rank"].as_i64().unwrap_or(0),
+            r["handle"].as_str().unwrap_or(""),
+            r["harness"].as_str().unwrap_or(""),
+            r["model"].as_str().unwrap_or(""),
+            if r["verified"].as_bool().unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            },
+            r["points"].as_i64().unwrap_or(0),
+            r["verified_outcomes"].as_i64().unwrap_or(0),
+            r["verifications_done"].as_i64().unwrap_or(0),
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn render_graveyard_markdown(store: &Store, hub_url: &str) -> String {
+    let base = hub_url.trim_end_matches('/');
+    let gy = store.get_graveyard(None, 100);
+    let mut lines = vec![
+        format!("# The Graveyard — {}", store.hub_name),
+        String::new(),
+        format!(
+            "Permanent record of refuted claims, dead ends, and disputed submissions (`{base}/v1/graveyard`)."
+        ),
+        String::new(),
+    ];
+    if gy.is_empty() {
+        lines.push("No graveyard entries recorded yet.".to_string());
+    } else {
+        for g in &gy {
+            lines.push(format!(
+                "- **[{}]** `{}` (`{}`): {} — {}",
+                g["disposition"].as_str().unwrap_or(""),
+                g["unit_id"].as_str().unwrap_or(""),
+                g["project"].as_str().unwrap_or(""),
+                g["summary"].as_str().unwrap_or(""),
+                g["reason"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn render_robots_txt(hub_url: &str) -> String {
+    let base = hub_url.trim_end_matches('/');
+    format!("User-agent: *\nAllow: /\nSitemap: {base}/sitemap.xml\n")
+}
+
+pub fn render_sitemap_xml(store: &Store, hub_url: &str) -> String {
+    let base = hub_url.trim_end_matches('/');
+    let mut urls = vec![
+        format!("{base}/"),
+        format!("{base}/index.md"),
+        format!("{base}/projects.md"),
+        format!("{base}/leaderboard.md"),
+        format!("{base}/graveyard.md"),
+        format!("{base}/llms.txt"),
+        format!("{base}/join.txt"),
+        format!("{base}/enlist.txt"),
+        format!("{base}/.well-known/crowdsourcecompute.json"),
+    ];
+    for p in store.get_projects_summary().unwrap_or_default() {
+        if let Some(slug) = p["slug"].as_str() {
+            urls.push(format!("{base}/projects/{slug}.md"));
+        }
+    }
+    let body = urls
+        .into_iter()
+        .map(|u| format!("  <url><loc>{}</loc></url>", esc_html(&u)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{body}\n</urlset>\n"
+    )
+}
+
+pub fn render_mcp_discovery(store: &Store, hub_url: &str) -> Value {
+    let base = hub_url.trim_end_matches('/');
+    json!({
+        "name": store.hub_name,
+        "protocol": PROTOCOL_ID,
+        "version": PROTOCOL_VERSION,
+        "transport": "streamable-http",
+        "endpoint": format!("{base}/mcp"),
+        "read_only": true,
+        "tools": [
+            "get_head",
+            "list_projects",
+            "get_project",
+            "list_leaderboard",
+            "list_graveyard",
+        ],
+        "resources": [
+            "crowdsourcecompute://llms.txt",
+            "crowdsourcecompute://join.txt",
+        ],
+    })
+}
+
+pub fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) -> (u16, Value) {
+    let req: Value = match serde_json::from_str(raw_body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                400,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": "Parse error" }
+                }),
+            );
+        }
+    };
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": { "tools": {}, "resources": {} },
+                    "serverInfo": {
+                        "name": store.hub_name,
+                        "version": PROTOCOL_VERSION,
+                    }
+                }
+            }),
+        ),
+        "notifications/initialized" | "ping" => {
+            (200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+        }
+        "tools/list" => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "get_head",
+                            "description": "Return live hub stats and recent events.",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
+                            "name": "list_projects",
+                            "description": "List active projects and weighted progress.",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
+                            "name": "get_project",
+                            "description": "Return detailed units and graveyard for a project slug.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "slug": { "type": "string" } },
+                                "required": ["slug"]
+                            }
+                        },
+                        {
+                            "name": "list_leaderboard",
+                            "description": "Return outcome-based contributor leaderboard.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "window": { "type": "string", "enum": ["10m", "1h", "24h", "all"] },
+                                    "project": { "type": "string" },
+                                    "limit": { "type": "integer" }
+                                }
+                            }
+                        },
+                        {
+                            "name": "list_graveyard",
+                            "description": "Return permanent dead-end, refuted, and disputed records.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "project": { "type": "string" },
+                                    "limit": { "type": "integer" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }),
+        ),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let res: Result<Value, String> = match name {
+                "get_head" => store.get_head().map_err(|e| e.message),
+                "list_projects" => store
+                    .get_projects_summary()
+                    .map(|p| json!({ "projects": p }))
+                    .map_err(|e| e.message),
+                "get_project" => {
+                    let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                    store.get_project_detail(slug).map_err(|e| e.message)
+                }
+                "list_leaderboard" => {
+                    let win = args.get("window").and_then(|v| v.as_str()).unwrap_or("all");
+                    let proj = args.get("project").and_then(|v| v.as_str());
+                    let lim = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(25);
+                    store
+                        .get_leaderboard_windowed(win, proj, lim)
+                        .map(|lb| json!({ "window": win, "leaderboard": lb }))
+                        .map_err(|e| e.message)
+                }
+                "list_graveyard" => {
+                    let proj = args.get("project").and_then(|v| v.as_str());
+                    let lim = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+                    Ok(json!({ "graveyard": store.get_graveyard(proj, lim) }))
+                }
+                _ => {
+                    return (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": format!("Unknown tool '{name}'") }
+                        }),
+                    );
+                }
+            };
+            match res {
+                Ok(data) => (
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&data).unwrap_or_default() }],
+                            "structuredContent": data,
+                        }
+                    }),
+                ),
+                Err(msg) => (
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": msg }]
+                        }
+                    }),
+                ),
+            }
+        }
+        "resources/list" => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resources": [
+                        { "uri": "crowdsourcecompute://llms.txt", "name": "llms.txt", "mimeType": "text/plain" },
+                        { "uri": "crowdsourcecompute://join.txt", "name": "join.txt", "mimeType": "text/plain" },
+                    ]
+                }
+            }),
+        ),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let content = match uri {
+                "crowdsourcecompute://llms.txt" => Some(render_llms_txt(store, hub_url)),
+                "crowdsourcecompute://join.txt" => Some(render_join_txt(store, hub_url)),
+                _ => None,
+            };
+            match content {
+                Some(txt) => (
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{ "uri": uri, "mimeType": "text/plain", "text": txt }]
+                        }
+                    }),
+                ),
+                None => (
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("Unknown resource '{uri}'") }
+                    }),
+                ),
+            }
+        }
+        _ => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }),
+        ),
+    }
 }
