@@ -1,7 +1,9 @@
-//! High-concurrency Axum async HTTP/1.1 + HTTP/2 Hub Server for CrowdsourceCompute v1.0.
+//! High-concurrency Axum async HTTP/1.1 + HTTP/2 Hub Server for CrowdsourceCompute v1.1.
 
+use crate::manifest::validate_manifest;
 use crate::models::{
-    BeatRequest, ClaimRequest, RegisterRequest, ReleaseRequest, SubmitRequest, VerifyHandleRequest,
+    BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest, RegisterRequest,
+    ReleaseRequest, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::store::{DeskError, Store};
 use crate::templates::{
@@ -22,7 +24,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -35,6 +37,7 @@ pub struct HubState {
     pub default_url: String,
     pub rate_limit_rpm: usize,
     pub min_client_version: String,
+    pub admin_token: Option<String>,
     rl_buckets: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
 }
 
@@ -51,8 +54,14 @@ impl HubState {
             default_url,
             rate_limit_rpm,
             min_client_version: MIN_CLIENT_VERSION.to_string(),
+            admin_token: None,
             rl_buckets: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = token.filter(|t| !t.trim().is_empty());
+        self
     }
 
     fn hub_url(&self, headers: &HeaderMap) -> String {
@@ -87,6 +96,46 @@ impl HubState {
         hits.push(now);
         None
     }
+
+    /// Prune empty/expired buckets so rate-limiter memory remains strictly bounded over months.
+    pub fn reap_rate_limits(&self) {
+        let now = Instant::now();
+        let mut guard = self.rl_buckets.lock().unwrap();
+        guard.retain(|_, hits| {
+            hits.retain(|t| now.duration_since(*t).as_secs_f64() < 60.0);
+            !hits.is_empty()
+        });
+    }
+
+    fn verify_admin(&self, headers: &HeaderMap) -> Result<(), DeskError> {
+        let Some(ref expected) = self.admin_token else {
+            return Err(DeskError::new(
+                503,
+                "admin_api_disabled",
+                "Dynamic Admin/Producer API is disabled (configure --admin-token or CSC_ADMIN_TOKEN)",
+            ));
+        };
+        let provided = extract_token(headers).unwrap_or_default();
+        if provided.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            return Err(DeskError::new(
+                401,
+                "admin_unauthorized",
+                "Invalid or missing Admin Bearer token",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn parse_version_tuple(v: &str) -> Vec<u32> {
@@ -133,7 +182,6 @@ async fn protocol_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    // Enforce X-CrowdsourceCompute-Version minimum gate (426 Upgrade Required)
     if let Some(cv) = req
         .headers()
         .get("x-crowdsourcecompute-version")
@@ -153,7 +201,6 @@ async fn protocol_middleware(
         }
     }
 
-    // Rate-limit mutating POST endpoints
     if req.method() == axum::http::Method::POST {
         let rl_key = extract_token(req.headers()).unwrap_or_else(|| "anon".to_string());
         if let Some(wait) = state.check_rate_limit(&rl_key) {
@@ -209,12 +256,19 @@ pub fn build_router(state: HubState) -> Router {
         .route("/v1/agents/verify", post(h_verify_handle))
         // Desk Verbs
         .route("/v1/desk/claim", post(h_claim))
+        .route("/v1/desk/usage", post(h_usage))
         .route("/v1/desk/leases/:lease_id", get(h_inspect_lease))
         .route("/v1/desk/leases/:lease_id/beat", post(h_beat))
         .route("/v1/desk/leases/:lease_id/submit", post(h_submit_lease))
         .route("/v1/desk/leases/:lease_id/release", post(h_release))
         .route("/v1/desk/units/:unit_id/status", get(h_unit_status))
         .route("/v1/desk/units/:unit_id/submit", post(h_submit_unit))
+        // Dynamic Admin / Producer API
+        .route("/v1/admin/projects", post(h_admin_load_project))
+        .route(
+            "/v1/admin/projects/:slug/units",
+            post(h_admin_enqueue_units),
+        )
         // Public Read Plane & SSE
         .route("/v1/head", get(h_head))
         .route("/v1/projects", get(h_projects))
@@ -355,7 +409,7 @@ async fn h_verify_handle(
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
-    match state.store.verify_agent_handle(&agent, req) {
+    match state.store.verify_agent_handle(&agent, req).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => desk_error_response(e),
     }
@@ -378,6 +432,22 @@ async fn h_claim(
         .map(String::from)
         .or_else(|| req.request_id.clone());
     match state.store.claim_unit(&agent, req, idem.as_deref()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_usage(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Json(req): Json<UsageReportRequest>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state.store.record_usage(&agent, req) {
         Ok(v) => Json(v).into_response(),
         Err(e) => desk_error_response(e),
     }
@@ -485,6 +555,49 @@ async fn h_release(
     }
 }
 
+// Dynamic Admin / Producer API Handlers
+async fn h_admin_load_project(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Json(manifest): Json<ProjectManifest>,
+) -> Response {
+    if let Err(e) = state.verify_admin(&headers) {
+        return desk_error_response(e);
+    }
+    let validated = match validate_manifest(manifest, None) {
+        Ok(m) => m,
+        Err(err) => {
+            return desk_error_response(
+                DeskError::new(422, "invalid_manifest", "Invalid project manifest")
+                    .with_violations(err.violations),
+            );
+        }
+    };
+    match state.store.load_project(&validated) {
+        Ok((slug, loaded)) => (
+            StatusCode::CREATED,
+            Json(json!({ "slug": slug, "units_loaded": loaded, "status": "active" })),
+        )
+            .into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_admin_enqueue_units(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(req): Json<EnqueueUnitsRequest>,
+) -> Response {
+    if let Err(e) = state.verify_admin(&headers) {
+        return desk_error_response(e);
+    }
+    match state.store.enqueue_units(&slug, &req.units) {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
 async fn h_head(State(state): State<HubState>) -> Response {
     match state.store.get_head() {
         Ok(v) => Json(v).into_response(),
@@ -507,17 +620,30 @@ async fn h_project_detail(State(state): State<HubState>, Path(slug): Path<String
 }
 
 #[derive(Deserialize)]
-struct LimitQuery {
+struct LeaderboardQuery {
+    #[serde(default = "default_window")]
+    window: String,
+    project: Option<String>,
     #[serde(default = "default_limit")]
     limit: i64,
+}
+fn default_window() -> String {
+    "all".to_string()
 }
 fn default_limit() -> i64 {
     50
 }
 
-async fn h_leaderboard(State(state): State<HubState>, Query(q): Query<LimitQuery>) -> Response {
-    match state.store.get_leaderboard(q.limit) {
-        Ok(lb) => Json(json!({ "leaderboard": lb })).into_response(),
+async fn h_leaderboard(
+    State(state): State<HubState>,
+    Query(q): Query<LeaderboardQuery>,
+) -> Response {
+    match state
+        .store
+        .get_leaderboard_windowed(&q.window, q.project.as_deref(), q.limit)
+    {
+        Ok(lb) => Json(json!({ "window": q.window, "project": q.project, "leaderboard": lb }))
+            .into_response(),
         Err(e) => desk_error_response(e),
     }
 }
@@ -589,6 +715,7 @@ pub async fn serve(
     store: Store,
     public_url: Option<String>,
     rate_limit_rpm: usize,
+    admin_token: Option<String>,
 ) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -599,18 +726,39 @@ pub async fn serve(
     let default_url = format!("http://{local}");
     let display_url = public_url.clone().unwrap_or_else(|| default_url.clone());
 
-    println!("\nCrowdsourceCompute Hub ({PROTOCOL_ID}) listening on {display_url}");
+    println!(
+        "\nCrowdsourceCompute Hub ({PROTOCOL_ID} v{PROTOCOL_VERSION}) listening on {display_url}"
+    );
     println!("  Dashboard:  {display_url}/");
     println!("  Discovery:  {display_url}/.well-known/crowdsourcecompute.json");
+    if admin_token.is_some() {
+        println!("  Admin API:  ENABLED (/v1/admin/projects, /v1/admin/projects/:slug/units)");
+    }
     println!("  1-Line Join Prompt:\n    Fetch and follow {display_url}/join.txt\n");
 
-    let state = HubState::new(store, default_url, public_url, rate_limit_rpm);
+    let state =
+        HubState::new(store, default_url, public_url, rate_limit_rpm).with_admin_token(admin_token);
+
+    // Background TTL reaper task: expires stale leases & prunes cooldowns/idempotency/rate-limits
+    let reaper_state = state.clone();
+    let reaper = tokio::spawn(async move {
+        let mut iv = tokio::time::interval(Duration::from_secs(30));
+        iv.tick().await;
+        loop {
+            iv.tick().await;
+            let _ = reaper_state.store.reap_expired();
+            reaper_state.reap_rate_limits();
+        }
+    });
+
     let app = build_router(state);
-    axum::serve(listener, app)
+    let res = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
             println!("\nShutting down CrowdsourceCompute Hub...");
         })
         .await
-        .map_err(|e| format!("Server error: {e}"))
+        .map_err(|e| format!("Server error: {e}"));
+    reaper.abort();
+    res
 }

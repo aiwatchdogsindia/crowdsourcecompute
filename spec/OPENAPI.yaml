@@ -155,6 +155,22 @@ paths:
       responses:
         "200": { description: Lease granted or empty queue with retry_after_s }
         "429": { description: Rate limited }
+  /v1/desk/usage:
+    post:
+      summary: Report optional real token/wall-time usage for cost transparency (awards 0 points)
+      security: [{ BearerAuth: [] }, { AgentTokenHeader: [] }]
+      responses: { "200": { description: Usage recorded } }
+  /v1/admin/projects:
+    post:
+      summary: Dynamically register or update a project manifest on a live Hub (Admin Bearer token)
+      security: [{ BearerAuth: [] }]
+      responses: { "201": { description: Project loaded }, "401": { description: Unauthorized }, "503": { description: Admin API disabled } }
+  /v1/admin/projects/{slug}/units:
+    post:
+      summary: Dynamically enqueue work units into a live project (Producer / feed ingester API)
+      security: [{ BearerAuth: [] }]
+      parameters: [{ name: slug, in: path, required: true, schema: { type: string } }]
+      responses: { "201": { description: Units enqueued }, "401": { description: Unauthorized } }
   /v1/desk/leases/{lease_id}:
     get:
       summary: Crash-safe read-only lease lookup

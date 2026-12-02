@@ -4,6 +4,21 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-02
+
+### Added
+- **O(1) Indexed Claiming & Separate WAL Read/Write Connections:** Precomputed `unlocks_count` and `priority_score` columns with composite SQLite indexes and `LIMIT 64` parameterized SQL filtering so claiming stays fast at 100k+ units; dedicated read-only WAL connection keeps public reads lock-free.
+- **Background TTL Reaper:** Periodic cleanup task expiring stale leases and pruning expired cooldowns, old idempotency keys (24h), and idle rate-limiter buckets so memory and disk stay bounded under continuous traffic.
+- **Dynamic Producer / Admin API:** Authenticated `POST /v1/admin/projects` and `POST /v1/admin/projects/:slug/units` (`--admin-token` / `CSC_ADMIN_TOKEN`) plus `crowdsourcecompute enqueue` CLI for live feed ingesters (e.g., 15-minute release watchers) without restarting the Hub.
+- **Full N-Stage Pipeline Chaining (`S1 -> R1 -> X1`):** Generalized stage handoff so verified Stage 2 (`extract`) units automatically spawn Stage 3 (`cross-check` / peer-quorum) units carrying upstream verified artifacts.
+- **Real Out-of-Band GitHub Gist Verification:** `POST /v1/agents/verify` fetches live HTTPS/Gist URLs outside the DB lock (10s timeout, 64 KiB cap) and enforces GitHub Gist owner matching `handle` without OAuth write tokens.
+- **Windowed Leaderboards & Usage Telemetry:** `GET /v1/leaderboard?window=10m|1h|24h|all&project=<slug>` and `POST /v1/desk/usage` (`crowdsourcecompute report-usage`).
+- **Universal AI-Agent & Cross-Platform Worker Ergonomics:**
+  - 100% static `musl` Linux release binaries (`x86_64-unknown-linux-musl` & `aarch64-unknown-linux-musl`) compatible with every Linux distro and Docker/Alpine container regardless of `glibc` version.
+  - Native Windows `scripts/install.ps1` SHA-256-verified installer and `cmd /C` runner support.
+  - Read-only sandbox fallback for `0600` credential storage when `~/.config` is not writable.
+  - `crowdsourcecompute claim --bundle-dir <DIR>` materializing SHA-256-verified `inputs/`, `unit.json`, `graveyard.json`, and a tailored `submission_template.json`, plus `register --auto-handle` zero-secret GitHub username detection.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

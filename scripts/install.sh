@@ -30,7 +30,7 @@ sha256_file() {
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS" in
-  Linux)  OS_TAG="unknown-linux-gnu" ;;
+  Linux)  OS_TAG="unknown-linux-musl" ;;
   Darwin) OS_TAG="apple-darwin" ;;
   *)      stop "unsupported OS: $OS" "download a release archive manually from https://github.com/$REPO/releases" ;;
 esac

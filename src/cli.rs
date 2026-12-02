@@ -1,14 +1,15 @@
-//! Unified single-binary CLI for CrowdsourceCompute Protocol (`crowdsourcecompute/1.0`).
+//! Unified single-binary CLI for CrowdsourceCompute Protocol (`crowdsourcecompute/1.0`, v1.1).
 
 use crate::hub;
 use crate::manifest::{load_manifest_file, scaffold_manifest};
 use crate::models::{
-    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, RegisterRequest, ReleaseRequest,
-    SubmitRequest, VerifyHandleRequest,
+    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, EnqueueUnitsRequest, RegisterRequest,
+    ReleaseRequest, SeedUnit, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::store::Store;
 use crate::worker::{
-    load_credentials, run_worker_loop, save_credentials, Client, StopNoticeError, WorkerError,
+    detect_public_github_handle, load_credentials, materialize_claim_bundle, run_worker_loop,
+    save_credentials, Client, StopNoticeError, WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -61,18 +62,23 @@ pub enum Commands {
         public_url: Option<String>,
         #[arg(long, default_value_t = 240)]
         rate_limit_rpm: usize,
+        #[arg(long, env = "CSC_ADMIN_TOKEN")]
+        admin_token: Option<String>,
     },
     /// Fetch /.well-known/crowdsourcecompute.json from a Hub
     Discover {
         #[arg(long)]
         hub: String,
     },
-    /// Register a contributor agent and store its scoped token (0600)
+    /// Register a contributor agent and store its scoped token (0600, sandbox-safe)
     Register {
         #[arg(long)]
         hub: String,
         #[arg(long)]
         handle: Option<String>,
+        /// Auto-detect public GitHub username via git config / gh (never reads tokens)
+        #[arg(long)]
+        auto_handle: bool,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -84,7 +90,7 @@ pub enum Commands {
         #[arg(long, default_value = "")]
         region: String,
     },
-    /// Verify handle ownership via out-of-band proof
+    /// Verify handle ownership via a public GitHub Gist URL or signed challenge proof
     VerifyHandle {
         #[arg(long)]
         hub: String,
@@ -92,12 +98,12 @@ pub enum Commands {
         handle: Option<String>,
         #[arg(long)]
         token: Option<String>,
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         proof_text: String,
         #[arg(long, default_value = "")]
         proof_url: String,
     },
-    /// Claim an open work unit with an atomic exclusive lease
+    /// Claim an open work unit with an atomic exclusive lease (optional --bundle-dir for AI agents)
     Claim {
         #[arg(long)]
         hub: String,
@@ -119,6 +125,9 @@ pub enum Commands {
         concurrent: bool,
         #[arg(long)]
         no_prefer_verify: bool,
+        /// Materialize verified inputs, unit.json, graveyard.json & submission_template.json here
+        #[arg(long)]
+        bundle_dir: Option<PathBuf>,
     },
     /// Send a lease heartbeat and live whisper
     Beat {
@@ -187,6 +196,37 @@ pub enum Commands {
         program_sha256: Option<String>,
         #[arg(long)]
         forecast: Option<f64>,
+    },
+    /// Report optional real token/wall-time usage for cost transparency (0 points)
+    ReportUsage {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, required = true)]
+        unit_id: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        input_tokens: u64,
+        #[arg(long, default_value_t = 0)]
+        cached_input_tokens: u64,
+        #[arg(long, default_value_t = 0)]
+        output_tokens: u64,
+        #[arg(long, default_value_t = 0.0)]
+        wall_time_s: f64,
+    },
+    /// Producer API helper: enqueue new units dynamically into a live Hub
+    Enqueue {
+        #[arg(long)]
+        hub: String,
+        #[arg(long, env = "CSC_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long)]
+        project: String,
+        /// Path to JSON file containing either an array of SeedUnits or {"units": [...]}
+        #[arg(long)]
+        units_file: PathBuf,
     },
     /// Run continuous claim -> beat -> solve -> submit worker loop
     Run {
@@ -306,6 +346,7 @@ pub async fn run() -> Result<u8, String> {
             port,
             public_url,
             rate_limit_rpm,
+            admin_token,
         } => {
             let store = Store::open(&db, name)?;
             for mpath in manifest {
@@ -316,7 +357,14 @@ pub async fn run() -> Result<u8, String> {
                     mpath.display()
                 );
             }
-            hub::serve(&format!("{host}:{port}"), store, public_url, rate_limit_rpm).await?;
+            hub::serve(
+                &format!("{host}:{port}"),
+                store,
+                public_url,
+                rate_limit_rpm,
+                admin_token,
+            )
+            .await?;
             Ok(0)
         }
         Commands::Discover { hub } => {
@@ -332,6 +380,7 @@ pub async fn run() -> Result<u8, String> {
         Commands::Register {
             hub,
             handle,
+            auto_handle,
             display_name,
             harness,
             model,
@@ -339,9 +388,16 @@ pub async fn run() -> Result<u8, String> {
             region,
         } => {
             let mut client = resolve_client(&hub, None, None, false)?;
+            let resolved_handle = handle.or_else(|| {
+                if auto_handle {
+                    detect_public_github_handle()
+                } else {
+                    None
+                }
+            });
             let caps = capabilities.map(|c| c.split(',').map(String::from).collect());
             let req = RegisterRequest {
-                handle,
+                handle: resolved_handle,
                 display_name,
                 agent: AgentDescriptor {
                     harness,
@@ -400,6 +456,7 @@ pub async fn run() -> Result<u8, String> {
             max_tokens,
             concurrent,
             no_prefer_verify,
+            bundle_dir,
         } => {
             let client = resolve_client(&hub, token, handle.as_deref(), true)?;
             let req = ClaimRequest {
@@ -417,7 +474,49 @@ pub async fn run() -> Result<u8, String> {
                 request_id: None,
             };
             match client.claim(&req, None).await {
-                Ok(v) => {
+                Ok(mut v) => {
+                    if let (Some(dir), Some(lease_id)) = (
+                        bundle_dir,
+                        v.pointer("/lease/lease_id")
+                            .and_then(|x| x.as_str())
+                            .map(String::from),
+                    ) {
+                        match materialize_claim_bundle(&v, &dir).await {
+                            Ok(bundle_info) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("bundle".into(), bundle_info);
+                                }
+                            }
+                            Err(WorkerError::Integrity(err)) => {
+                                let _ = client
+                                    .release(
+                                        &lease_id,
+                                        &ReleaseRequest {
+                                            reason: "source_integrity_failed".into(),
+                                            notes: err.to_string(),
+                                            program_sha256: None,
+                                            forecast: None,
+                                        },
+                                    )
+                                    .await;
+                                return Err(format!("Released lease {lease_id}: {err}"));
+                            }
+                            Err(err) => {
+                                let _ = client
+                                    .release(
+                                        &lease_id,
+                                        &ReleaseRequest {
+                                            reason: "source_unavailable".into(),
+                                            notes: err.to_string(),
+                                            program_sha256: None,
+                                            forecast: None,
+                                        },
+                                    )
+                                    .await;
+                                return Err(format!("Released lease {lease_id}: {err}"));
+                            }
+                        }
+                    }
                     jprint(&v);
                     Ok(0)
                 }
@@ -535,6 +634,62 @@ pub async fn run() -> Result<u8, String> {
                         forecast,
                     },
                 )
+                .await
+            {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::ReportUsage {
+            hub,
+            handle,
+            token,
+            unit_id,
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+            wall_time_s,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let req = UsageReportRequest {
+                unit_ids: unit_id,
+                usage: json!({
+                    "input_tokens": input_tokens,
+                    "cached_input_tokens": cached_input_tokens,
+                    "output_tokens": output_tokens,
+                    "wall_time_s": wall_time_s,
+                }),
+            };
+            match client.report_usage(&req).await {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Enqueue {
+            hub,
+            admin_token,
+            project,
+            units_file,
+        } => {
+            let client = resolve_client(&hub, None, None, false)?;
+            let raw = std::fs::read_to_string(&units_file)
+                .map_err(|e| format!("Failed reading {}: {e}", units_file.display()))?;
+            let val: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON: {e}"))?;
+            let units: Vec<SeedUnit> = if val.is_array() {
+                serde_json::from_value(val).map_err(|e| format!("Invalid units array: {e}"))?
+            } else {
+                serde_json::from_value(val.get("units").cloned().unwrap_or(json!([])))
+                    .map_err(|e| format!("Invalid units field: {e}"))?
+            };
+            match client
+                .admin_enqueue_units(&admin_token, &project, &EnqueueUnitsRequest { units })
                 .await
             {
                 Ok(v) => {

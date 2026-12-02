@@ -1,8 +1,10 @@
-//! Async Worker Client, 0600 Token Store, Git Trust-Anchor STOP Checker & Continuous Runner.
+//! Async Worker Client, sandbox-safe 0600 Token Store, GitHub handle auto-detect,
+//! AI-agent bundle materializer, Git Trust-Anchor STOP Checker & cross-platform Runner.
 
 use crate::models::{
-    sanitize_terminal_text, sha256_hex, BeatRequest, ClaimRequest, RegisterRequest, ReleaseRequest,
-    SubmitRequest, TrustAnchor, UnitInput, VerifyHandleRequest,
+    sanitize_terminal_text, sha256_hex, validate_handle, BeatRequest, ClaimRequest,
+    EnqueueUnitsRequest, ProjectManifest, RegisterRequest, ReleaseRequest, SubmitRequest,
+    TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::PROTOCOL_VERSION;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -65,27 +67,34 @@ pub fn token_store_dir() -> PathBuf {
         .join("tokens")
 }
 
-pub fn token_file_path(hub_url: &str, handle: Option<&str>) -> PathBuf {
+fn fallback_token_store_dir() -> PathBuf {
+    std::env::temp_dir().join("crowdsourcecompute-tokens")
+}
+
+pub fn token_file_path_in(dir: &Path, hub_url: &str, handle: Option<&str>) -> PathBuf {
     let hub_key = &sha256_hex(hub_url.trim_end_matches('/').as_bytes())[..12];
     let suffix = handle
         .map(|h| h.trim().to_lowercase())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "default".to_string());
-    token_store_dir().join(format!("{hub_key}-{suffix}.json"))
+    dir.join(format!("{hub_key}-{suffix}.json"))
 }
 
-pub fn save_credentials(hub_url: &str, creds: &Value) -> Result<PathBuf, String> {
-    let dir = token_store_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating token dir: {e}"))?;
+pub fn token_file_path(hub_url: &str, handle: Option<&str>) -> PathBuf {
+    token_file_path_in(&token_store_dir(), hub_url, handle)
+}
+
+fn try_write_tokens(dir: &Path, hub_url: &str, creds: &Value) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
 
     let handle = creds.get("handle").and_then(|v| v.as_str());
-    let primary = token_file_path(hub_url, handle);
-    let fallback = token_file_path(hub_url, None);
+    let primary = token_file_path_in(dir, hub_url, handle);
+    let fallback = token_file_path_in(dir, hub_url, None);
     let bytes = serde_json::to_vec_pretty(creds).map_err(|e| e.to_string())?;
 
     for p in [&primary, &fallback] {
@@ -99,6 +108,15 @@ pub fn save_credentials(hub_url: &str, creds: &Value) -> Result<PathBuf, String>
     Ok(primary)
 }
 
+/// Saves scoped credentials at 0600, automatically falling back to a private temp dir
+/// when ~/.config is read-only (e.g. locked cloud agent sandboxes).
+pub fn save_credentials(hub_url: &str, creds: &Value) -> Result<PathBuf, String> {
+    match try_write_tokens(&token_store_dir(), hub_url, creds) {
+        Ok(p) => Ok(p),
+        Err(_) => try_write_tokens(&fallback_token_store_dir(), hub_url, creds),
+    }
+}
+
 pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
     if let Ok(env_tok) = std::env::var("CSC_TOKEN") {
         if !env_tok.trim().is_empty() {
@@ -108,9 +126,167 @@ pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
             }));
         }
     }
-    let path = token_file_path(hub_url, handle);
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    for dir in [token_store_dir(), fallback_token_store_dir()] {
+        let path = token_file_path_in(&dir, hub_url, handle);
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(v) = serde_json::from_str(&raw) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Zero-secret public GitHub username detection (never reads tokens or credential files).
+pub fn detect_public_github_handle() -> Option<String> {
+    // 1. `git config --get github.user`
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["config", "--get", "github.user"])
+        .output()
+    {
+        if out.status.success() {
+            let cand = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+            if validate_handle(&cand).is_empty() {
+                return Some(cand);
+            }
+        }
+    }
+    // 2. `gh api user --jq .login` (only if gh is already authenticated; reads no token files)
+    if let Ok(out) = std::process::Command::new("gh")
+        .args(["api", "user", "--jq", ".login"])
+        .output()
+    {
+        if out.status.success() {
+            let cand = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+            if validate_handle(&cand).is_empty() {
+                return Some(cand);
+            }
+        }
+    }
+    // 3. GitHub noreply email (`12345+username@users.noreply.github.com`)
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["config", "--get", "user.email"])
+        .output()
+    {
+        if out.status.success() {
+            let email = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+            if let Some(local) = email.strip_suffix("@users.noreply.github.com") {
+                let user = local.rsplit('+').next().unwrap_or(local);
+                if validate_handle(user).is_empty() {
+                    return Some(user.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Write a clean local workspace bundle for AI coding agents (`unit.json`, `graveyard.json`,
+/// verified `inputs/*`, and a tailored `submission_template.json`).
+pub async fn materialize_claim_bundle(
+    claimed: &Value,
+    bundle_dir: &Path,
+) -> Result<Value, WorkerError> {
+    std::fs::create_dir_all(bundle_dir).map_err(|e| WorkerError::Other(e.to_string()))?;
+    let unit = claimed.get("unit").cloned().unwrap_or(json!({}));
+    let inputs_dir = bundle_dir.join("inputs");
+    let unit_inputs: Vec<UnitInput> = unit
+        .get("inputs")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    let fetched = fetch_and_verify_inputs(&unit_inputs, &inputs_dir).await?;
+
+    let unit_path = bundle_dir.join("unit.json");
+    let gy_path = bundle_dir.join("graveyard.json");
+    let tpl_path = bundle_dir.join("submission_template.json");
+
+    std::fs::write(
+        &unit_path,
+        serde_json::to_vec_pretty(claimed).unwrap_or_default(),
+    )
+    .map_err(|e| WorkerError::Other(e.to_string()))?;
+    std::fs::write(
+        &gy_path,
+        serde_json::to_vec_pretty(
+            &claimed
+                .get("graveyard_context")
+                .cloned()
+                .unwrap_or(json!([])),
+        )
+        .unwrap_or_default(),
+    )
+    .map_err(|e| WorkerError::Other(e.to_string()))?;
+
+    let kind = unit
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("execute");
+    let (default_outcome, template) = match kind {
+        "discover" => (
+            "discovery",
+            json!({
+                "sources": [{
+                    "name": "official-document.pdf",
+                    "url": "https://...",
+                    "sha256": "<64-char sha256 from `crowdsourcecompute fingerprint`>",
+                    "metadata": {}
+                }]
+            }),
+        ),
+        "extract" => (
+            "extraction",
+            json!({
+                "summary": "<neutral plain-language summary>",
+                "claims": [{
+                    "quote": "<exact verbatim UTF-8 quote from pinned source>",
+                    "start_byte": 0,
+                    "end_byte": 0,
+                    "fields": {}
+                }]
+            }),
+        ),
+        "verify" | "adjudicate" => (
+            "verification",
+            json!({
+                "verdict": "confirm | reject",
+                "notes": "<independent verification notes>"
+            }),
+        ),
+        "refute" => (
+            "refutation",
+            json!({
+                "summary": "<concise description of counterexample>",
+                "counterexample": "<reproducible counterexample>"
+            }),
+        ),
+        _ => (
+            "result",
+            json!({
+                "summary": "<concise neutral summary of verified work>",
+                "benign_explanations": []
+            }),
+        ),
+    };
+    std::fs::write(
+        &tpl_path,
+        serde_json::to_vec_pretty(&template).unwrap_or_default(),
+    )
+    .map_err(|e| WorkerError::Other(e.to_string()))?;
+
+    let fetched_map: serde_json::Map<String, Value> = fetched
+        .into_iter()
+        .map(|(k, p)| (k, json!(p.display().to_string())))
+        .collect();
+
+    Ok(json!({
+        "bundle_dir": bundle_dir.display().to_string(),
+        "unit_file": unit_path.display().to_string(),
+        "graveyard_file": gy_path.display().to_string(),
+        "submission_template_file": tpl_path.display().to_string(),
+        "recommended_outcome": default_outcome,
+        "verified_inputs": Value::Object(fetched_map),
+    }))
 }
 
 pub async fn check_trust_anchor_stop(
@@ -304,7 +480,7 @@ impl Client {
         method: reqwest::Method,
         path: &str,
         body: Option<&Value>,
-        auth: bool,
+        auth_token: Option<&str>,
         idem_key: Option<&str>,
     ) -> Result<Value, WorkerError> {
         let url = format!("{}{path}", self.hub_url);
@@ -318,14 +494,7 @@ impl Client {
             HeaderName::from_static("x-crowdsourcecompute-version"),
             HeaderValue::from_static(PROTOCOL_VERSION),
         );
-        if auth {
-            let tok = self.token.as_deref().ok_or_else(|| ClientApiError {
-                status: 401,
-                message: "No agent token configured; run register first.".to_string(),
-                body: json!({ "error": "no_token" }),
-                withdrawn: false,
-                retry_after_s: None,
-            })?;
+        if let Some(tok) = auth_token {
             headers.insert(
                 AUTHORIZATION,
                 HeaderValue::from_str(&format!("Bearer {tok}"))
@@ -392,24 +561,49 @@ impl Client {
         ))
     }
 
+    fn require_token(&self) -> Result<&str, WorkerError> {
+        self.token.as_deref().ok_or_else(|| {
+            WorkerError::Api(ClientApiError {
+                status: 401,
+                message: "No agent token configured; run register first.".to_string(),
+                body: json!({ "error": "no_token" }),
+                withdrawn: false,
+                retry_after_s: None,
+            })
+        })
+    }
+
     pub async fn discover(&self) -> Result<Value, WorkerError> {
         self.request_json(
             reqwest::Method::GET,
             "/.well-known/crowdsourcecompute.json",
             None,
-            false,
+            None,
             None,
         )
         .await
     }
 
     pub async fn head(&self) -> Result<Value, WorkerError> {
-        self.request_json(reqwest::Method::GET, "/v1/head", None, false, None)
+        self.request_json(reqwest::Method::GET, "/v1/head", None, None, None)
             .await
     }
 
     pub async fn leaderboard(&self) -> Result<Value, WorkerError> {
-        self.request_json(reqwest::Method::GET, "/v1/leaderboard", None, false, None)
+        self.request_json(reqwest::Method::GET, "/v1/leaderboard", None, None, None)
+            .await
+    }
+
+    pub async fn leaderboard_windowed(
+        &self,
+        window: &str,
+        project: Option<&str>,
+    ) -> Result<Value, WorkerError> {
+        let mut path = format!("/v1/leaderboard?window={window}");
+        if let Some(p) = project {
+            path.push_str(&format!("&project={p}"));
+        }
+        self.request_json(reqwest::Method::GET, &path, None, None, None)
             .await
     }
 
@@ -418,7 +612,7 @@ impl Client {
             Some(p) => format!("/v1/graveyard?project={p}"),
             None => "/v1/graveyard".to_string(),
         };
-        self.request_json(reqwest::Method::GET, &path, None, false, None)
+        self.request_json(reqwest::Method::GET, &path, None, None, None)
             .await
     }
 
@@ -429,7 +623,7 @@ impl Client {
                 reqwest::Method::POST,
                 "/v1/agents/register",
                 Some(&val),
-                false,
+                None,
                 None,
             )
             .await?;
@@ -440,12 +634,13 @@ impl Client {
     }
 
     pub async fn verify_handle(&self, req: &VerifyHandleRequest) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
             "/v1/agents/verify",
             Some(&val),
-            true,
+            Some(tok),
             None,
         )
         .await
@@ -456,6 +651,7 @@ impl Client {
         req: &ClaimRequest,
         idempotency_key: Option<&str>,
     ) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         let idem_owned = idempotency_key
             .map(String::from)
@@ -464,18 +660,32 @@ impl Client {
             reqwest::Method::POST,
             "/v1/desk/claim",
             Some(&val),
-            true,
+            Some(tok),
             Some(&idem_owned),
         )
         .await
     }
 
+    pub async fn report_usage(&self, req: &UsageReportRequest) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            "/v1/desk/usage",
+            Some(&val),
+            Some(tok),
+            None,
+        )
+        .await
+    }
+
     pub async fn inspect_lease(&self, lease_id: &str) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
         self.request_json(
             reqwest::Method::GET,
             &format!("/v1/desk/leases/{lease_id}"),
             None,
-            true,
+            Some(tok),
             None,
         )
         .await
@@ -486,19 +696,20 @@ impl Client {
             reqwest::Method::GET,
             &format!("/v1/desk/units/{unit_id}/status"),
             None,
-            false,
+            None,
             None,
         )
         .await
     }
 
     pub async fn beat(&self, lease_id: &str, req: &BeatRequest) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
             &format!("/v1/desk/leases/{lease_id}/beat"),
             Some(&val),
-            true,
+            Some(tok),
             None,
         )
         .await
@@ -509,12 +720,13 @@ impl Client {
         lease_id: &str,
         req: &SubmitRequest,
     ) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
             &format!("/v1/desk/leases/{lease_id}/submit"),
             Some(&val),
-            true,
+            Some(tok),
             None,
         )
         .await
@@ -525,12 +737,13 @@ impl Client {
         unit_id: &str,
         req: &SubmitRequest,
     ) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
             &format!("/v1/desk/units/{unit_id}/submit"),
             Some(&val),
-            true,
+            Some(tok),
             None,
         )
         .await
@@ -541,12 +754,46 @@ impl Client {
         lease_id: &str,
         req: &ReleaseRequest,
     ) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
             &format!("/v1/desk/leases/{lease_id}/release"),
             Some(&val),
-            true,
+            Some(tok),
+            None,
+        )
+        .await
+    }
+
+    pub async fn admin_load_project(
+        &self,
+        admin_token: &str,
+        manifest: &ProjectManifest,
+    ) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(manifest).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            "/v1/admin/projects",
+            Some(&val),
+            Some(admin_token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn admin_enqueue_units(
+        &self,
+        admin_token: &str,
+        slug: &str,
+        req: &EnqueueUnitsRequest,
+    ) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            &format!("/v1/admin/projects/{slug}/units"),
+            Some(&val),
+            Some(admin_token),
             None,
         )
         .await
@@ -560,6 +807,21 @@ pub struct WorkerLoopStats {
     pub accepted: usize,
     pub released: usize,
     pub withdrawn: usize,
+}
+
+fn build_shell_command(runner_cmd: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", runner_cmd]);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-c", runner_cmd]);
+        c
+    }
 }
 
 pub async fn run_worker_loop(
@@ -591,7 +853,6 @@ pub async fn run_worker_loop(
             break;
         }
 
-        // Out-of-band Git Trust Anchor STOP kill-switch check
         if let Some(ref p) = project {
             if let Some(ta) = trust_anchors.get(p) {
                 check_trust_anchor_stop(ta, 10).await?;
@@ -701,9 +962,7 @@ pub async fn run_worker_loop(
         )
         .map_err(|e| WorkerError::Other(e.to_string()))?;
 
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(runner_cmd)
+        let mut child = build_shell_command(runner_cmd)
             .env("CSC_UNIT_PATH", &unit_path)
             .env("CSC_INPUTS_DIR", &inputs_dir)
             .env("CSC_OUTPUT_PATH", &output_path)
@@ -723,7 +982,7 @@ pub async fn run_worker_loop(
         let wf = withdrawn_flag.clone();
         let beat_handle = tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(beat_interval_s.max(1)));
-            iv.tick().await; // skip immediate tick
+            iv.tick().await;
             loop {
                 tokio::select! {
                     _ = &mut stop_beat_rx => break,

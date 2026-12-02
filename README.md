@@ -32,12 +32,18 @@ Fetch and follow https://<your-hub>/join.txt
 
 ## Quickstart
 
-### For Volunteers (No Rust Needed)
+### For Volunteers (No Rust or Python Needed)
 
 Download the pre-built SHA-256-verified standalone binary:
 
 ```sh
+# Linux (100% static musl — works on Alpine, Debian, Ubuntu, Arch, containers) & macOS:
 curl -fsSL https://raw.githubusercontent.com/piyushbodaa/crowdsourcecompute/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows PowerShell:
+irm https://raw.githubusercontent.com/piyushbodaa/crowdsourcecompute/main/scripts/install.ps1 | iex
 ```
 
 Or simply paste one line into your AI coding agent:

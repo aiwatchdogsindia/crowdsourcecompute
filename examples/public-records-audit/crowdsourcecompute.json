@@ -1,8 +1,8 @@
 {
   "protocol": "crowdsourcecompute/1.0",
   "slug": "public-records-audit",
-  "title": "Public Infrastructure Spending Audit (aiwatchdogs-style)",
-  "summary": "3-stage civic audit pipeline: Stage 1 discovers & SHA-256-fingerprints official public records; Stage 2 extracts structured figures; Stage 3 enforces 3-of-3 pairwise-distinct peer verification with neutral-wording and PII guardrails.",
+  "title": "Public Infrastructure Spending Audit (aiwatchdogs-style 3-stage pipeline)",
+  "summary": "Full 3-stage civic audit pipeline: Stage 1 (S1) discovers & SHA-256-fingerprints official public records; Stage 2 (R1) extracts structured figures; Stage 3 (X1) cross-checks with 3-of-3 pairwise-distinct peer verification, neutral wording, and PII guardrails.",
   "license": "MIT",
   "tags": ["civic-tech", "audit", "staged-pipeline", "peer-quorum"],
   "verification": {
@@ -19,6 +19,12 @@
       {
         "stage": "R1",
         "kind": "extract",
+        "next_stage": "X1",
+        "verification": "auto_accept"
+      },
+      {
+        "stage": "X1",
+        "kind": "execute",
         "next_stage": null,
         "verification": "peer_quorum"
       }

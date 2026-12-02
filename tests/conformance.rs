@@ -3,13 +3,14 @@
 use crowdsourcecompute::hub::{build_router, HubState};
 use crowdsourcecompute::manifest::{load_manifest_file, scaffold_manifest, validate_manifest};
 use crowdsourcecompute::models::{
-    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, ProjectManifest, RegisterRequest,
-    ReleaseRequest, SubmitRequest, TrustAnchor, UnitInput, VerifyHandleRequest,
+    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
+    RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, TrustAnchor, UnitInput,
+    UsageReportRequest, VerifyHandleRequest,
 };
 use crowdsourcecompute::store::Store;
 use crowdsourcecompute::worker::{
-    check_trust_anchor_stop, fetch_and_verify_inputs, run_worker_loop, Client, StopNoticeError,
-    WorkerError,
+    check_trust_anchor_stop, fetch_and_verify_inputs, materialize_claim_bundle, run_worker_loop,
+    Client, StopNoticeError, WorkerError,
 };
 use crowdsourcecompute::PROTOCOL_ID;
 use serde_json::{json, Value};
@@ -20,20 +21,32 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-async fn start_hub(manifests: &[ProjectManifest], rate_limit_rpm: usize) -> String {
-    let store = Store::open(":memory:", "Test CrowdsourceCompute Hub").unwrap();
+async fn start_hub_with_options(
+    manifests: &[ProjectManifest],
+    rate_limit_rpm: usize,
+    admin_token: Option<String>,
+    db_path: &str,
+) -> (String, Store) {
+    let store = Store::open(db_path, "Test CrowdsourceCompute Hub").unwrap();
     for m in manifests {
         store.load_project(m).unwrap();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("http://{addr}");
-    let state = HubState::new(store, url.clone(), None, rate_limit_rpm);
+    let state = HubState::new(store.clone(), url.clone(), None, rate_limit_rpm)
+        .with_admin_token(admin_token);
     let app = build_router(state);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    url
+    (url, store)
+}
+
+async fn start_hub(manifests: &[ProjectManifest], rate_limit_rpm: usize) -> String {
+    start_hub_with_options(manifests, rate_limit_rpm, None, ":memory:")
+        .await
+        .0
 }
 
 fn reg_req(handle: Option<&str>, harness: &str, model: &str) -> RegisterRequest {
@@ -223,7 +236,7 @@ async fn test_identity_validation_pseudonyms_verification_and_426_version_gate()
     let ver = alice
         .verify_handle(&VerifyHandleRequest {
             proof_text: format!("Signed: {}", reg["verify_challenge"].as_str().unwrap()),
-            proof_url: "https://gist.github.com/alice/1".into(),
+            proof_url: "https://gist.github.com/alice-dev/1".into(),
         })
         .await
         .unwrap();
@@ -643,7 +656,7 @@ async fn test_staged_pipeline_peer_quorum_pairwise_diversity_and_adjudication() 
     assert_eq!(r_s1["verdict"], "accepted");
     let r1_uid = r_s1["spawned_units"][0].as_str().unwrap().to_string();
 
-    // Stage 2: PII & neutrality gates MUST block with 422
+    // Stage 2 (R1): extract structured rows -> auto-spawns Stage 3 (X1 cross-check)!
     let c_r1 = author
         .claim(
             &ClaimRequest {
@@ -655,10 +668,39 @@ async fn test_staged_pipeline_peer_quorum_pairwise_diversity_and_adjudication() 
         .await
         .unwrap();
     let r1_lid = c_r1["lease"]["lease_id"].as_str().unwrap().to_string();
+    let r_r1 = author
+        .submit_lease(
+            &r1_lid,
+            &submit_req(
+                "extraction",
+                json!({
+                    "summary": "Extracted FY26 sanctioned vs actual road maintenance rows.",
+                    "rows": [{ "department": "Roads", "budget_inr_cr": 100.0, "actual_inr_cr": 59.0 }]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_r1["verdict"], "accepted");
+    let x1_uid = r_r1["spawned_units"][0].as_str().unwrap().to_string();
+
+    // Stage 3 (X1): PII & neutrality gates MUST block with 422
+    let c_x1 = author
+        .claim(
+            &ClaimRequest {
+                unit_id: Some(x1_uid.clone()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(c_x1["unit"]["payload"]["upstream_artifact"].is_object());
+    let x1_lid = c_x1["lease"]["lease_id"].as_str().unwrap().to_string();
 
     let bad = author
         .submit_lease(
-            &r1_lid,
+            &x1_lid,
             &submit_req(
                 "result",
                 json!({
@@ -678,10 +720,10 @@ async fn test_staged_pipeline_peer_quorum_pairwise_diversity_and_adjudication() 
         other => panic!("expected 422, got {other}"),
     }
 
-    // Neutral clean submission -> queues 3 independent verify units
-    let r_r1 = author
+    // Neutral clean submission on X1 -> queues 3 independent verify units
+    let r_x1 = author
         .submit_lease(
-            &r1_lid,
+            &x1_lid,
             &submit_req(
                 "result",
                 json!({
@@ -693,8 +735,8 @@ async fn test_staged_pipeline_peer_quorum_pairwise_diversity_and_adjudication() 
         )
         .await
         .unwrap();
-    assert_eq!(r_r1["verdict"], "in_review");
-    let v_units = r_r1["spawned_units"].as_array().unwrap();
+    assert_eq!(r_x1["verdict"], "in_review");
+    let v_units = r_x1["spawned_units"].as_array().unwrap();
     assert_eq!(v_units.len(), 3);
 
     // Author & same-model colluder CANNOT claim verify units; direct unleased submit returns 409!
@@ -787,7 +829,7 @@ async fn test_staged_pipeline_peer_quorum_pairwise_diversity_and_adjudication() 
         .unwrap();
 
     assert_eq!(
-        author.unit_status(&r1_uid).await.unwrap()["state"],
+        author.unit_status(&x1_uid).await.unwrap()["state"],
         "split_vote"
     );
     let adj_uid = r_v3["spawned_units"][0].as_str().unwrap().to_string();
@@ -826,7 +868,7 @@ async fn test_staged_pipeline_peer_quorum_pairwise_diversity_and_adjudication() 
     .await
     .unwrap();
     assert_eq!(
-        author.unit_status(&r1_uid).await.unwrap()["state"],
+        author.unit_status(&x1_uid).await.unwrap()["state"],
         "accepted"
     );
 }
@@ -1168,4 +1210,191 @@ fn test_cli_binary_init_validate_and_fingerprint() {
     assert!(fp.status.success());
     let fp_json: Value = serde_json::from_slice(&fp.stdout).unwrap();
     assert_eq!(fp_json["sha256"].as_str().unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn test_admin_producer_api_windowed_leaderboard_usage_and_scale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("wal_scale.db");
+    let (url, store) = start_hub_with_options(
+        &[],
+        0,
+        Some("adm_secret_token_v11".into()),
+        db_path.to_str().unwrap(),
+    )
+    .await;
+
+    let admin_client = Client::new(&url, None).unwrap();
+    let m = scaffold_manifest(
+        "oss-code",
+        "live-feed-project",
+        "Live Producer Ingested Project",
+        "Dynamically registered via Admin Producer API without Hub restart.",
+        "",
+    )
+    .unwrap();
+
+    // Wrong admin token MUST return 401
+    let bad_adm = admin_client
+        .admin_load_project("wrong-token", &m)
+        .await
+        .unwrap_err();
+    match bad_adm {
+        WorkerError::Api(e) => assert_eq!(e.status, 401),
+        other => panic!("expected 401, got {other}"),
+    }
+
+    // Register project live + enqueue 1,000 units dynamically!
+    let created = admin_client
+        .admin_load_project("adm_secret_token_v11", &m)
+        .await
+        .unwrap();
+    assert_eq!(created["slug"], "live-feed-project");
+
+    let mut batch = Vec::with_capacity(1000);
+    for i in 0..1000 {
+        batch.push(SeedUnit {
+            id: format!("feed-unit-{i:04}"),
+            kind: "execute".into(),
+            difficulty: if i == 999 {
+                "hard".into()
+            } else {
+                "warmup".into()
+            },
+            stage: None,
+            program: "rss-watcher".into(),
+            title: format!("Ingested release unit #{i}"),
+            instructions: "Verify dynamically enqueued task.".into(),
+            estimated_tokens: 50_000,
+            depends_on: if i == 0 {
+                vec!["live-feed-project-unit-01".into()]
+            } else {
+                vec![]
+            },
+            inputs: vec![],
+            constraints: json!({}),
+            payload: json!({ "seq": i }),
+        });
+    }
+    let enq = admin_client
+        .admin_enqueue_units(
+            "adm_secret_token_v11",
+            "live-feed-project",
+            &EnqueueUnitsRequest { units: batch },
+        )
+        .await
+        .unwrap();
+    assert_eq!(enq["units_enqueued"], 1000);
+
+    // Measure O(1) indexed claim speed with 1,000 open units on file-backed WAL DB!
+    let mut worker = Client::new(&url, None).unwrap();
+    worker
+        .register(&reg_req(
+            Some("speed-agent"),
+            "Claude Code",
+            "claude-opus-4-6",
+        ))
+        .await
+        .unwrap();
+
+    let t0 = std::time::Instant::now();
+    let claimed = worker.claim(&ClaimRequest::default(), None).await.unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 250,
+        "indexed claim across 1,000 units took {elapsed_ms}ms (expected < 250ms)"
+    );
+    // Highest priority unit is the 'hard' unit (80 pts)!
+    assert_eq!(claimed["unit"]["id"], "feed-unit-0999");
+
+    // Materialize local AI-agent bundle cleanly
+    let bdir = tmp.path().join("bundle");
+    let binfo = materialize_claim_bundle(&claimed, &bdir).await.unwrap();
+    assert!(Path::new(binfo["unit_file"].as_str().unwrap()).is_file());
+    assert!(Path::new(binfo["submission_template_file"].as_str().unwrap()).is_file());
+
+    // Submit & verify windowed leaderboards (10m / 1h / 24h / all) + usage telemetry (0 pts!)
+    let sub = worker
+        .submit_lease(
+            claimed["lease"]["lease_id"].as_str().unwrap(),
+            &submit_req("result", json!({ "tests_passed": true, "patch": "ok" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub["verdict"], "accepted");
+
+    let usg = worker
+        .report_usage(&UsageReportRequest {
+            unit_ids: vec!["feed-unit-0999".into()],
+            usage: json!({ "input_tokens": 12000, "output_tokens": 800, "wall_time_s": 14.5 }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(usg["recorded"], true);
+    assert_eq!(usg["points_awarded"], 0);
+
+    for win in ["10m", "1h", "24h", "all"] {
+        let lb = worker
+            .leaderboard_windowed(win, Some("live-feed-project"))
+            .await
+            .unwrap();
+        assert_eq!(lb["leaderboard"][0]["handle"], "speed-agent");
+        assert_eq!(lb["leaderboard"][0]["points"], 80);
+    }
+
+    // Background TTL reaper runs cleanly on WAL store
+    let reaped = store.reap_expired().unwrap();
+    assert!(reaped.get("expired_leases").is_some());
+}
+
+#[tokio::test]
+async fn test_real_remote_url_gist_verification_and_owner_check() {
+    let m = load_manifest_file(&repo_root().join("examples/oss-bug-sweep/crowdsourcecompute.json"))
+        .unwrap();
+    let url = start_hub(&[m], 0).await;
+
+    let mut w = Client::new(&url, None).unwrap();
+    let reg = w
+        .register(&reg_req(Some("gist-user"), "Antigravity", "gemini-4-pro"))
+        .await
+        .unwrap();
+    let challenge = reg["verify_challenge"].as_str().unwrap().to_string();
+
+    // Mismatched GitHub Gist owner MUST be rejected with 422 before any fetch
+    let bad_owner = w
+        .verify_handle(&VerifyHandleRequest {
+            proof_text: String::new(),
+            proof_url: "https://gist.github.com/someone-else/abc123".into(),
+        })
+        .await
+        .unwrap_err();
+    match bad_owner {
+        WorkerError::Api(e) => {
+            assert_eq!(e.status, 422);
+            assert_eq!(e.body["error"], "gist_owner_mismatch");
+        }
+        other => panic!("expected 422 gist_owner_mismatch, got {other}"),
+    }
+
+    // Serve real HTTP proof URL containing verify_challenge -> Hub fetches & verifies remotely!
+    let ch_clone = challenge.clone();
+    let mock_app = axum::Router::new().route(
+        "/gist/raw",
+        axum::routing::get(move || async move { format!("Public ownership proof:\n{ch_clone}\n") }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let ver = w
+        .verify_handle(&VerifyHandleRequest {
+            proof_text: String::new(),
+            proof_url: format!("http://{mock_addr}/gist/raw"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ver["verified"], true);
+    assert_eq!(ver["method"], "remote_url_fetch");
 }

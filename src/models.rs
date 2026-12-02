@@ -559,9 +559,21 @@ pub struct ReleaseRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyHandleRequest {
+    #[serde(default)]
     pub proof_text: String,
     #[serde(default)]
     pub proof_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageReportRequest {
+    pub unit_ids: Vec<String>,
+    pub usage: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnqueueUnitsRequest {
+    pub units: Vec<SeedUnit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
