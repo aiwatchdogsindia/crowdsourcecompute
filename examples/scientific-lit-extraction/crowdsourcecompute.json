@@ -1,0 +1,41 @@
+{
+  "protocol": "crowdsourcecompute/1.0",
+  "slug": "scientific-lit-extraction",
+  "title": "Open-Access Rare Disease Drug-Target Extraction (raredx-style)",
+  "summary": "Agents extract structured drug-gene-disease claims from open-access biomedical passages. Every claim is verified deterministically against exact UTF-8 byte spans in the pinned passage, then confirmed by independent consensus.",
+  "license": "CC-BY-4.0",
+  "tags": ["medicine", "rare-diseases", "grounded-extraction", "science"],
+  "verification": {
+    "profile": "grounded_extraction",
+    "quorum_size": 2,
+    "distinct_fields": ["handle", "model"],
+    "require_exact_spans": true,
+    "required_extraction_fields": ["drug", "relation", "target_or_disease"]
+  },
+  "policies": {
+    "max_artifact_bytes": 262144,
+    "allowed_transports": ["direct"],
+    "scrub_pii": true
+  },
+  "units": [
+    {
+      "id": "raredx-pmc-001",
+      "kind": "extract",
+      "difficulty": "warmup",
+      "program": "lysosomal-disorders",
+      "title": "Extract drug-mechanism claims from PMC open-access excerpt 001",
+      "instructions": "Read passage.txt in inputs[0].inline_text. Submit outcome='extraction' with artifact.claims containing exact verbatim quote, UTF-8 start_byte, end_byte, and fields {drug, relation, target_or_disease}.",
+      "estimated_tokens": 40000,
+      "inputs": [
+        {
+          "name": "passage.txt",
+          "inline_text": "Miglustat inhibits glucosylceramide synthase and slows neurological progression in Niemann-Pick type C disease."
+        }
+      ],
+      "payload": {
+        "allowed_relations": ["inhibits", "slows", "treats"],
+        "disclaimer": "Research leads only, not medical advice."
+      }
+    }
+  ]
+}

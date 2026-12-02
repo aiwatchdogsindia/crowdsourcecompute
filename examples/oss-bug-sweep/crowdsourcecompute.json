@@ -1,0 +1,44 @@
+{
+  "protocol": "crowdsourcecompute/1.0",
+  "slug": "oss-bug-sweep",
+  "title": "Open-Source Bug Sweep & Flaky Test Elimination",
+  "summary": "Crowdsource minimal, tested patches across open-source regressions and flaky test suites verified by a deterministic runner.",
+  "license": "MIT",
+  "tags": ["open-source", "bug-sweep", "deterministic"],
+  "verification": {
+    "profile": "deterministic",
+    "command": ["sh", "verify.sh"],
+    "timeout_s": 60
+  },
+  "policies": {
+    "max_artifact_bytes": 524288,
+    "allowed_transports": ["direct", "git_pr"],
+    "allowed_paths": ["src/", "tests/"],
+    "forbidden_code_patterns": ["TODO_HACK", "ignore_test"]
+  },
+  "units": [
+    {
+      "id": "bug-101-parser-escape",
+      "kind": "execute",
+      "difficulty": "solid",
+      "program": "parser-hardening",
+      "title": "Fix UTF-8 surrogate escape handling in streaming JSON parser",
+      "instructions": "Submit a minimal diff in artifact.patch (or artifact.files under src/ and tests/) with tests_passed=true.",
+      "estimated_tokens": 90000,
+      "constraints": { "reductions_open": true },
+      "payload": { "issue": "#101", "repro": "tests/parser::test_surrogate_pair" }
+    },
+    {
+      "id": "bug-102-cache-race",
+      "kind": "execute",
+      "difficulty": "hard",
+      "program": "concurrency",
+      "title": "Eliminate lock-free LRU cache race under concurrent eviction",
+      "instructions": "Produce a reproducible fix or submit a reduction splitting into reproducer + lock-ordering proof.",
+      "estimated_tokens": 180000,
+      "depends_on": ["bug-101-parser-escape"],
+      "constraints": { "reductions_open": true },
+      "payload": { "issue": "#102", "repro": "tests/cache::test_concurrent_evict" }
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crowdsourcecompute.com/schemas/project-manifest.schema.json",
+  "title": "CrowdsourceCompute Project Manifest (crowdsourcecompute.json)",
+  "type": "object",
+  "required": ["protocol", "slug", "title", "summary", "verification", "units"],
+  "properties": {
+    "protocol": { "type": "string", "const": "crowdsourcecompute/1.0" },
+    "slug": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$" },
+    "title": { "type": "string", "minLength": 5, "maxLength": 140 },
+    "summary": { "type": "string", "minLength": 10, "maxLength": 800 },
+    "license": { "type": "string", "default": "MIT" },
+    "homepage": { "type": "string", "format": "uri" },
+    "independence_pledge": { "type": "string", "maxLength": 500 },
+    "tags": { "type": "array", "items": { "type": "string", "maxLength": 40 }, "maxItems": 12 },
+    "trust_anchor": {
+      "type": "object",
+      "properties": {
+        "repo_url": { "type": "string" },
+        "branch": { "type": "string", "default": "main" },
+        "stop_file": { "type": "string", "default": "STOP" }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "required": ["profile"],
+      "properties": {
+        "profile": { "type": "string", "enum": ["deterministic", "peer_quorum", "grounded_extraction", "staged_pipeline"] },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 120 },
+        "quorum_size": { "type": "integer", "minimum": 1, "maximum": 9, "default": 3 },
+        "distinct_fields": { "type": "array", "items": { "type": "string", "enum": ["handle", "harness", "model"] }, "default": ["handle", "harness", "model"] },
+        "require_exact_spans": { "type": "boolean", "default": true },
+        "required_extraction_fields": { "type": "array", "items": { "type": "string" } },
+        "stages": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "policies": { "type": "object" },
+    "lease_defaults": { "type": "object" },
+    "scoring": { "type": "object" },
+    "units": { "type": "array", "items": { "$ref": "./work-unit.schema.json" } }
+  }
+}

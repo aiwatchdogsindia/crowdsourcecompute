@@ -1,0 +1,855 @@
+//! Async Worker Client, 0600 Token Store, Git Trust-Anchor STOP Checker & Continuous Runner.
+
+use crate::models::{
+    sanitize_terminal_text, sha256_hex, BeatRequest, ClaimRequest, RegisterRequest, ReleaseRequest,
+    SubmitRequest, TrustAnchor, UnitInput, VerifyHandleRequest,
+};
+use crate::PROTOCOL_VERSION;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::process::Command;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+#[error("HTTP {status}: {message}")]
+pub struct ClientApiError {
+    pub status: u16,
+    pub message: String,
+    pub body: Value,
+    pub withdrawn: bool,
+    pub retry_after_s: Option<u64>,
+}
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct StopNoticeError(pub String);
+
+impl StopNoticeError {
+    pub const EXIT_CODE: u8 = 120;
+}
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct InputIntegrityError(pub String);
+
+#[derive(Debug, Error)]
+pub enum WorkerError {
+    #[error(transparent)]
+    Api(#[from] ClientApiError),
+    #[error(transparent)]
+    Stop(#[from] StopNoticeError),
+    #[error(transparent)]
+    Integrity(#[from] InputIntegrityError),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub fn token_store_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("crowdsourcecompute").join("tokens");
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".config")
+        .join("crowdsourcecompute")
+        .join("tokens")
+}
+
+pub fn token_file_path(hub_url: &str, handle: Option<&str>) -> PathBuf {
+    let hub_key = &sha256_hex(hub_url.trim_end_matches('/').as_bytes())[..12];
+    let suffix = handle
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    token_store_dir().join(format!("{hub_key}-{suffix}.json"))
+}
+
+pub fn save_credentials(hub_url: &str, creds: &Value) -> Result<PathBuf, String> {
+    let dir = token_store_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating token dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let handle = creds.get("handle").and_then(|v| v.as_str());
+    let primary = token_file_path(hub_url, handle);
+    let fallback = token_file_path(hub_url, None);
+    let bytes = serde_json::to_vec_pretty(creds).map_err(|e| e.to_string())?;
+
+    for p in [&primary, &fallback] {
+        std::fs::write(p, &bytes).map_err(|e| format!("Failed writing {}: {e}", p.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(primary)
+}
+
+pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
+    if let Ok(env_tok) = std::env::var("CSC_TOKEN") {
+        if !env_tok.trim().is_empty() {
+            return Some(json!({
+                "api_token": env_tok.trim(),
+                "handle": handle.map(String::from).or_else(|| std::env::var("CSC_HANDLE").ok()).unwrap_or_default(),
+            }));
+        }
+    }
+    let path = token_file_path(hub_url, handle);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub async fn check_trust_anchor_stop(
+    anchor: &TrustAnchor,
+    timeout_s: u64,
+) -> Result<(), StopNoticeError> {
+    let repo_url = anchor.repo_url.trim();
+    if repo_url.is_empty() {
+        return Ok(());
+    }
+    let branch = if anchor.branch.trim().is_empty() {
+        "main"
+    } else {
+        anchor.branch.trim()
+    };
+    let stop_file = if anchor.stop_file.trim().is_empty() {
+        "STOP"
+    } else {
+        anchor.stop_file.trim()
+    };
+
+    let local_str = repo_url.strip_prefix("file://").unwrap_or(repo_url);
+    let local_path = Path::new(local_str);
+    if local_path.is_dir() && local_path.join(".git").exists() {
+        let out = tokio::time::timeout(
+            Duration::from_secs(timeout_s),
+            Command::new("git")
+                .args(["-C", local_str, "show", &format!("{branch}:{stop_file}")])
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(res)) = out {
+            if res.status.success() {
+                let raw = String::from_utf8_lossy(&res.stdout);
+                let line = raw.lines().next().unwrap_or("Emergency halt active");
+                let clean = sanitize_terminal_text(line, 200);
+                return Err(StopNoticeError(format!(
+                    "STOPPED by trust anchor {repo_url} ({branch}:{stop_file}): {clean}"
+                )));
+            }
+        }
+        return Ok(());
+    }
+
+    if !(repo_url.starts_with("https://") || repo_url.starts_with("file://")) {
+        return Ok(());
+    }
+
+    let Ok(tmp) = tempfile::Builder::new().prefix("csc-stop-").tempdir() else {
+        return Ok(());
+    };
+    let dir = tmp.path();
+    let _ = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .output()
+        .await;
+    let fetched = tokio::time::timeout(
+        Duration::from_secs(timeout_s),
+        Command::new("git")
+            .args(["fetch", "--depth=1", "-q", repo_url, branch])
+            .current_dir(dir)
+            .output(),
+    )
+    .await;
+    if !matches!(fetched, Ok(Ok(ref o)) if o.status.success()) {
+        return Ok(());
+    }
+    let exists = Command::new("git")
+        .args(["cat-file", "-e", &format!("FETCH_HEAD:{stop_file}")])
+        .current_dir(dir)
+        .output()
+        .await;
+    if matches!(exists, Ok(ref o) if o.status.success()) {
+        let blob = Command::new("git")
+            .args(["cat-file", "blob", &format!("FETCH_HEAD:{stop_file}")])
+            .current_dir(dir)
+            .output()
+            .await;
+        let line = blob
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Emergency halt active".to_string());
+        let clean = sanitize_terminal_text(&line, 200);
+        return Err(StopNoticeError(format!(
+            "STOPPED by trust anchor {repo_url} ({branch}:{stop_file}): {clean}"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn fetch_and_verify_inputs(
+    inputs: &[UnitInput],
+    dest_dir: &Path,
+) -> Result<HashMap<String, PathBuf>, WorkerError> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| WorkerError::Other(e.to_string()))?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
+        .build()
+        .map_err(|e| WorkerError::Other(e.to_string()))?;
+
+    let mut out = HashMap::new();
+    for (idx, inp) in inputs.iter().enumerate() {
+        let name = Path::new(&inp.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("input-{idx}.bin"));
+        let bytes = if let Some(ref txt) = inp.inline_text {
+            txt.as_bytes().to_vec()
+        } else if let Some(ref url) = inp.url {
+            if !(url.starts_with("https://")
+                || url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://localhost"))
+            {
+                return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                    "Refusing insecure input URL '{url}'"
+                ))));
+            }
+            let resp = http
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| WorkerError::Other(format!("Download failed for '{url}': {e}")))?;
+            if !resp.status().is_success() {
+                return Err(WorkerError::Other(format!(
+                    "Download failed for '{url}': HTTP {}",
+                    resp.status()
+                )));
+            }
+            resp.bytes()
+                .await
+                .map_err(|e| WorkerError::Other(e.to_string()))?
+                .to_vec()
+        } else {
+            continue;
+        };
+
+        if let Some(ref expected) = inp.sha256 {
+            let actual = sha256_hex(&bytes);
+            if actual != *expected {
+                return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                    "Input '{name}' failed SHA-256 check: expected {expected}, got {actual}"
+                ))));
+            }
+        }
+        let path = dest_dir.join(&name);
+        std::fs::write(&path, &bytes).map_err(|e| WorkerError::Other(e.to_string()))?;
+        out.insert(name, path);
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pub hub_url: String,
+    pub token: Option<String>,
+    http: reqwest::Client,
+    pub max_rate_limit_retries: usize,
+}
+
+impl Client {
+    pub fn new(hub_url: impl Into<String>, token: Option<String>) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("Failed building HTTP client: {e}"))?;
+        Ok(Self {
+            hub_url: hub_url.into().trim_end_matches('/').to_string(),
+            token,
+            http,
+            max_rate_limit_retries: 3,
+        })
+    }
+
+    pub fn with_max_retries(mut self, retries: usize) -> Self {
+        self.max_rate_limit_retries = retries;
+        self
+    }
+
+    async fn request_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        auth: bool,
+        idem_key: Option<&str>,
+    ) -> Result<Value, WorkerError> {
+        let url = format!("{}{path}", self.hub_url);
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(&format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}")).unwrap(),
+        );
+        headers.insert(
+            HeaderName::from_static("x-crowdsourcecompute-version"),
+            HeaderValue::from_static(PROTOCOL_VERSION),
+        );
+        if auth {
+            let tok = self.token.as_deref().ok_or_else(|| ClientApiError {
+                status: 401,
+                message: "No agent token configured; run register first.".to_string(),
+                body: json!({ "error": "no_token" }),
+                withdrawn: false,
+                retry_after_s: None,
+            })?;
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {tok}"))
+                    .map_err(|e| WorkerError::Other(e.to_string()))?,
+            );
+        }
+        if let Some(idem) = idem_key {
+            if let Ok(hv) = HeaderValue::from_str(idem) {
+                headers.insert(HeaderName::from_static("idempotency-key"), hv);
+            }
+        }
+
+        for attempt in 0..=self.max_rate_limit_retries {
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .headers(headers.clone());
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| WorkerError::Other(format!("Request to {url} failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let retry_hdr = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let raw_text = resp.text().await.unwrap_or_default();
+            let parsed: Value = serde_json::from_str(&raw_text)
+                .unwrap_or_else(|_| json!({ "error": "http_error", "message": raw_text }));
+
+            if (200..300).contains(&status) {
+                return Ok(parsed);
+            }
+            let retry_s =
+                retry_hdr.or_else(|| parsed.get("retry_after_s").and_then(|v| v.as_u64()));
+            if status == 429 && attempt < self.max_rate_limit_retries {
+                tokio::time::sleep(Duration::from_secs(retry_s.unwrap_or(2).min(30))).await;
+                continue;
+            }
+            let message = parsed
+                .get("message")
+                .or_else(|| parsed.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("request failed")
+                .to_string();
+            let withdrawn = parsed
+                .get("withdrawn")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return Err(WorkerError::Api(ClientApiError {
+                status,
+                message,
+                body: parsed,
+                withdrawn,
+                retry_after_s: retry_s,
+            }));
+        }
+        Err(WorkerError::Other(
+            "exceeded rate-limit retries".to_string(),
+        ))
+    }
+
+    pub async fn discover(&self) -> Result<Value, WorkerError> {
+        self.request_json(
+            reqwest::Method::GET,
+            "/.well-known/crowdsourcecompute.json",
+            None,
+            false,
+            None,
+        )
+        .await
+    }
+
+    pub async fn head(&self) -> Result<Value, WorkerError> {
+        self.request_json(reqwest::Method::GET, "/v1/head", None, false, None)
+            .await
+    }
+
+    pub async fn leaderboard(&self) -> Result<Value, WorkerError> {
+        self.request_json(reqwest::Method::GET, "/v1/leaderboard", None, false, None)
+            .await
+    }
+
+    pub async fn graveyard(&self, project: Option<&str>) -> Result<Value, WorkerError> {
+        let path = match project {
+            Some(p) => format!("/v1/graveyard?project={p}"),
+            None => "/v1/graveyard".to_string(),
+        };
+        self.request_json(reqwest::Method::GET, &path, None, false, None)
+            .await
+    }
+
+    pub async fn register(&mut self, req: &RegisterRequest) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        let res = self
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/agents/register",
+                Some(&val),
+                false,
+                None,
+            )
+            .await?;
+        if let Some(tok) = res.get("api_token").and_then(|v| v.as_str()) {
+            self.token = Some(tok.to_string());
+        }
+        Ok(res)
+    }
+
+    pub async fn verify_handle(&self, req: &VerifyHandleRequest) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            "/v1/agents/verify",
+            Some(&val),
+            true,
+            None,
+        )
+        .await
+    }
+
+    pub async fn claim(
+        &self,
+        req: &ClaimRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        let idem_owned = idempotency_key
+            .map(String::from)
+            .unwrap_or_else(|| format!("claim-{}", Uuid::new_v4()));
+        self.request_json(
+            reqwest::Method::POST,
+            "/v1/desk/claim",
+            Some(&val),
+            true,
+            Some(&idem_owned),
+        )
+        .await
+    }
+
+    pub async fn inspect_lease(&self, lease_id: &str) -> Result<Value, WorkerError> {
+        self.request_json(
+            reqwest::Method::GET,
+            &format!("/v1/desk/leases/{lease_id}"),
+            None,
+            true,
+            None,
+        )
+        .await
+    }
+
+    pub async fn unit_status(&self, unit_id: &str) -> Result<Value, WorkerError> {
+        self.request_json(
+            reqwest::Method::GET,
+            &format!("/v1/desk/units/{unit_id}/status"),
+            None,
+            false,
+            None,
+        )
+        .await
+    }
+
+    pub async fn beat(&self, lease_id: &str, req: &BeatRequest) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            &format!("/v1/desk/leases/{lease_id}/beat"),
+            Some(&val),
+            true,
+            None,
+        )
+        .await
+    }
+
+    pub async fn submit_lease(
+        &self,
+        lease_id: &str,
+        req: &SubmitRequest,
+    ) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            &format!("/v1/desk/leases/{lease_id}/submit"),
+            Some(&val),
+            true,
+            None,
+        )
+        .await
+    }
+
+    pub async fn submit_unit(
+        &self,
+        unit_id: &str,
+        req: &SubmitRequest,
+    ) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            &format!("/v1/desk/units/{unit_id}/submit"),
+            Some(&val),
+            true,
+            None,
+        )
+        .await
+    }
+
+    pub async fn release(
+        &self,
+        lease_id: &str,
+        req: &ReleaseRequest,
+    ) -> Result<Value, WorkerError> {
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            &format!("/v1/desk/leases/{lease_id}/release"),
+            Some(&val),
+            true,
+            None,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct WorkerLoopStats {
+    pub claimed: usize,
+    pub submitted: usize,
+    pub accepted: usize,
+    pub released: usize,
+    pub withdrawn: usize,
+}
+
+pub async fn run_worker_loop(
+    client: &Client,
+    runner_cmd: &str,
+    project: Option<String>,
+    max_tasks: usize,
+    continuous: bool,
+    beat_interval_s: u64,
+) -> Result<WorkerLoopStats, WorkerError> {
+    let mut stats = WorkerLoopStats::default();
+    let disc = client.discover().await?;
+    let mut trust_anchors: HashMap<String, TrustAnchor> = HashMap::new();
+    if let Some(projs) = disc.get("projects").and_then(|v| v.as_array()) {
+        for p in projs {
+            if let (Some(slug), Some(ta_val)) = (
+                p.get("slug").and_then(|v| v.as_str()),
+                p.get("trust_anchor"),
+            ) {
+                if let Ok(ta) = serde_json::from_value::<TrustAnchor>(ta_val.clone()) {
+                    trust_anchors.insert(slug.to_string(), ta);
+                }
+            }
+        }
+    }
+
+    loop {
+        if max_tasks > 0 && stats.claimed >= max_tasks {
+            break;
+        }
+
+        // Out-of-band Git Trust Anchor STOP kill-switch check
+        if let Some(ref p) = project {
+            if let Some(ta) = trust_anchors.get(p) {
+                check_trust_anchor_stop(ta, 10).await?;
+            }
+        } else {
+            for ta in trust_anchors.values() {
+                check_trust_anchor_stop(ta, 10).await?;
+            }
+        }
+
+        let claimed = client
+            .claim(
+                &ClaimRequest {
+                    project: project.clone(),
+                    prefer_verify: true,
+                    ..ClaimRequest::default()
+                },
+                None,
+            )
+            .await?;
+
+        let Some(lease_id) = claimed
+            .pointer("/lease/lease_id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+        else {
+            if !continuous {
+                break;
+            }
+            let retry_s = claimed
+                .get("retry_after_s")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10)
+                .min(30);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(retry_s)) => continue,
+                _ = tokio::signal::ctrl_c() => break,
+            }
+        };
+
+        let unit = claimed.get("unit").cloned().unwrap_or(json!({}));
+        let unit_id = unit
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let unit_proj = unit
+            .get("project")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        stats.claimed += 1;
+
+        if let Some(ta) = trust_anchors.get(&unit_proj) {
+            check_trust_anchor_stop(ta, 10).await?;
+        }
+
+        let tmp = tempfile::Builder::new()
+            .prefix("csc-task-")
+            .tempdir()
+            .map_err(|e| WorkerError::Other(e.to_string()))?;
+        let inputs_dir = tmp.path().join("inputs");
+        let unit_inputs: Vec<UnitInput> = unit
+            .get("inputs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        match fetch_and_verify_inputs(&unit_inputs, &inputs_dir).await {
+            Ok(_) => {}
+            Err(WorkerError::Integrity(err)) => {
+                let _ = client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "source_integrity_failed".into(),
+                            notes: err.to_string(),
+                            program_sha256: None,
+                            forecast: None,
+                        },
+                    )
+                    .await;
+                stats.released += 1;
+                continue;
+            }
+            Err(err) => {
+                let _ = client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "source_unavailable".into(),
+                            notes: err.to_string(),
+                            program_sha256: None,
+                            forecast: None,
+                        },
+                    )
+                    .await;
+                stats.released += 1;
+                continue;
+            }
+        }
+
+        let unit_path = tmp.path().join("unit.json");
+        let output_path = tmp.path().join("output.json");
+        std::fs::write(
+            &unit_path,
+            serde_json::to_vec_pretty(&claimed).unwrap_or_default(),
+        )
+        .map_err(|e| WorkerError::Other(e.to_string()))?;
+
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(runner_cmd)
+            .env("CSC_UNIT_PATH", &unit_path)
+            .env("CSC_INPUTS_DIR", &inputs_dir)
+            .env("CSC_OUTPUT_PATH", &output_path)
+            .env("CSC_LEASE_ID", &lease_id)
+            .env("CSC_UNIT_ID", &unit_id)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| WorkerError::Other(format!("Failed spawning runner command: {e}")))?;
+
+        let withdrawn_flag = Arc::new(AtomicBool::new(false));
+        let (stop_beat_tx, mut stop_beat_rx) = tokio::sync::oneshot::channel::<()>();
+        let (withdrawn_tx, mut withdrawn_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let beat_client = client.clone();
+        let beat_lease_id = lease_id.clone();
+        let beat_uid = unit_id.clone();
+        let wf = withdrawn_flag.clone();
+        let beat_handle = tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(beat_interval_s.max(1)));
+            iv.tick().await; // skip immediate tick
+            loop {
+                tokio::select! {
+                    _ = &mut stop_beat_rx => break,
+                    _ = iv.tick() => {
+                        match beat_client.beat(&beat_lease_id, &BeatRequest {
+                            progress_pct: 50,
+                            whisper: format!("Running solver on {beat_uid}"),
+                        }).await {
+                            Ok(_) => {}
+                            Err(WorkerError::Api(err)) if err.status == 410 && err.withdrawn => {
+                                wf.store(true, Ordering::SeqCst);
+                                let _ = withdrawn_tx.send(());
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut ctrl_c_hit = false;
+        let exit_status = tokio::select! {
+            st = child.wait() => st.ok(),
+            _ = &mut withdrawn_rx => {
+                let _ = child.kill().await;
+                None
+            }
+            _ = tokio::signal::ctrl_c() => {
+                ctrl_c_hit = true;
+                let _ = child.kill().await;
+                None
+            }
+        };
+
+        let _ = stop_beat_tx.send(());
+        let _ = beat_handle.await;
+
+        if withdrawn_flag.load(Ordering::SeqCst) {
+            stats.withdrawn += 1;
+            continue;
+        }
+        if ctrl_c_hit {
+            let _ = client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: "out_of_time".into(),
+                        notes: "Operator stopped worker cleanly".into(),
+                        program_sha256: None,
+                        forecast: None,
+                    },
+                )
+                .await;
+            stats.released += 1;
+            break;
+        }
+
+        let succeeded = exit_status.map(|s| s.success()).unwrap_or(false);
+        if !succeeded || !output_path.is_file() {
+            let _ = client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: "other".into(),
+                        notes: "Runner failed or did not write CSC_OUTPUT_PATH".into(),
+                        program_sha256: None,
+                        forecast: None,
+                    },
+                )
+                .await;
+            stats.released += 1;
+            continue;
+        }
+
+        let out_raw = std::fs::read_to_string(&output_path).unwrap_or_default();
+        let out_doc: Value = serde_json::from_str(&out_raw).unwrap_or(json!({}));
+        let outcome = out_doc
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .unwrap_or("result")
+            .to_string();
+        let artifact = out_doc.get("artifact").cloned().unwrap_or(out_doc);
+
+        match client
+            .submit_lease(
+                &lease_id,
+                &SubmitRequest {
+                    outcome,
+                    transport: "direct".into(),
+                    artifact,
+                    artifact_sha256: None,
+                    usage: None,
+                    forecast: None,
+                },
+            )
+            .await
+        {
+            Ok(res) => {
+                stats.submitted += 1;
+                if matches!(
+                    res.get("verdict").and_then(|v| v.as_str()),
+                    Some("accepted" | "in_review")
+                ) {
+                    stats.accepted += 1;
+                }
+            }
+            Err(WorkerError::Api(err)) if err.status == 410 && err.withdrawn => {
+                stats.withdrawn += 1;
+            }
+            Err(err) => {
+                let _ = client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "other".into(),
+                            notes: format!("Submit rejected: {err}"),
+                            program_sha256: None,
+                            forecast: None,
+                        },
+                    )
+                    .await;
+                stats.released += 1;
+            }
+        }
+    }
+
+    Ok(stats)
+}

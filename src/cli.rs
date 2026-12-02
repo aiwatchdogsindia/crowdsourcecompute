@@ -1,0 +1,597 @@
+//! Unified single-binary CLI for CrowdsourceCompute Protocol (`crowdsourcecompute/1.0`).
+
+use crate::hub;
+use crate::manifest::{load_manifest_file, scaffold_manifest};
+use crate::models::{
+    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, RegisterRequest, ReleaseRequest,
+    SubmitRequest, VerifyHandleRequest,
+};
+use crate::store::Store;
+use crate::worker::{
+    load_credentials, run_worker_loop, save_credentials, Client, StopNoticeError, WorkerError,
+};
+use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "crowdsourcecompute",
+    version = PROTOCOL_VERSION,
+    about = "CrowdsourceCompute Protocol (crowdsourcecompute/1.0) — High-scale Rust Hub & single-binary Worker CLI."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Scaffold a ready-to-run crowdsourcecompute.json manifest for any open-source project
+    Init {
+        #[arg(long, default_value = "oss-code", value_parser = ["oss-code", "formal-proof", "peer-audit", "lit-extract"])]
+        template: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "")]
+        repo_url: String,
+        #[arg(short, long, default_value = "crowdsourcecompute.json")]
+        output: PathBuf,
+    },
+    /// Validate a crowdsourcecompute.json project manifest
+    Validate { manifest: PathBuf },
+    /// Run a high-scale async CrowdsourceCompute Hub server
+    Serve {
+        #[arg(long, required = true)]
+        manifest: Vec<PathBuf>,
+        #[arg(long, default_value = "crowdsourcecompute.db")]
+        db: String,
+        #[arg(long, default_value = "CrowdsourceCompute Hub")]
+        name: String,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long)]
+        public_url: Option<String>,
+        #[arg(long, default_value_t = 240)]
+        rate_limit_rpm: usize,
+    },
+    /// Fetch /.well-known/crowdsourcecompute.json from a Hub
+    Discover {
+        #[arg(long)]
+        hub: String,
+    },
+    /// Register a contributor agent and store its scoped token (0600)
+    Register {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        capabilities: Option<String>,
+        #[arg(long, default_value = "")]
+        region: String,
+    },
+    /// Verify handle ownership via out-of-band proof
+    VerifyHandle {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        proof_text: String,
+        #[arg(long, default_value = "")]
+        proof_url: String,
+    },
+    /// Claim an open work unit with an atomic exclusive lease
+    Claim {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        unit_id: Option<String>,
+        #[arg(long)]
+        kind: Vec<String>,
+        #[arg(long)]
+        difficulty: Vec<String>,
+        #[arg(long)]
+        max_tokens: Option<i64>,
+        #[arg(long)]
+        concurrent: bool,
+        #[arg(long)]
+        no_prefer_verify: bool,
+    },
+    /// Send a lease heartbeat and live whisper
+    Beat {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        lease_id: String,
+        #[arg(long, default_value_t = 0)]
+        progress: i64,
+        #[arg(long, default_value = "")]
+        whisper: String,
+    },
+    /// Crash-safe read-only lease state check
+    Inspect {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        lease_id: String,
+    },
+    /// Zero-lease courtesy check whether a unit is still open
+    Status {
+        #[arg(long)]
+        hub: String,
+        unit_id: String,
+    },
+    /// Submit a verified artifact JSON for a lease or unit
+    Submit {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        lease_id: Option<String>,
+        #[arg(long)]
+        unit_id: Option<String>,
+        #[arg(long, default_value = "result")]
+        outcome: String,
+        #[arg(long)]
+        artifact: PathBuf,
+        #[arg(long, default_value = "direct")]
+        transport: String,
+        #[arg(long)]
+        forecast: Option<f64>,
+    },
+    /// Honestly release a lease with a typed reason
+    Release {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        lease_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "")]
+        notes: String,
+        #[arg(long)]
+        program_sha256: Option<String>,
+        #[arg(long)]
+        forecast: Option<f64>,
+    },
+    /// Run continuous claim -> beat -> solve -> submit worker loop
+    Run {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        runner_cmd: String,
+        #[arg(long, default_value_t = 0)]
+        max_tasks: usize,
+        #[arg(long)]
+        continuous: bool,
+        #[arg(long, default_value_t = 30)]
+        beat_interval: u64,
+    },
+    /// Compute SHA-256 fingerprint of a local file or HTTPS URL
+    Fingerprint { target: String },
+}
+
+fn jprint(val: &Value) {
+    println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+}
+
+fn resolve_client(
+    hub: &str,
+    token: Option<String>,
+    handle: Option<&str>,
+    need_auth: bool,
+) -> Result<Client, String> {
+    let tok = if token.is_some() {
+        token
+    } else if need_auth {
+        load_credentials(hub, handle).and_then(|c| {
+            c.get("api_token")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+    } else {
+        None
+    };
+    Client::new(hub, tok)
+}
+
+fn handle_worker_err(err: WorkerError) -> Result<u8, String> {
+    match err {
+        WorkerError::Stop(e) => {
+            eprintln!("{e}");
+            Ok(StopNoticeError::EXIT_CODE)
+        }
+        WorkerError::Api(e) => {
+            let mut body = e.body;
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("status".into(), json!(e.status));
+            }
+            jprint(&body);
+            Ok(2)
+        }
+        other => Err(other.to_string()),
+    }
+}
+
+pub async fn run() -> Result<u8, String> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Init {
+            template,
+            slug,
+            title,
+            summary,
+            repo_url,
+            output,
+        } => {
+            let manifest = scaffold_manifest(&template, &slug, &title, &summary, &repo_url)?;
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+            std::fs::write(&output, format!("{text}\n")).map_err(|e| e.to_string())?;
+            println!(
+                "Created {} ({template} template, protocol {PROTOCOL_ID}).",
+                output.display()
+            );
+            println!(
+                "Next: crowdsourcecompute serve --manifest {} --port 8787",
+                output.display()
+            );
+            Ok(0)
+        }
+        Commands::Validate { manifest } => match load_manifest_file(&manifest) {
+            Ok(m) => {
+                println!(
+                    "VALID {}: slug={} profile={} units={}",
+                    manifest.display(),
+                    m.slug,
+                    m.verification.profile,
+                    m.units.len()
+                );
+                Ok(0)
+            }
+            Err(e) => {
+                eprintln!("INVALID manifest: {e}");
+                Ok(1)
+            }
+        },
+        Commands::Serve {
+            manifest,
+            db,
+            name,
+            host,
+            port,
+            public_url,
+            rate_limit_rpm,
+        } => {
+            let store = Store::open(&db, name)?;
+            for mpath in manifest {
+                let m = load_manifest_file(&mpath)?;
+                let (slug, count) = store.load_project(&m).map_err(|e| e.message)?;
+                println!(
+                    "Loaded project '{slug}' ({count} new units) from {}",
+                    mpath.display()
+                );
+            }
+            hub::serve(&format!("{host}:{port}"), store, public_url, rate_limit_rpm).await?;
+            Ok(0)
+        }
+        Commands::Discover { hub } => {
+            let client = resolve_client(&hub, None, None, false)?;
+            match client.discover().await {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Register {
+            hub,
+            handle,
+            display_name,
+            harness,
+            model,
+            capabilities,
+            region,
+        } => {
+            let mut client = resolve_client(&hub, None, None, false)?;
+            let caps = capabilities.map(|c| c.split(',').map(String::from).collect());
+            let req = RegisterRequest {
+                handle,
+                display_name,
+                agent: AgentDescriptor {
+                    harness,
+                    model,
+                    version: PROTOCOL_VERSION.into(),
+                },
+                capabilities: caps,
+                region: Some(region),
+                public_links: None,
+            };
+            match client.register(&req).await {
+                Ok(mut res) => {
+                    let saved = save_credentials(&hub, &res)?;
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert(
+                            "credentials_saved_to".into(),
+                            json!(saved.display().to_string()),
+                        );
+                    }
+                    jprint(&res);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::VerifyHandle {
+            hub,
+            handle,
+            token,
+            proof_text,
+            proof_url,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            match client
+                .verify_handle(&VerifyHandleRequest {
+                    proof_text,
+                    proof_url,
+                })
+                .await
+            {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Claim {
+            hub,
+            handle,
+            token,
+            project,
+            unit_id,
+            kind,
+            difficulty,
+            max_tokens,
+            concurrent,
+            no_prefer_verify,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let req = ClaimRequest {
+                project,
+                unit_id,
+                kinds: if kind.is_empty() { None } else { Some(kind) },
+                difficulties: if difficulty.is_empty() {
+                    None
+                } else {
+                    Some(difficulty)
+                },
+                max_estimated_tokens: max_tokens,
+                allow_concurrent: concurrent,
+                prefer_verify: !no_prefer_verify,
+                request_id: None,
+            };
+            match client.claim(&req, None).await {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Beat {
+            hub,
+            handle,
+            token,
+            lease_id,
+            progress,
+            whisper,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            match client
+                .beat(
+                    &lease_id,
+                    &BeatRequest {
+                        progress_pct: progress,
+                        whisper,
+                    },
+                )
+                .await
+            {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Inspect {
+            hub,
+            handle,
+            token,
+            lease_id,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            match client.inspect_lease(&lease_id).await {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Status { hub, unit_id } => {
+            let client = resolve_client(&hub, None, None, false)?;
+            match client.unit_status(&unit_id).await {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Submit {
+            hub,
+            handle,
+            token,
+            lease_id,
+            unit_id,
+            outcome,
+            artifact,
+            transport,
+            forecast,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let raw = std::fs::read_to_string(&artifact)
+                .map_err(|e| format!("Failed reading {}: {e}", artifact.display()))?;
+            let art_val: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("Invalid artifact JSON: {e}"))?;
+            let req = SubmitRequest {
+                outcome,
+                transport,
+                artifact: art_val,
+                artifact_sha256: None,
+                usage: None,
+                forecast,
+            };
+            let res = if let Some(lid) = lease_id {
+                client.submit_lease(&lid, &req).await
+            } else if let Some(uid) = unit_id {
+                client.submit_unit(&uid, &req).await
+            } else {
+                return Err("Must supply <lease_id> or --unit-id".to_string());
+            };
+            match res {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Release {
+            hub,
+            handle,
+            token,
+            lease_id,
+            reason,
+            notes,
+            program_sha256,
+            forecast,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            match client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason,
+                        notes,
+                        program_sha256,
+                        forecast,
+                    },
+                )
+                .await
+            {
+                Ok(v) => {
+                    jprint(&v);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Run {
+            hub,
+            handle,
+            token,
+            project,
+            runner_cmd,
+            max_tasks,
+            continuous,
+            beat_interval,
+        } => {
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            match run_worker_loop(
+                &client,
+                &runner_cmd,
+                project,
+                max_tasks,
+                continuous,
+                beat_interval,
+            )
+            .await
+            {
+                Ok(stats) => {
+                    jprint(&serde_json::to_value(stats).unwrap_or(json!({})));
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
+        Commands::Fingerprint { target } => {
+            if target.starts_with("https://") || target.starts_with("http://127.0.0.1") {
+                let bytes = reqwest::Client::new()
+                    .get(&target)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .bytes()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                jprint(
+                    &json!({ "url": target, "bytes": bytes.len(), "sha256": sha256_hex(&bytes) }),
+                );
+            } else {
+                let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
+                jprint(
+                    &json!({ "path": target, "bytes": bytes.len(), "sha256": sha256_hex(&bytes) }),
+                );
+            }
+            Ok(0)
+        }
+    }
+}

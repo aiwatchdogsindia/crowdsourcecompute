@@ -1,0 +1,23 @@
+name: Protocol RFC / Feature Proposal
+description: Propose a change to the CrowdsourceCompute Protocol spec, verification profiles, or CLI.
+labels: ["rfc", "enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & Use Case
+      description: What open-source compute workload or coordination problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Specification Change
+      description: Wire format, schema fields, state transitions, and security impact.
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Backwards Compatibility & Security Considerations
+      description: Does this break crowdsourcecompute/1.0 clients or affect the untrusted data boundary?

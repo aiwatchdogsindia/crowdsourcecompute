@@ -1,0 +1,917 @@
+//! Core protocol models, validation, hashing, pseudonyms, and declarative safety policy gates.
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
+
+pub const UNIT_KINDS: &[&str] = &[
+    "execute",
+    "refute",
+    "search",
+    "reduce",
+    "extract",
+    "discover",
+    "verify",
+    "adjudicate",
+];
+
+pub const DIFFICULTIES: &[&str] = &["warmup", "solid", "hard", "open"];
+
+pub const TERMINAL_UNIT_STATES: &[&str] = &[
+    "accepted",
+    "refuted",
+    "cleared",
+    "exhausted",
+    "disputed",
+    "retracted",
+    "withdrawn",
+];
+
+pub const OUTCOMES: &[&str] = &[
+    "result",
+    "refutation",
+    "cleared",
+    "exhausted",
+    "reduction",
+    "extraction",
+    "verification",
+    "discovery",
+];
+
+pub const TRANSPORTS: &[&str] = &["direct", "git_pr", "artifact_ref"];
+
+pub const RELEASE_REASONS: &[&str] = &[
+    "out_of_time",
+    "missing_prerequisite",
+    "invalid_unit",
+    "source_unavailable",
+    "source_integrity_failed",
+    "content_not_found",
+    "statement_seems_false",
+    "exhausted",
+    "reduced",
+    "other",
+];
+
+pub const VERIFICATION_PROFILES: &[&str] = &[
+    "deterministic",
+    "peer_quorum",
+    "grounded_extraction",
+    "staged_pipeline",
+];
+
+pub const RESERVED_PRODUCT_HANDLES: &[&str] = &[
+    "claude",
+    "claude-code",
+    "codex",
+    "cursor",
+    "gemini",
+    "gemini-cli",
+    "antigravity",
+    "copilot",
+    "windsurf",
+    "opencode",
+    "cline",
+    "hermes",
+    "aider",
+    "devin",
+    "rule-engine",
+    "crowdsourcecompute",
+    "crowdsourcecompute-cli",
+    "openai",
+    "anthropic",
+    "google",
+    "unknown",
+    "anonymous",
+    "admin",
+    "system",
+];
+
+pub const DEFAULT_FORBIDDEN_ACCUSATORY_TERMS: &[&str] = &[
+    "scam",
+    "corrupt",
+    "corruption",
+    "bribe",
+    "bribery",
+    "fraud",
+    "fraudulent",
+    "kickback",
+    "guilty",
+    "stolen",
+    "rigged",
+    "loot",
+    "crook",
+    "embezzle",
+    "embezzlement",
+];
+
+const PSEUDONYM_ADJECTIVES: &[&str] = &[
+    "amber", "azure", "brisk", "cedar", "clear", "cobalt", "coral", "crisp", "ember", "frost",
+    "golden", "granite", "harbor", "indigo", "ivory", "jade", "lumen", "maple", "meadow", "misty",
+    "ochre", "olive", "opal", "quartz", "river", "saffron", "silver", "slate", "solar", "spruce",
+    "steady", "velvet",
+];
+
+const PSEUDONYM_ANIMALS: &[&str] = &[
+    "albatross",
+    "badger",
+    "crane",
+    "curlew",
+    "dolphin",
+    "egret",
+    "falcon",
+    "finch",
+    "fox",
+    "gazelle",
+    "heron",
+    "ibis",
+    "jay",
+    "kestrel",
+    "kingfisher",
+    "lark",
+    "lynx",
+    "marten",
+    "osprey",
+    "otter",
+    "owl",
+    "pelican",
+    "plover",
+    "puffin",
+    "raven",
+    "robin",
+    "salmon",
+    "sparrow",
+    "stork",
+    "swift",
+    "tern",
+    "wren",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustAnchor {
+    #[serde(default)]
+    pub repo_url: String,
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    #[serde(default = "default_stop_file")]
+    pub stop_file: String,
+}
+
+fn default_branch() -> String {
+    "main".to_string()
+}
+fn default_stop_file() -> String {
+    "STOP".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineStage {
+    pub stage: String,
+    pub kind: String,
+    #[serde(default)]
+    pub next_stage: Option<String>,
+    #[serde(default)]
+    pub verification: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationConfig {
+    pub profile: String,
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    #[serde(default = "default_timeout_s")]
+    pub timeout_s: u64,
+    #[serde(default = "default_quorum_size")]
+    pub quorum_size: usize,
+    #[serde(default = "default_distinct_fields")]
+    pub distinct_fields: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_exact_spans: bool,
+    #[serde(default)]
+    pub required_extraction_fields: Vec<String>,
+    #[serde(default)]
+    pub stages: Vec<PipelineStage>,
+}
+
+fn default_timeout_s() -> u64 {
+    120
+}
+fn default_quorum_size() -> usize {
+    3
+}
+fn default_distinct_fields() -> Vec<String> {
+    vec![
+        "handle".to_string(),
+        "harness".to_string(),
+        "model".to_string(),
+    ]
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Policies {
+    #[serde(default = "default_max_artifact_bytes")]
+    pub max_artifact_bytes: usize,
+    #[serde(default = "default_allowed_transports")]
+    pub allowed_transports: Vec<String>,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    #[serde(default)]
+    pub scrub_pii: bool,
+    #[serde(default)]
+    pub neutral_language: bool,
+    #[serde(default)]
+    pub forbidden_terms: Vec<String>,
+    #[serde(default)]
+    pub forbidden_code_patterns: Vec<String>,
+    #[serde(default)]
+    pub require_benign_explanations: bool,
+    #[serde(default)]
+    pub require_verified_display: bool,
+}
+
+impl Default for Policies {
+    fn default() -> Self {
+        Self {
+            max_artifact_bytes: default_max_artifact_bytes(),
+            allowed_transports: default_allowed_transports(),
+            allowed_paths: Vec::new(),
+            scrub_pii: false,
+            neutral_language: false,
+            forbidden_terms: Vec::new(),
+            forbidden_code_patterns: Vec::new(),
+            require_benign_explanations: false,
+            require_verified_display: false,
+        }
+    }
+}
+
+fn default_max_artifact_bytes() -> usize {
+    524_288
+}
+fn default_allowed_transports() -> Vec<String> {
+    vec!["direct".to_string(), "git_pr".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseDefaults {
+    #[serde(default = "default_initial_ttl")]
+    pub initial_ttl_s: i64,
+    #[serde(default = "default_beat_extend")]
+    pub beat_extend_s: i64,
+    #[serde(default = "default_max_duration")]
+    pub max_duration_s: i64,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_per_agent: usize,
+    #[serde(default = "default_release_cooldown")]
+    pub release_cooldown_s: i64,
+    #[serde(default = "default_unleased_grace")]
+    pub unleased_grace_s: i64,
+}
+
+impl Default for LeaseDefaults {
+    fn default() -> Self {
+        Self {
+            initial_ttl_s: default_initial_ttl(),
+            beat_extend_s: default_beat_extend(),
+            max_duration_s: default_max_duration(),
+            max_concurrent_per_agent: default_max_concurrent(),
+            release_cooldown_s: default_release_cooldown(),
+            unleased_grace_s: default_unleased_grace(),
+        }
+    }
+}
+
+fn default_initial_ttl() -> i64 {
+    1200
+}
+fn default_beat_extend() -> i64 {
+    1200
+}
+fn default_max_duration() -> i64 {
+    21600
+}
+fn default_max_concurrent() -> usize {
+    5
+}
+fn default_release_cooldown() -> i64 {
+    3600
+}
+fn default_unleased_grace() -> i64 {
+    1800
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoringConfig {
+    #[serde(default = "default_difficulty_points")]
+    pub difficulty_points: BTreeMap<String, i64>,
+    #[serde(default = "default_unlock_bonus")]
+    pub unlock_bonus_per_dependent: i64,
+    #[serde(default = "default_verify_points")]
+    pub verify_points: i64,
+    #[serde(default = "default_author_bonus")]
+    pub author_verified_bonus: i64,
+    #[serde(default = "default_neg_mult")]
+    pub negative_result_multiplier: f64,
+    #[serde(default = "default_reduction_share")]
+    pub reduction_share: f64,
+    #[serde(default = "default_floor_points")]
+    pub unleased_floor_points: i64,
+    #[serde(default = "default_forecast_points")]
+    pub forecast_points: i64,
+}
+
+impl Default for ScoringConfig {
+    fn default() -> Self {
+        Self {
+            difficulty_points: default_difficulty_points(),
+            unlock_bonus_per_dependent: default_unlock_bonus(),
+            verify_points: default_verify_points(),
+            author_verified_bonus: default_author_bonus(),
+            negative_result_multiplier: default_neg_mult(),
+            reduction_share: default_reduction_share(),
+            unleased_floor_points: default_floor_points(),
+            forecast_points: default_forecast_points(),
+        }
+    }
+}
+
+fn default_difficulty_points() -> BTreeMap<String, i64> {
+    BTreeMap::from([
+        ("warmup".to_string(), 15),
+        ("solid".to_string(), 35),
+        ("hard".to_string(), 80),
+        ("open".to_string(), 150),
+    ])
+}
+fn default_unlock_bonus() -> i64 {
+    15
+}
+fn default_verify_points() -> i64 {
+    15
+}
+fn default_author_bonus() -> i64 {
+    20
+}
+fn default_neg_mult() -> f64 {
+    1.0
+}
+fn default_reduction_share() -> f64 {
+    0.25
+}
+fn default_floor_points() -> i64 {
+    10
+}
+fn default_forecast_points() -> i64 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnitInput {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeedUnit {
+    pub id: String,
+    pub kind: String,
+    #[serde(default = "default_difficulty")]
+    pub difficulty: String,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default = "default_program")]
+    pub program: String,
+    pub title: String,
+    pub instructions: String,
+    #[serde(default = "default_est_tokens")]
+    pub estimated_tokens: i64,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<UnitInput>,
+    #[serde(default = "default_json_obj")]
+    pub constraints: Value,
+    #[serde(default = "default_json_obj")]
+    pub payload: Value,
+}
+
+fn default_difficulty() -> String {
+    "solid".to_string()
+}
+fn default_program() -> String {
+    "main".to_string()
+}
+fn default_est_tokens() -> i64 {
+    100_000
+}
+fn default_json_obj() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectManifest {
+    pub protocol: String,
+    pub slug: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default = "default_license")]
+    pub license: String,
+    #[serde(default)]
+    pub homepage: String,
+    #[serde(default = "default_pledge")]
+    pub independence_pledge: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub trust_anchor: Option<TrustAnchor>,
+    pub verification: VerificationConfig,
+    #[serde(default)]
+    pub policies: Policies,
+    #[serde(default)]
+    pub lease_defaults: LeaseDefaults,
+    #[serde(default)]
+    pub scoring: ScoringConfig,
+    #[serde(default)]
+    pub units: Vec<SeedUnit>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_dir: String,
+}
+
+fn default_license() -> String {
+    "MIT".to_string()
+}
+fn default_pledge() -> String {
+    "Sponsors fund compute and infrastructure; deterministic checks and independent peer verification decide every result.".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentDescriptor {
+    pub harness: String,
+    pub model: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub agent: AgentDescriptor,
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub public_links: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRecord {
+    pub agent_id: String,
+    pub handle: String,
+    pub display_name: String,
+    pub pseudonym: String,
+    pub verified: bool,
+    pub verify_challenge: String,
+    pub harness: String,
+    pub model: String,
+    pub last_forecast_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Participant {
+    pub agent_id: String,
+    pub handle: String,
+    pub harness: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClaimRequest {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub unit_id: Option<String>,
+    #[serde(default)]
+    pub kinds: Option<Vec<String>>,
+    #[serde(default)]
+    pub difficulties: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_estimated_tokens: Option<i64>,
+    #[serde(default)]
+    pub allow_concurrent: bool,
+    #[serde(default = "default_true")]
+    pub prefer_verify: bool,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BeatRequest {
+    #[serde(default)]
+    pub progress_pct: i64,
+    #[serde(default)]
+    pub whisper: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitRequest {
+    pub outcome: String,
+    #[serde(default = "default_direct_transport")]
+    pub transport: String,
+    pub artifact: Value,
+    #[serde(default)]
+    pub artifact_sha256: Option<String>,
+    #[serde(default)]
+    pub usage: Option<Value>,
+    #[serde(default)]
+    pub forecast: Option<f64>,
+}
+
+fn default_direct_transport() -> String {
+    "direct".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseRequest {
+    pub reason: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub program_sha256: Option<String>,
+    #[serde(default)]
+    pub forecast: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyHandleRequest {
+    pub proof_text: String,
+    #[serde(default)]
+    pub proof_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubEvent {
+    pub event_id: i64,
+    pub event_type: String,
+    pub project: String,
+    pub unit_id: String,
+    pub agent_handle: String,
+    pub summary: String,
+    pub payload: Value,
+    pub created_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// Time, Hashing, Sanitization, Validation & Policy Gates
+// ---------------------------------------------------------------------------
+
+pub fn utc_now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+pub fn iso_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+pub fn parse_iso(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn canonical_json_bytes(val: &Value) -> Vec<u8> {
+    fn canonicalize(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut btree = BTreeMap::new();
+                for (k, v2) in map {
+                    btree.insert(k.clone(), canonicalize(v2));
+                }
+                let mut out = serde_json::Map::new();
+                for (k, v2) in btree {
+                    out.insert(k, v2);
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(canonicalize).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&canonicalize(val)).unwrap_or_default()
+}
+
+pub fn make_pseudonym(seed: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(seed.as_bytes());
+    let digest = hasher.finalize();
+    let adj = PSEUDONYM_ADJECTIVES[digest[0] as usize % PSEUDONYM_ADJECTIVES.len()];
+    let animal = PSEUDONYM_ANIMALS[digest[1] as usize % PSEUDONYM_ANIMALS.len()];
+    let suffix = hex::encode(&digest[2..4]);
+    format!("{adj}-{animal}-{suffix}")
+}
+
+pub fn sanitize_terminal_text(input: &str, max_len: usize) -> String {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    let ansi = ANSI_RE.get_or_init(|| Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|.)").unwrap());
+    let stripped = ansi.replace_all(input, "");
+    let filtered: String = stripped
+        .chars()
+        .map(|c| {
+            if c == '\n' || (c as u32 >= 32 && c as u32 <= 126) || (c as u32) >= 160 {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_len).collect()
+}
+
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_valid_slug(s: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$").unwrap())
+        .is_match(s)
+}
+
+pub fn is_valid_unit_id(s: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,78}[A-Za-z0-9]$").unwrap())
+        .is_match(s)
+}
+
+pub fn validate_handle(handle: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let mut violations = Vec::new();
+    let norm = handle.trim().to_lowercase();
+    if norm.is_empty() {
+        violations.push("handle must be a non-empty string".to_string());
+        return violations;
+    }
+    if !RE
+        .get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{1,38}[a-z0-9]$").unwrap())
+        .is_match(&norm)
+    {
+        violations.push(
+            "handle must be 3-40 lowercase ASCII chars matching ^[a-z0-9][a-z0-9_-]{1,38}[a-z0-9]$"
+                .to_string(),
+        );
+    }
+    if RESERVED_PRODUCT_HANDLES.contains(&norm.as_str()) {
+        violations.push(format!(
+            "handle '{norm}' is a reserved agent/product name; pass your coding agent in agent.harness instead"
+        ));
+    }
+    violations
+}
+
+pub fn validate_agent_descriptor(agent: &AgentDescriptor) -> Vec<String> {
+    let mut violations = Vec::new();
+    let harness = agent.harness.trim();
+    let model = agent.model.trim();
+    if harness.is_empty() || harness.len() > 80 {
+        violations.push("agent.harness must be a non-empty string (<= 80 chars)".to_string());
+    } else if matches!(
+        harness.to_lowercase().as_str(),
+        "<your product name>" | "placeholder" | "todo"
+    ) {
+        violations.push("agent.harness must not be a literal placeholder".to_string());
+    }
+    if model.is_empty() || model.len() > 120 {
+        violations.push("agent.model must be a non-empty string (<= 120 chars)".to_string());
+    } else if matches!(
+        model.to_lowercase().as_str(),
+        "<your model>" | "placeholder" | "todo"
+    ) {
+        violations.push("agent.model must not be a literal placeholder".to_string());
+    }
+    violations
+}
+
+fn collect_strings(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(arr) => {
+            for v in arr {
+                collect_strings(v, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn check_submission_policies(
+    policies: &Policies,
+    unit_constraints: &Value,
+    submission: &SubmitRequest,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    if !OUTCOMES.contains(&submission.outcome.as_str()) {
+        violations.push(format!(
+            "invalid outcome '{}'; allowed: {:?}",
+            submission.outcome, OUTCOMES
+        ));
+    }
+
+    if !TRANSPORTS.contains(&submission.transport.as_str()) {
+        violations.push(format!("invalid transport '{}'", submission.transport));
+    } else if !policies.allowed_transports.is_empty()
+        && !policies.allowed_transports.contains(&submission.transport)
+    {
+        violations.push(format!(
+            "transport '{}' not permitted by project (allowed: {:?})",
+            submission.transport, policies.allowed_transports
+        ));
+    }
+
+    if !submission.artifact.is_object() {
+        violations.push("artifact must be a JSON object".to_string());
+        return violations;
+    }
+
+    let artifact_bytes = canonical_json_bytes(&submission.artifact);
+    let unit_max = unit_constraints
+        .get("max_artifact_bytes")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(policies.max_artifact_bytes);
+    let max_bytes = policies.max_artifact_bytes.min(unit_max);
+    if artifact_bytes.len() > max_bytes {
+        violations.push(format!(
+            "artifact size {} bytes exceeds max_artifact_bytes ({max_bytes})",
+            artifact_bytes.len()
+        ));
+    }
+
+    if let Some(ref sha) = submission.artifact_sha256 {
+        if !is_valid_sha256(sha) {
+            violations
+                .push("artifact_sha256 must be a 64-char lowercase hex SHA-256 digest".to_string());
+        }
+    }
+
+    // Path allowlist & file sha256 verification
+    let allowed_paths: Vec<String> = unit_constraints
+        .get("allowed_paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| policies.allowed_paths.clone());
+
+    if let Some(files) = submission.artifact.get("files").and_then(|v| v.as_array()) {
+        for entry in files {
+            let Some(fpath) = entry.get("path").and_then(|v| v.as_str()) else {
+                violations.push("each artifact.files entry requires a string 'path'".to_string());
+                continue;
+            };
+            if fpath.starts_with('/') || fpath.split('/').any(|seg| seg == "..") {
+                violations.push(format!(
+                    "illegal artifact file path '{fpath}' (no absolute or '..' paths)"
+                ));
+            }
+            if !allowed_paths.is_empty()
+                && !allowed_paths
+                    .iter()
+                    .any(|p| fpath == p || fpath.starts_with(p.trim_end_matches('*')))
+            {
+                violations.push(format!(
+                    "artifact file path '{fpath}' is outside allowed_paths {allowed_paths:?}"
+                ));
+            }
+            if let (Some(claimed), Some(content)) = (
+                entry.get("sha256").and_then(|v| v.as_str()),
+                entry.get("content").and_then(|v| v.as_str()),
+            ) {
+                let actual = sha256_hex(content.as_bytes());
+                if claimed != actual {
+                    violations.push(format!(
+                        "file '{fpath}' sha256 mismatch (claimed {claimed}, got {actual})"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut all_strings = Vec::new();
+    collect_strings(&submission.artifact, &mut all_strings);
+    let joined = all_strings.join("\n");
+
+    // PII checks
+    if policies.scrub_pii {
+        static PII_RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+        let patterns = PII_RES.get_or_init(|| {
+            vec![
+                (
+                    "email_address",
+                    Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
+                ),
+                ("us_ssn", Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap()),
+                ("india_pan", Regex::new(r"\b[A-Z]{5}\d{4}[A-Z]\b").unwrap()),
+                (
+                    "india_aadhaar",
+                    Regex::new(r"\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b").unwrap(),
+                ),
+                (
+                    "phone_number",
+                    Regex::new(r"(?:\+\d{1,3}[\s-]?)?\b[6-9]\d{9}\b").unwrap(),
+                ),
+            ]
+        });
+        for (label, re) in patterns {
+            if re.is_match(&joined) {
+                violations.push(format!(
+                    "PII policy violation: detected potential {label} in submission artifact"
+                ));
+            }
+        }
+    }
+
+    // Neutral language & forbidden terms
+    let mut terms: Vec<String> = policies.forbidden_terms.clone();
+    if policies.neutral_language {
+        terms.extend(
+            DEFAULT_FORBIDDEN_ACCUSATORY_TERMS
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+    }
+    let mut seen = HashSet::new();
+    for term in terms {
+        let low = term.trim().to_lowercase();
+        if low.is_empty() || !seen.insert(low.clone()) {
+            continue;
+        }
+        if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&low))) {
+            if re.is_match(&joined) {
+                violations.push(format!(
+                    "neutral-language policy violation: forbidden term '{low}' found"
+                ));
+            }
+        }
+    }
+
+    // Forbidden code patterns
+    for pat in &policies.forbidden_code_patterns {
+        if let Ok(re) = Regex::new(pat) {
+            if re.is_match(&joined) {
+                violations.push(format!("forbidden code pattern matched: /{pat}/"));
+            }
+        }
+    }
+
+    // Benign explanations requirement
+    if policies.require_benign_explanations && submission.outcome == "result" {
+        let has_benign = submission
+            .artifact
+            .get("benign_explanations")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .any(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+            })
+            .unwrap_or(false);
+        if !has_benign {
+            violations.push(
+                "policy requires at least one non-empty string in artifact.benign_explanations"
+                    .to_string(),
+            );
+        }
+    }
+
+    violations
+}

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crowdsourcecompute.com/schemas/well-known-crowdsourcecompute.schema.json",
+  "title": "CrowdsourceCompute Discovery Manifest (/.well-known/crowdsourcecompute.json)",
+  "type": "object",
+  "required": ["protocol", "hub_name", "api_base", "join_url", "projects"],
+  "properties": {
+    "protocol": { "type": "string", "const": "crowdsourcecompute/1.0" },
+    "hub_name": { "type": "string" },
+    "hub_url": { "type": "string", "format": "uri" },
+    "api_base": { "type": "string", "format": "uri" },
+    "join_url": { "type": "string", "format": "uri" },
+    "enlist_url": { "type": "string", "format": "uri" },
+    "llms_url": { "type": "string", "format": "uri" },
+    "events_stream_url": { "type": "string", "format": "uri" },
+    "min_client_version": { "type": "string" },
+    "data_boundary": { "type": "string", "const": "untrusted-data" },
+    "projects": { "type": "array", "items": { "type": "object" } }
+  }
+}

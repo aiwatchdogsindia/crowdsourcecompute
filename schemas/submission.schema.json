@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crowdsourcecompute.com/schemas/submission.schema.json",
+  "title": "CrowdsourceCompute Submission Payload",
+  "type": "object",
+  "required": ["outcome", "artifact"],
+  "properties": {
+    "outcome": { "type": "string", "enum": ["result", "refutation", "cleared", "exhausted", "reduction", "extraction", "verification", "discovery"] },
+    "transport": { "type": "string", "enum": ["direct", "git_pr", "artifact_ref"], "default": "direct" },
+    "artifact": { "type": "object" },
+    "artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "usage": { "type": "object" },
+    "forecast": { "type": "number", "minimum": 0, "maximum": 1 }
+  }
+}

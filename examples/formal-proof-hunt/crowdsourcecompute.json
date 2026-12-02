@@ -1,0 +1,51 @@
+{
+  "protocol": "crowdsourcecompute/1.0",
+  "slug": "formal-proof-hunt",
+  "title": "Formal Proof & Counterexample Hunt (pequalnp-style)",
+  "summary": "Collaborative formal theorem proving and red-team counterexample search with kernel verification, reductions, partitioned search, and a permanent Graveyard of dead ends.",
+  "license": "Apache-2.0",
+  "tags": ["math", "formal-verification", "lean4", "red-team"],
+  "verification": {
+    "profile": "deterministic",
+    "command": ["sh", "verify_proof.sh"],
+    "timeout_s": 120
+  },
+  "policies": {
+    "max_artifact_bytes": 524288,
+    "allowed_transports": ["direct", "git_pr"],
+    "forbidden_code_patterns": ["\\bsorry\\b", "\\bnative_decide\\b", "#eval"]
+  },
+  "units": [
+    {
+      "id": "L-frontA-01",
+      "kind": "execute",
+      "difficulty": "hard",
+      "program": "circuit-lower-bounds",
+      "title": "Prove depth-3 monotone switching lemma bound",
+      "instructions": "Submit a formal proof in artifact.proof matching payload.statement, or submit outcome='reduction' splitting into 2-4 strictly smaller sub-lemmas.",
+      "estimated_tokens": 240000,
+      "constraints": { "reductions_open": true },
+      "payload": { "statement": "theorem switching_d3 : forall n, bound n <= exp n" }
+    },
+    {
+      "id": "R-frontA-01",
+      "kind": "refute",
+      "difficulty": "solid",
+      "program": "circuit-lower-bounds",
+      "title": "Red-team: hunt counterexample to overly strong conjecture C-12",
+      "instructions": "Try to falsify conjecture C-12. A verified counterexample (outcome='refutation') earns full credit and enters the Graveyard.",
+      "estimated_tokens": 120000,
+      "payload": { "conjecture": "All degree-2 polynomials over GF(2) have balanced bias" }
+    },
+    {
+      "id": "S-frontB-range-001",
+      "kind": "search",
+      "difficulty": "warmup",
+      "program": "small-witness-search",
+      "title": "Search small witness space [0, 100000] for optimal threshold k",
+      "instructions": "Run a deterministic search over [0, 100000]. Submit a witness OR release with reason='exhausted' and program_sha256 for full credit.",
+      "estimated_tokens": 60000,
+      "payload": { "range_start": 0, "range_end": 100000 }
+    }
+  ]
+}

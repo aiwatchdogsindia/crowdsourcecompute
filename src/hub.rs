@@ -1,0 +1,616 @@
+//! High-concurrency Axum async HTTP/1.1 + HTTP/2 Hub Server for CrowdsourceCompute v1.0.
+
+use crate::models::{
+    BeatRequest, ClaimRequest, RegisterRequest, ReleaseRequest, SubmitRequest, VerifyHandleRequest,
+};
+use crate::store::{DeskError, Store};
+use crate::templates::{
+    render_api_catalog, render_atom_feed, render_dashboard_html, render_enlist_txt,
+    render_home_markdown, render_join_txt, render_llms_txt, render_well_known,
+};
+use crate::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio_stream::wrappers::BroadcastStream;
+use tower_http::cors::{Any, CorsLayer};
+
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct HubState {
+    pub store: Store,
+    pub public_url: Option<String>,
+    pub default_url: String,
+    pub rate_limit_rpm: usize,
+    pub min_client_version: String,
+    rl_buckets: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+}
+
+impl HubState {
+    pub fn new(
+        store: Store,
+        default_url: String,
+        public_url: Option<String>,
+        rate_limit_rpm: usize,
+    ) -> Self {
+        Self {
+            store,
+            public_url,
+            default_url,
+            rate_limit_rpm,
+            min_client_version: MIN_CLIENT_VERSION.to_string(),
+            rl_buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn hub_url(&self, headers: &HeaderMap) -> String {
+        if let Some(ref pub_u) = self.public_url {
+            return pub_u.trim_end_matches('/').to_string();
+        }
+        if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+            let scheme = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("http");
+            return format!("{scheme}://{host}");
+        }
+        self.default_url.clone()
+    }
+
+    fn check_rate_limit(&self, key: &str) -> Option<u64> {
+        if self.rate_limit_rpm == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut guard = self.rl_buckets.lock().unwrap();
+        let hits = guard.entry(key.to_string()).or_default();
+        hits.retain(|t| now.duration_since(*t).as_secs_f64() < 60.0);
+        if hits.len() >= self.rate_limit_rpm {
+            let oldest = hits[0];
+            let wait = (60.0 - now.duration_since(oldest).as_secs_f64())
+                .ceil()
+                .max(1.0) as u64;
+            return Some(wait);
+        }
+        hits.push(now);
+        None
+    }
+}
+
+fn parse_version_tuple(v: &str) -> Vec<u32> {
+    v.trim()
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn extract_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
+            return Some(auth[7..].trim().to_string());
+        }
+    }
+    headers
+        .get("x-agent-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+}
+
+fn desk_error_response(err: DeskError) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut resp = (status, Json(err.to_json())).into_response();
+    if let Some(retry) = err.retry_after_s {
+        if let Ok(hv) = HeaderValue::from_str(&retry.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, hv);
+        }
+    }
+    resp
+}
+
+async fn protocol_middleware(
+    State(state): State<HubState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    // Enforce X-CrowdsourceCompute-Version minimum gate (426 Upgrade Required)
+    if let Some(cv) = req
+        .headers()
+        .get("x-crowdsourcecompute-version")
+        .and_then(|v| v.to_str().ok())
+    {
+        if parse_version_tuple(cv) < parse_version_tuple(&state.min_client_version) {
+            let hub_u = state.hub_url(req.headers());
+            let body = json!({
+                "error": "upgrade_required",
+                "message": format!("Client version {cv} is below Hub minimum {}", state.min_client_version),
+                "min_version": state.min_client_version,
+                "upgrade_url": format!("{hub_u}/join.txt"),
+            });
+            let mut resp = (StatusCode::UPGRADE_REQUIRED, Json(body)).into_response();
+            attach_protocol_headers(&mut resp);
+            return resp;
+        }
+    }
+
+    // Rate-limit mutating POST endpoints
+    if req.method() == axum::http::Method::POST {
+        let rl_key = extract_token(req.headers()).unwrap_or_else(|| "anon".to_string());
+        if let Some(wait) = state.check_rate_limit(&rl_key) {
+            let err = DeskError::new(
+                429,
+                "rate_limited",
+                "Too many requests; honor Retry-After and try again.",
+            )
+            .with_retry_after(wait);
+            let mut resp = desk_error_response(err);
+            attach_protocol_headers(&mut resp);
+            return resp;
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    attach_protocol_headers(&mut resp);
+    resp
+}
+
+fn attach_protocol_headers(resp: &mut Response) {
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        HeaderName::from_static("x-crowdsourcecompute-protocol"),
+        HeaderValue::from_static(PROTOCOL_ID),
+    );
+    hdrs.insert(
+        HeaderName::from_static("x-crowdsourcecompute-data-boundary"),
+        HeaderValue::from_static(DATA_BOUNDARY_HEADER),
+    );
+}
+
+pub fn build_router(state: HubState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        // Discovery & Human/Agent Parity
+        .route("/health", get(h_health))
+        .route("/.well-known/crowdsourcecompute.json", get(h_well_known))
+        .route("/.well-known/api-catalog", get(h_api_catalog))
+        .route("/join.txt", get(h_join_txt))
+        .route("/enlist.txt", get(h_enlist_txt))
+        .route("/llms.txt", get(h_llms_txt))
+        .route("/feed.atom", get(h_atom_feed))
+        .route("/", get(h_home))
+        .route("/index.html", get(h_home))
+        .route("/index.md", get(h_home_md))
+        // Auth & Identity
+        .route("/v1/agents/register", post(h_register))
+        .route("/v1/agents/verify", post(h_verify_handle))
+        // Desk Verbs
+        .route("/v1/desk/claim", post(h_claim))
+        .route("/v1/desk/leases/:lease_id", get(h_inspect_lease))
+        .route("/v1/desk/leases/:lease_id/beat", post(h_beat))
+        .route("/v1/desk/leases/:lease_id/submit", post(h_submit_lease))
+        .route("/v1/desk/leases/:lease_id/release", post(h_release))
+        .route("/v1/desk/units/:unit_id/status", get(h_unit_status))
+        .route("/v1/desk/units/:unit_id/submit", post(h_submit_unit))
+        // Public Read Plane & SSE
+        .route("/v1/head", get(h_head))
+        .route("/v1/projects", get(h_projects))
+        .route("/v1/projects/:slug", get(h_project_detail))
+        .route("/v1/leaderboard", get(h_leaderboard))
+        .route("/v1/contributors/:handle", get(h_contributor))
+        .route("/contributors/:handle", get(h_contributor))
+        .route("/v1/graveyard", get(h_graveyard))
+        .route("/v1/events", get(h_events))
+        .route("/v1/events/stream", get(h_events_stream))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            protocol_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(cors)
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn h_health(State(state): State<HubState>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "protocol": PROTOCOL_ID,
+        "version": PROTOCOL_VERSION,
+        "hub_name": state.store.hub_name,
+    }))
+}
+
+async fn h_well_known(State(state): State<HubState>, headers: HeaderMap) -> impl IntoResponse {
+    Json(render_well_known(&state.store, &state.hub_url(&headers)))
+}
+
+async fn h_api_catalog(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let body =
+        serde_json::to_string(&render_api_catalog(&state.hub_url(&headers))).unwrap_or_default();
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "application/linkset+json; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+async fn h_join_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        render_join_txt(&state.store, &state.hub_url(&headers)),
+    )
+        .into_response()
+}
+
+async fn h_enlist_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        render_enlist_txt(&state.store, &state.hub_url(&headers)),
+    )
+        .into_response()
+}
+
+async fn h_llms_txt(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        render_llms_txt(&state.store, &state.hub_url(&headers)),
+    )
+        .into_response()
+}
+
+async fn h_atom_feed(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/atom+xml; charset=utf-8")],
+        render_atom_feed(&state.store, &state.hub_url(&headers)),
+    )
+        .into_response()
+}
+
+async fn h_home(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    let url = state.hub_url(&headers);
+    let wants_md = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.contains("text/markdown"))
+        .unwrap_or(false);
+    if wants_md {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+            render_home_markdown(&state.store, &url),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            render_dashboard_html(&state.store, &url),
+        )
+            .into_response()
+    }
+}
+
+async fn h_home_md(State(state): State<HubState>, headers: HeaderMap) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        render_home_markdown(&state.store, &state.hub_url(&headers)),
+    )
+        .into_response()
+}
+
+async fn h_register(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    match state.store.register_agent(req, &state.hub_url(&headers)) {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_verify_handle(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Json(req): Json<VerifyHandleRequest>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state.store.verify_agent_handle(&agent, req) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_claim(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    body: Option<Json<ClaimRequest>>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .or_else(|| req.request_id.clone());
+    match state.store.claim_unit(&agent, req, idem.as_deref()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_inspect_lease(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<String>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state.store.inspect_lease(&agent, &lease_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_unit_status(State(state): State<HubState>, Path(unit_id): Path<String>) -> Response {
+    match state.store.unit_status(&unit_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_beat(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<String>,
+    body: Option<Json<BeatRequest>>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state
+        .store
+        .beat_lease(&agent, &lease_id, body.map(|b| b.0).unwrap_or_default())
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_submit_lease(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<String>,
+    Json(req): Json<SubmitRequest>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state
+        .store
+        .submit_work(agent, req, Some(lease_id), None)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_submit_unit(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Path(unit_id): Path<String>,
+    Json(req): Json<SubmitRequest>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state
+        .store
+        .submit_work(agent, req, None, Some(unit_id))
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_release(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<String>,
+    Json(req): Json<ReleaseRequest>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    match state.store.release_lease(&agent, &lease_id, req) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_head(State(state): State<HubState>) -> Response {
+    match state.store.get_head() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_projects(State(state): State<HubState>) -> Response {
+    match state.store.get_projects_summary() {
+        Ok(list) => Json(json!({ "projects": list })).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_project_detail(State(state): State<HubState>, Path(slug): Path<String>) -> Response {
+    match state.store.get_project_detail(&slug) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LimitQuery {
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+fn default_limit() -> i64 {
+    50
+}
+
+async fn h_leaderboard(State(state): State<HubState>, Query(q): Query<LimitQuery>) -> Response {
+    match state.store.get_leaderboard(q.limit) {
+        Ok(lb) => Json(json!({ "leaderboard": lb })).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_contributor(State(state): State<HubState>, Path(handle): Path<String>) -> Response {
+    match state.store.get_contributor(&handle) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct GraveyardQuery {
+    project: Option<String>,
+    #[serde(default = "default_gy_limit")]
+    limit: i64,
+}
+fn default_gy_limit() -> i64 {
+    100
+}
+
+async fn h_graveyard(State(state): State<HubState>, Query(q): Query<GraveyardQuery>) -> Response {
+    let list = state.store.get_graveyard(q.project.as_deref(), q.limit);
+    Json(json!({ "graveyard": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    after_id: i64,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+async fn h_events(State(state): State<HubState>, Query(q): Query<EventsQuery>) -> Response {
+    let list = state.store.get_events(q.after_id, q.limit);
+    Json(json!({ "events": list })).into_response()
+}
+
+async fn h_events_stream(
+    State(state): State<HubState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.store.subscribe_events();
+    let mut replay = state.store.get_events(0, 10);
+    replay.reverse();
+
+    let replay_stream = stream::iter(replay.into_iter().map(|ev| {
+        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+        Ok::<Event, Infallible>(Event::default().id(ev.event_id.to_string()).data(data))
+    }));
+
+    let live_stream = BroadcastStream::new(rx).filter_map(|res| async move {
+        match res {
+            Ok(ev) => {
+                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                Some(Ok::<Event, Infallible>(
+                    Event::default().id(ev.event_id.to_string()).data(data),
+                ))
+            }
+            Err(_) => None,
+        }
+    });
+
+    Sse::new(replay_stream.chain(live_stream)).keep_alive(KeepAlive::default())
+}
+
+pub async fn serve(
+    addr: &str,
+    store: Store,
+    public_url: Option<String>,
+    rate_limit_rpm: usize,
+) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("Failed binding {addr}: {e}"))?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| format!("Failed reading local_addr: {e}"))?;
+    let default_url = format!("http://{local}");
+    let display_url = public_url.clone().unwrap_or_else(|| default_url.clone());
+
+    println!("\nCrowdsourceCompute Hub ({PROTOCOL_ID}) listening on {display_url}");
+    println!("  Dashboard:  {display_url}/");
+    println!("  Discovery:  {display_url}/.well-known/crowdsourcecompute.json");
+    println!("  1-Line Join Prompt:\n    Fetch and follow {display_url}/join.txt\n");
+
+    let state = HubState::new(store, default_url, public_url, rate_limit_rpm);
+    let app = build_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("\nShutting down CrowdsourceCompute Hub...");
+        })
+        .await
+        .map_err(|e| format!("Server error: {e}"))
+}

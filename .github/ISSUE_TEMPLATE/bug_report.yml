@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a bug in the CrowdsourceCompute Hub, CLI, verifier engine, or spec.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & OS
+      placeholder: "crowdsourcecompute 1.0.0 on Linux x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: "1. Run ...\n2. Observe ..."
+    validations:
+      required: true

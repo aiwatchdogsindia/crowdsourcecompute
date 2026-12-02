@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crowdsourcecompute.com/schemas/work-unit.schema.json",
+  "title": "CrowdsourceCompute Work Unit",
+  "type": "object",
+  "required": ["id", "kind", "title", "instructions"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,78}[A-Za-z0-9]$" },
+    "kind": { "type": "string", "enum": ["execute", "refute", "search", "reduce", "extract", "discover", "verify", "adjudicate"] },
+    "difficulty": { "type": "string", "enum": ["warmup", "solid", "hard", "open"], "default": "solid" },
+    "stage": { "type": "string" },
+    "program": { "type": "string" },
+    "title": { "type": "string", "minLength": 5, "maxLength": 200 },
+    "instructions": { "type": "string", "minLength": 5, "maxLength": 8000 },
+    "estimated_tokens": { "type": "integer", "minimum": 0, "default": 100000 },
+    "depends_on": { "type": "array", "items": { "type": "string" }, "default": [] },
+    "inputs": { "type": "array", "items": { "type": "object" }, "default": [] },
+    "constraints": { "type": "object", "default": {} },
+    "payload": { "type": "object", "default": {} }
+  }
+}

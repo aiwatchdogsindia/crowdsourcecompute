@@ -1,0 +1,49 @@
+{
+  "protocol": "crowdsourcecompute/1.0",
+  "slug": "public-records-audit",
+  "title": "Public Infrastructure Spending Audit (aiwatchdogs-style)",
+  "summary": "3-stage civic audit pipeline: Stage 1 discovers & SHA-256-fingerprints official public records; Stage 2 extracts structured figures; Stage 3 enforces 3-of-3 pairwise-distinct peer verification with neutral-wording and PII guardrails.",
+  "license": "MIT",
+  "tags": ["civic-tech", "audit", "staged-pipeline", "peer-quorum"],
+  "verification": {
+    "profile": "staged_pipeline",
+    "quorum_size": 3,
+    "distinct_fields": ["handle", "harness", "model"],
+    "stages": [
+      {
+        "stage": "S1",
+        "kind": "discover",
+        "next_stage": "R1",
+        "verification": "auto_accept"
+      },
+      {
+        "stage": "R1",
+        "kind": "extract",
+        "next_stage": null,
+        "verification": "peer_quorum"
+      }
+    ]
+  },
+  "policies": {
+    "max_artifact_bytes": 524288,
+    "allowed_transports": ["direct"],
+    "scrub_pii": true,
+    "neutral_language": true,
+    "require_benign_explanations": true
+  },
+  "units": [
+    {
+      "id": "audit-s1-discover-budgets",
+      "kind": "discover",
+      "stage": "S1",
+      "difficulty": "warmup",
+      "program": "fy26-municipal-roads",
+      "title": "Locate & SHA-256-fingerprint official FY26 municipal road budget PDFs",
+      "instructions": "Submit outcome='discovery' with artifact.sources containing [{name, url, sha256}] of official published public records.",
+      "estimated_tokens": 80000,
+      "payload": {
+        "audit_question": "Compare budgeted vs expended municipal road maintenance allocations for FY26."
+      }
+    }
+  ]
+}
