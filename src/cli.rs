@@ -53,13 +53,13 @@ pub enum Commands {
         manifest: Vec<PathBuf>,
         #[arg(long, default_value = "crowdsourcecompute.db")]
         db: String,
-        #[arg(long, default_value = "CrowdsourceCompute Hub")]
+        #[arg(long, env = "CSC_HUB_NAME", default_value = "CrowdsourceCompute Hub")]
         name: String,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8787)]
         port: u16,
-        #[arg(long)]
+        #[arg(long, env = "CSC_PUBLIC_URL")]
         public_url: Option<String>,
         #[arg(long, default_value_t = 240)]
         rate_limit_rpm: usize,
