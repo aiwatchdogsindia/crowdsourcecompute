@@ -47,24 +47,41 @@ pub enum Commands {
     },
     /// Validate a crowdsourcecompute.json project manifest
     Validate { manifest: PathBuf },
-    /// Run a high-scale async CrowdsourceCompute Hub server
+    /// Run a production dual-backend (PostgreSQL + SQLite WAL) CrowdsourceCompute Hub server
     Serve {
-        #[arg(long, required = true)]
-        manifest: Vec<PathBuf>,
-        #[arg(long, default_value = "crowdsourcecompute.db")]
-        db: String,
-        #[arg(long, default_value = "CrowdsourceCompute Hub")]
-        name: String,
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(long, default_value_t = 8787)]
-        port: u16,
+        /// One or more crowdsourcecompute.json project manifests to load on startup
         #[arg(long)]
+        manifest: Vec<PathBuf>,
+        /// Optional directory of *.json project manifests to load on startup
+        #[arg(long, env = "CSC_MANIFESTS_DIR")]
+        manifests_dir: Option<PathBuf>,
+        /// Local SQLite WAL path (ignored when DATABASE_URL / POSTGRES_URL is configured)
+        #[arg(long, env = "CSC_DB_PATH")]
+        db: Option<PathBuf>,
+        /// Optional PostgreSQL connection URL (Neon / RDS / self-hosted PG with TLS)
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: Option<String>,
+        /// Optional directory containing a built static SPA frontend (index.html + assets)
+        #[arg(long, env = "CSC_WEB_DIST")]
+        web_dist: Option<PathBuf>,
+        #[arg(long, env = "CSC_HUB_NAME", default_value = "CrowdsourceCompute Hub")]
+        name: String,
+        #[arg(long, env = "CSC_HOST")]
+        host: Option<String>,
+        #[arg(long, env = "PORT")]
+        port: Option<u16>,
+        #[arg(long, env = "CSC_PUBLIC_URL")]
         public_url: Option<String>,
-        #[arg(long, default_value_t = 240)]
+        #[arg(long, env = "CSC_RATE_LIMIT_RPM", default_value_t = 240)]
         rate_limit_rpm: usize,
         #[arg(long, env = "CSC_ADMIN_TOKEN")]
         admin_token: Option<String>,
+        /// Run in read-only mode (refuses writes; ideal for preview/replica deployments)
+        #[arg(long, env = "CSC_READ_ONLY", default_value_t = false)]
+        read_only: bool,
+        /// Refuse to start unless PostgreSQL is configured
+        #[arg(long, env = "CSC_REQUIRE_POSTGRES", default_value_t = false)]
+        require_postgres: bool,
     },
     /// Fetch /.well-known/crowdsourcecompute.json from a Hub
     Discover {
@@ -361,31 +378,100 @@ pub async fn run() -> Result<u8, String> {
         },
         Commands::Serve {
             manifest,
+            manifests_dir,
             db,
+            database_url,
+            web_dist,
             name,
             host,
             port,
             public_url,
             rate_limit_rpm,
             admin_token,
+            read_only,
+            require_postgres,
         } => {
-            let store = Store::open(&db, name)?;
-            for mpath in manifest {
-                let m = load_manifest_file(&mpath)?;
-                let (slug, count) = store.load_project(&m).map_err(|e| e.message)?;
-                println!(
-                    "Loaded project '{slug}' ({count} new units) from {}",
-                    mpath.display()
-                );
+            let eff_port = port
+                .or_else(|| {
+                    std::env::var("CSC_PORT")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u16>().ok())
+                })
+                .unwrap_or(8787);
+            let on_cloud = !std::env::var("VERCEL")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+                || std::env::var("PORT").is_ok();
+            let eff_host = host.unwrap_or_else(|| {
+                if on_cloud {
+                    "0.0.0.0".to_string()
+                } else {
+                    "127.0.0.1".to_string()
+                }
+            });
+
+            let mut all_manifests = manifest;
+            if let Some(dir) = manifests_dir {
+                if dir.is_dir() {
+                    let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
+                        .map_err(|e| {
+                            format!("Failed reading manifests dir {}: {e}", dir.display())
+                        })?
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension().and_then(|x| x.to_str()) == Some("json")
+                                && !p
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("")
+                                    .starts_with('_')
+                        })
+                        .collect();
+                    found.sort();
+                    all_manifests.extend(found);
+                } else {
+                    return Err(format!(
+                        "Manifests directory '{}' does not exist or is not a directory",
+                        dir.display()
+                    ));
+                }
             }
-            hub::serve(
-                &format!("{host}:{port}"),
-                store,
-                public_url,
-                rate_limit_rpm,
-                admin_token,
+
+            let store = Store::open_dual(
+                db.as_deref(),
+                database_url.as_deref(),
+                name,
+                read_only,
+                require_postgres,
             )
             .await?;
+
+            if !store.db.is_read_only() {
+                for mpath in all_manifests {
+                    let m = load_manifest_file(&mpath)?;
+                    let (slug, count) = store.load_project(&m).await.map_err(|e| e.message)?;
+                    println!(
+                        "Loaded project '{slug}' ({count} new units) from {}",
+                        mpath.display()
+                    );
+                }
+            }
+
+            let mut cfg = hub::HubConfig::from_env();
+            if public_url.is_some() {
+                cfg.public_url = public_url;
+            }
+            cfg.rate_limit_rpm = rate_limit_rpm;
+            if admin_token.is_some() {
+                cfg.admin_token = admin_token;
+            }
+            if web_dist.is_some() {
+                cfg.web_dist = web_dist;
+            }
+            hub::serve_with_config(&format!("{eff_host}:{eff_port}"), store, cfg).await?;
             Ok(0)
         }
         Commands::Discover { hub } => {

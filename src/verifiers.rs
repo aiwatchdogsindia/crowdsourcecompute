@@ -68,6 +68,27 @@ pub async fn run_deterministic_verifier(
     if cmd.len() > 1 {
         command.args(&cmd[1..]);
     }
+    // Strip Hub secrets (DATABASE_URL, CSC_ADMIN_TOKEN, CSC_TOKEN_PEPPER, CSC_IP_HASH_SECRET, etc.)
+    // before executing a deterministic verifier subprocess.
+    command.env_clear();
+    for safe_var in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "CSC_TEST_CMD",
+        "CSC_REPO_DIR",
+    ] {
+        if let Ok(val) = std::env::var(safe_var) {
+            command.env(safe_var, val);
+        }
+    }
     command
         .current_dir(&cwd)
         .env("CSC_ARTIFACT_PATH", &artifact_path)
@@ -288,46 +309,7 @@ pub fn check_pairwise_diversity(
     candidate: &Participant,
     distinct_fields: &[String],
 ) -> Result<(), String> {
-    for prior in existing {
-        if !candidate.agent_id.is_empty() && prior.agent_id == candidate.agent_id {
-            return Err("agent cannot verify or re-verify the same submission".to_string());
-        }
-        // Same-network Sybil guard: two unverified agents sharing a salted registration IP hash
-        // cannot peer-verify each other; two distinct verified contributors behind a shared NAT can.
-        if !candidate.ip_hash.is_empty()
-            && !prior.ip_hash.is_empty()
-            && candidate.ip_hash == prior.ip_hash
-            && !(candidate.verified && prior.verified)
-        {
-            return Err(
-                "sybil guard: unverified agents sharing a network address cannot peer-verify the same submission; verify handle ownership first"
-                    .to_string(),
-            );
-        }
-        for field in distinct_fields {
-            let (p_val, c_val) = match field.as_str() {
-                "handle" => (
-                    prior.handle.trim().to_lowercase(),
-                    candidate.handle.trim().to_lowercase(),
-                ),
-                "harness" => (
-                    prior.harness.trim().to_lowercase(),
-                    candidate.harness.trim().to_lowercase(),
-                ),
-                "model" => (
-                    prior.model.trim().to_lowercase(),
-                    candidate.model.trim().to_lowercase(),
-                ),
-                _ => continue,
-            };
-            if !p_val.is_empty() && !c_val.is_empty() && p_val == c_val {
-                return Err(format!(
-                    "pairwise diversity violation on '{field}': '{c_val}' already participated in this submission"
-                ));
-            }
-        }
-    }
-    Ok(())
+    crate::quorum::check_pairwise_independence(existing, candidate, distinct_fields)
 }
 
 pub fn validate_reduction_artifact(

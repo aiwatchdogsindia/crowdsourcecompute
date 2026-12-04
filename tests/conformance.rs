@@ -1,6 +1,6 @@
 //! Full Rust Async Conformance & End-to-End Test Suite for CrowdsourceCompute Protocol (crowdsourcecompute/1.0).
 
-use crowdsourcecompute::hub::{build_router, HubState};
+use crowdsourcecompute::hub::{build_router, HubConfig, HubState};
 use crowdsourcecompute::manifest::{load_manifest_file, scaffold_manifest, validate_manifest};
 use crowdsourcecompute::models::{
     sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
@@ -14,11 +14,23 @@ use crowdsourcecompute::worker::{
 };
 use crowdsourcecompute::PROTOCOL_ID;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+async fn spawn_proof_server(body: String) -> String {
+    let app =
+        axum::Router::new().route("/gist/raw", axum::routing::get(move || async move { body }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/gist/raw")
 }
 
 async fn start_hub_with_options(
@@ -27,18 +39,27 @@ async fn start_hub_with_options(
     admin_token: Option<String>,
     db_path: &str,
 ) -> (String, Store) {
-    let store = Store::open(db_path, "Test CrowdsourceCompute Hub").unwrap();
+    let store = Store::open(db_path, "Test CrowdsourceCompute Hub")
+        .await
+        .unwrap();
     for m in manifests {
-        store.load_project(m).unwrap();
+        store.load_project(m).await.unwrap();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("http://{addr}");
-    let state = HubState::new(store.clone(), url.clone(), None, rate_limit_rpm)
-        .with_admin_token(admin_token);
+    let mut cfg = HubConfig::from_env();
+    cfg.rate_limit_rpm = rate_limit_rpm;
+    cfg.admin_token = admin_token;
+    cfg.allow_dynamic_verifier_cmd = false;
+    let state = HubState::with_config(store.clone(), url.clone(), cfg);
     let app = build_router(state);
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     (url, store)
 }
@@ -233,10 +254,29 @@ async fn test_identity_validation_pseudonyms_verification_and_426_version_gate()
         other => panic!("expected 409, got {other}"),
     }
 
-    let ver = alice
+    // Inline proof_text self-verification without proof_url MUST be rejected (422)
+    let inline_err = alice
         .verify_handle(&VerifyHandleRequest {
             proof_text: format!("Signed: {}", reg["verify_challenge"].as_str().unwrap()),
-            proof_url: "https://gist.github.com/alice-dev/1".into(),
+            proof_url: String::new(),
+        })
+        .await
+        .unwrap_err();
+    match inline_err {
+        WorkerError::Api(e) => assert_eq!(e.status, 422),
+        other => panic!("expected 422 rejecting inline proof_text, got {other}"),
+    }
+
+    // Real out-of-band remote proof URL containing verify_challenge succeeds
+    let proof_url = spawn_proof_server(format!(
+        "Ownership proof:\n{}\n",
+        reg["verify_challenge"].as_str().unwrap()
+    ))
+    .await;
+    let ver = alice
+        .verify_handle(&VerifyHandleRequest {
+            proof_text: String::new(),
+            proof_url,
         })
         .await
         .unwrap();
@@ -1216,13 +1256,24 @@ fn test_cli_binary_init_validate_and_fingerprint() {
 async fn test_admin_producer_api_windowed_leaderboard_usage_and_scale() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("wal_scale.db");
-    let (url, store) = start_hub_with_options(
-        &[],
-        0,
-        Some("adm_secret_token_v11".into()),
-        db_path.to_str().unwrap(),
-    )
-    .await;
+    let store = Store::open(db_path.to_str().unwrap(), "Test CrowdsourceCompute Hub")
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let mut cfg = HubConfig::from_env();
+    cfg.rate_limit_rpm = 0;
+    cfg.admin_token = Some("adm_secret_token_v11".into());
+    cfg.allow_dynamic_verifier_cmd = true;
+    let state = HubState::with_config(store.clone(), url.clone(), cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
 
     let admin_client = Client::new(&url, None).unwrap();
     let m = scaffold_manifest(
@@ -1343,7 +1394,7 @@ async fn test_admin_producer_api_windowed_leaderboard_usage_and_scale() {
     }
 
     // Background TTL reaper runs cleanly on WAL store
-    let reaped = store.reap_expired().unwrap();
+    let reaped = store.reap_expired().await.unwrap();
     assert!(reaped.get("expired_leases").is_some());
 }
 
@@ -1490,8 +1541,8 @@ async fn test_sybil_same_ip_guard_and_verified_nat_exemption() {
         payload: json!({}),
     }];
 
-    let store = Store::open(":memory:", "Sybil Hub").unwrap();
-    store.load_project(&m).unwrap();
+    let store = Store::open(":memory:", "Sybil Hub").await.unwrap();
+    store.load_project(&m).await.unwrap();
     let shared_ip = crowdsourcecompute::models::compute_salted_ip_hash("203.0.113.42", "test-salt");
 
     let author_reg = store
@@ -1501,6 +1552,7 @@ async fn test_sybil_same_ip_guard_and_verified_nat_exemption() {
             None,
             Some(&shared_ip),
         )
+        .await
         .unwrap();
     let rev_reg = store
         .register_agent_with_context(
@@ -1509,13 +1561,18 @@ async fn test_sybil_same_ip_guard_and_verified_nat_exemption() {
             None,
             Some(&shared_ip),
         )
+        .await
         .unwrap();
 
     let state = HubState::new(store.clone(), "http://127.0.0.1".into(), None, 0);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
+        let _ = axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     let url = format!("http://{addr}");
 
@@ -1553,18 +1610,22 @@ async fn test_sybil_same_ip_guard_and_verified_nat_exemption() {
         .unwrap();
     assert!(blocked["lease"].is_null());
 
-    // Once BOTH verify handle ownership, distinct verified users behind shared NAT CAN verify!
+    // Once BOTH verify handle ownership out-of-band, distinct verified users behind shared NAT CAN verify!
+    let author_proof =
+        spawn_proof_server(author_reg["verify_challenge"].as_str().unwrap().to_string()).await;
+    let rev_proof =
+        spawn_proof_server(rev_reg["verify_challenge"].as_str().unwrap().to_string()).await;
     author
         .verify_handle(&VerifyHandleRequest {
-            proof_text: author_reg["verify_challenge"].as_str().unwrap().to_string(),
-            proof_url: String::new(),
+            proof_text: String::new(),
+            proof_url: author_proof,
         })
         .await
         .unwrap();
     reviewer
         .verify_handle(&VerifyHandleRequest {
-            proof_text: rev_reg["verify_challenge"].as_str().unwrap().to_string(),
-            proof_url: String::new(),
+            proof_text: String::new(),
+            proof_url: rev_proof,
         })
         .await
         .unwrap();
@@ -1875,4 +1936,173 @@ async fn test_mcp_streamable_http_markdown_pages_security_headers_and_domain_neu
             }
         }
     }
+    for root_file in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "Dockerfile",
+        "Dockerfile.vercel",
+        "docker-compose.yml",
+        "Caddyfile",
+        "vercel.json",
+        ".env.example",
+    ] {
+        let path = repo_root().join(root_file);
+        let low = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .to_lowercase();
+        for term in forbidden_domain_terms {
+            assert!(
+                !low.contains(term),
+                "Domain neutrality violation: {} contains forbidden term '{term}'",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_v2_engine_custom_frontend_recovery_confusables_and_os_primitives() {
+    // 1. Custom SPA frontend via --web-dist while keeping Markdown parity and /v1/* JSON API
+    let m = load_manifest_file(&repo_root().join("examples/oss-bug-sweep/crowdsourcecompute.json"))
+        .unwrap();
+    let store = Store::open(":memory:", "Custom Frontend Hub")
+        .await
+        .unwrap();
+    store.load_project(&m).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let mut cfg = HubConfig::from_env();
+    cfg.rate_limit_rpm = 0;
+    cfg.admin_token = Some("adm_rce_guard_test".into());
+    cfg.web_dist = Some(repo_root().join("examples/custom-frontend"));
+    let state = HubState::with_config(store.clone(), url.clone(), cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let http = reqwest::Client::new();
+    let html = http
+        .get(format!("{url}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("Custom Frontend Example"));
+    let md = http
+        .get(format!("{url}/"))
+        .header("Accept", "text/markdown")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(md.contains("Custom Frontend Hub"));
+
+    // 2. Dynamic verifier command upload over HTTP Admin API is blocked by default (403)
+    let admin_client = Client::new(&url, None).unwrap();
+    let err = admin_client
+        .admin_load_project("adm_rce_guard_test", &m)
+        .await
+        .unwrap_err();
+    match err {
+        WorkerError::Api(e) => {
+            assert_eq!(e.status, 403);
+            assert_eq!(e.body["error"], "dynamic_verifier_cmd_disabled");
+        }
+        other => panic!("expected 403 dynamic_verifier_cmd_disabled, got {other}"),
+    }
+
+    // 3. Gist-based token recovery flow (POST /v1/agents/recover/challenge + /confirm)
+    let mut user = Client::new(&url, None).unwrap();
+    let reg = user
+        .register(&reg_req(
+            Some("recover-dev"),
+            "Claude Code",
+            "claude-opus-4-6",
+        ))
+        .await
+        .unwrap();
+    let old_tok = reg["api_token"].as_str().unwrap().to_string();
+
+    let ch_resp: Value = http
+        .post(format!("{url}/v1/agents/recover/challenge"))
+        .json(&json!({ "handle": "recover-dev" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let challenge = ch_resp["challenge"].as_str().unwrap().to_string();
+    let proof_url = spawn_proof_server(format!("Recovery:\n{challenge}\n")).await;
+
+    let conf_resp: Value = http
+        .post(format!("{url}/v1/agents/recover/confirm"))
+        .json(&json!({ "handle": "recover-dev", "gist_url": proof_url }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conf_resp["recovered"], true);
+    let new_tok = conf_resp["api_token"].as_str().unwrap().to_string();
+    assert_ne!(old_tok, new_tok);
+    assert!(store.authenticate(Some(&old_tok)).await.is_err());
+    assert!(store.authenticate(Some(&new_tok)).await.is_ok());
+
+    // 4. Unicode confusable homoglyph attack blocked by quorum::check_pairwise_independence
+    let p1 = crowdsourcecompute::models::Participant {
+        agent_id: "agt-1".into(),
+        handle: "alice-dev".into(),
+        harness: "Claude Code".into(),
+        model: "claude-opus-4-6".into(),
+        verified: true,
+        ip_hash: String::new(),
+    };
+    let p2_cyrillic_c = crowdsourcecompute::models::Participant {
+        agent_id: "agt-2".into(),
+        handle: "bob-dev".into(),
+        harness: "\u{0421}laude Code".into(), // Cyrillic С lookalike
+        model: "gpt-5".into(),
+        verified: true,
+        ip_hash: String::new(),
+    };
+    assert!(crowdsourcecompute::quorum::check_pairwise_independence(
+        &[p1],
+        &p2_cyrillic_c,
+        &["handle".into(), "harness".into(), "model".into()]
+    )
+    .is_err());
+
+    // 5. SSRF public-IP validation & SQLite->PostgreSQL translator
+    assert!(crowdsourcecompute::crypto::validate_safe_http_url_opts(
+        "https://169.254.169.254/latest/meta-data",
+        true,
+        false,
+        2048
+    )
+    .is_err());
+    assert!(crowdsourcecompute::crypto::validate_safe_http_url_opts(
+        "https://10.0.0.1/secret",
+        true,
+        false,
+        2048
+    )
+    .is_err());
+    assert_eq!(
+        crowdsourcecompute::db::translate_sql_for_postgres(
+            "INSERT OR IGNORE INTO units (unit_id, state) VALUES (?, ?)"
+        )
+        .unwrap(),
+        "INSERT INTO units (unit_id, state) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    );
 }

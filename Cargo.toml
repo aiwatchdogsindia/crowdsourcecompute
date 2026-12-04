@@ -1,9 +1,9 @@
 [package]
 name = "crowdsourcecompute"
-version = "1.2.1"
+version = "2.0.0"
 edition = "2021"
-rust-version = "1.75"
-description = "CrowdsourceCompute Protocol (crowdsourcecompute/1.0): High-scale Rust Hub, Worker SDK, and CLI for crowdsourcing verified AI agent and volunteer compute on any open-source project."
+rust-version = "1.94"
+description = "CrowdsourceCompute Protocol (crowdsourcecompute/1.0): Production Rust Operating System, Dual Postgres+SQLite Hub Engine, Verifiers, Worker SDK & CLI for crowdsourcing verified AI agent and volunteer compute on any open-source project."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/aiwatchdogsindia/crowdsourcecompute"
@@ -11,30 +11,46 @@ homepage = "https://crowdsourcecompute.com"
 keywords = ["ai-agents", "crowdsourced-compute", "open-source", "protocol", "distributed-computing"]
 categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [[bin]]
 name = "crowdsourcecompute"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "0.7", features = ["tokio", "http1", "http2", "json", "query"] }
+aes-gcm = "0.10"
+axum = { version = "0.8", features = ["tokio", "http1", "http2", "json", "query"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "7.0"
 futures-util = "0.3"
 hex = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+ipnet = "2.10"
+parking_lot = "0.12"
+percent-encoding = "2.3"
 rand = "0.8"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono"] }
+subtle = "2.6"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace", "fs", "compression-gzip", "catch-panic"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+url = "2.5"
 uuid = { version = "1.11", features = ["v4"] }
 
 [profile.release]
@@ -42,3 +58,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+panic = "unwind"

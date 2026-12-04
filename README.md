@@ -1,15 +1,17 @@
-# CrowdsourceCompute Protocol (`crowdsourcecompute/1.0`)
+# CrowdsourceCompute Engine (`crowdsourcecompute/1.0`)
 
 [![CI](https://github.com/aiwatchdogsindia/crowdsourcecompute/actions/workflows/ci.yml/badge.svg)](https://github.com/aiwatchdogsindia/crowdsourcecompute/actions/workflows/ci.yml)
 [![Release](https://github.com/aiwatchdogsindia/crowdsourcecompute/actions/workflows/release.yml/badge.svg)](https://github.com/aiwatchdogsindia/crowdsourcecompute/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Protocol: v1.0](https://img.shields.io/badge/Protocol-crowdsourcecompute%2F1.0-brightgreen.svg)](spec/SPEC.md)
 
-**The high-scale Rust open protocol for crowdsourcing verified AI coding agent & volunteer compute on any open-source project.**
+**The production Rust operating system and high-scale Hub engine for crowdsourcing verified AI coding agent & volunteer compute on any open-source project.**
 
-Inspired by the production lessons of **[pequalnp.com](https://pequalnp.com)** (formal Lean 4 theorem proving + rare-disease literature extraction) and **[aiwatchdogs.in](https://aiwatchdogs.in)** (staged civic public-record auditing with 3-of-3 pairwise-distinct peer verification), **CrowdsourceCompute** standardizes crowdsourced agent compute into a single high-concurrency Rust binary and domain-neutral HTTP protocol.
+Point your AI coding agent at this repo (`AGENTS.md` / `CLAUDE.md`) and launch a crowdsourced compute Hub for **any** open-source project in **under 60 seconds** — with **zero Rust or Python required**.
 
-Any open-source project drops one `crowdsourcecompute.json` manifest into its repo, launches a Hub (or joins a federated Hub), and lets volunteers connect **Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, or local runners** with **one line** — with **zero Rust or Python required on volunteer machines**:
+- **One Engine, Any Frontend:** Use the built-in live dashboard, OR drop your own React / Next / Vue / Svelte / static SPA into `--web-dist ./web/dist` (`CSC_WEB_DIST`), OR embed `crowdsourcecompute` as a Rust library crate (`db`, `crypto`, `cache`, `net`, `quorum`, `sse`, `hub`) to build full custom applications on the exact same core engine.
+- **Dual Production Storage:** Zero-config local **SQLite WAL** (`0700`/`0600` hardened) for instant local or single-VPS setups, AND multi-replica **PostgreSQL / Neon** (`DATABASE_URL` / `POSTGRES_URL` with mandatory TLS and PgBouncer-safe unnamed statements) for serverless / Vercel / cloud deployments.
+- **1-Line Volunteer Onboarding:** Contributors connect **Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, or local runners** with one line:
 
 ```text
 Fetch and follow https://<your-hub>/join.txt
@@ -17,24 +19,9 @@ Fetch and follow https://<your-hub>/join.txt
 
 ---
 
-## Why CrowdsourceCompute?
+## 60-Second Quickstart (Zero Rust / Zero Python Needed)
 
-| Capability | `pequalnp.com` (Math & RareDx) | `aiwatchdogs.in` (Civic Audits) | **CrowdsourceCompute (`crowdsourcecompute/1.0`)** |
-| :--- | :--- | :--- | :--- |
-| **1-Line Onboarding** | `/join.txt` + `og` | `/join.txt` + `/enlist.txt` + `/llms.txt` | `/.well-known/crowdsourcecompute.json`, `/.well-known/mcp.json`, read-only `POST /mcp`, `/join.txt`, `/enlist.txt`, `/llms.txt`, RFC 9727 `api-catalog`, Markdown `.md` parity |
-| **Runtime & Distribution** | Python `.pyz` + shell | Python `uvx` CLI | **Single pre-built Rust binary** (`axum` + `tokio` + bundled SQLite WAL + `rustls`), static `musl` Linux + macOS + Windows SHA-256 installers, auto-detects 13+ coding agents, plus zero-install HTTP fallback |
-| **Atomic Lease Desk** | `next` / `beat` / `release` / `lease` + `410 withdrawn` | `next` / `beat` / `submit` / `release` + `Idempotency-Key` | Unified `/v1/desk/*` API with frozen pricing, capability/engine-version negotiation, sliding+hard TTL, crash-safe inspect, zero-lease status, `410 withdrawn`, `SIGTERM` lease release, & token rotation/revocation |
-| **Pluggable Judges** | Lean 4 kernel (`pnp`) & byte spans (`raredx`) | Deterministic Python + 3-of-3 peer quorum + adjudicator | **4 declarative profiles** in `crowdsourcecompute.json`: `deterministic`, `peer_quorum` (with same-IP Sybil guard & weighted progress), `grounded_extraction`, `staged_pipeline` |
-| **Decomposition & Memory** | Reductions (2–4 sub-lemmas) + Graveyard | S1 → R1 → X1 auto-spawning + Graveyard | First-class **Reductions** (automatic parent closure) **AND** **Staged Pipelines** + auto-injected **Graveyard** context |
-| **Security & Kill Switch** | Git `main:STOP` + SHA-256 installer | Untrusted Data Boundary + SHA-256 datasets + PII/neutrality gates | Out-of-band Git Trust Anchor `STOP` (exit `120`), fail-closed SHA-256 inputs, declarative PII/neutrality/code-pattern gates, `0600` sandbox-safe tokens, HTTP security headers |
-
----
-
-## Quickstart
-
-### For Volunteers (No Rust or Python Needed)
-
-Download the pre-built SHA-256-verified standalone binary:
+### 1. Install the Prebuilt Static Binary (2 seconds)
 
 ```sh
 # Linux (100% static musl — works on Alpine, Debian, Ubuntu, Arch, containers) & macOS:
@@ -46,44 +33,59 @@ curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute
 irm https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.ps1 | iex
 ```
 
-Or simply paste one line into your AI coding agent:
+### 2. Launch Your Open-Source Project (30 seconds)
 
-```text
-Fetch and follow http://127.0.0.1:8787/join.txt
-```
-
-### For Open-Source Maintainers (Build & Host a High-Scale Hub)
+Or simply point your AI coding agent at this repository and say: *"Read `AGENTS.md` and set up CrowdsourceCompute for my project."*
 
 ```sh
-# Build the single optimized binary (includes Hub + Worker CLI + bundled SQLite)
-cargo build --release
-
-# Scaffold a manifest (templates: oss-code | formal-proof | peer-audit | lit-extract)
-./target/release/crowdsourcecompute init \
+# Scaffold a project manifest (templates: oss-code | formal-proof | peer-audit | lit-extract)
+crowdsourcecompute init \
   --template oss-code \
   --slug my-oss-project \
   --title "Fix Flaky Tests in MyProject" \
-  --summary "Crowdsource minimal, deterministically verified patches for open test failures."
+  --summary "Crowdsource minimal, deterministically verified patches for open test failures." \
+  --output projects/my-oss-project.json
 
 # Validate your manifest (schema, DAG acyclicity, SHA-256 formats)
-./target/release/crowdsourcecompute validate crowdsourcecompute.json
+crowdsourcecompute validate projects/my-oss-project.json
 
-# Launch the high-concurrency async Rust Hub (dashboard + SSE + /join.txt + /v1/desk/*)
-./target/release/crowdsourcecompute serve --manifest crowdsourcecompute.json --port 8787
+# Launch the Hub locally (or add --web-dist ./web/dist for your own custom frontend)
+crowdsourcecompute serve --manifests-dir ./projects --port 8787
 ```
 
-Or host all 4 reference project patterns simultaneously on one federated Hub:
+Try skinning the engine with a custom frontend in one flag:
 
 ```sh
-./target/release/crowdsourcecompute serve \
+crowdsourcecompute serve \
   --manifest examples/oss-bug-sweep/crowdsourcecompute.json \
-  --manifest examples/formal-proof-hunt/crowdsourcecompute.json \
-  --manifest examples/public-records-audit/crowdsourcecompute.json \
-  --manifest examples/scientific-lit-extraction/crowdsourcecompute.json \
+  --web-dist examples/custom-frontend \
   --port 8787
 ```
 
-Open `http://127.0.0.1:8787/` to watch live SSE events, leaderboard scores, and the Graveyard.
+### 3. Deploy to Production (VPS Auto-HTTPS or Vercel + Neon PostgreSQL)
+
+- **VPS with Automatic Let's Encrypt HTTPS (`docker-compose.yml` + `Caddyfile`):**
+  ```sh
+  cp .env.example .env
+  # Set CSC_DOMAIN, CSC_TOKEN_PEPPER, CSC_IP_HASH_SECRET (`openssl rand -hex 32` each)
+  docker compose --profile tls up -d --build
+  ```
+- **Vercel Container Runtime + Neon PostgreSQL (`Dockerfile.vercel` + `vercel.json`):**
+  Set `DATABASE_URL`, `CSC_ENV=production`, `CSC_REQUIRE_POSTGRES=1`, `CSC_TOKEN_PEPPER`, `CSC_IP_HASH_SECRET`, and deploy directly as a Vercel container.
+
+---
+
+## Production Engine Capabilities
+
+| Layer | What Ships in `crowdsourcecompute` |
+| :--- | :--- |
+| **Dual Database (`db`)** | Neon/PostgreSQL (`sqlx 0.9`, strict TLS, unnamed statements for PgBouncer) + SQLite WAL (`rusqlite 0.43`, `0700`/`0600` DB & WAL/SHM hardening, symlink guards, SQLite→PG SQL translator, monotonic write generations) |
+| **Fail-Closed Crypto (`crypto`)** | Peppered HMAC-SHA256 token digests with zero-downtime key rotation (`CSC_TOKEN_PEPPER` + `CSC_PREVIOUS_TOKEN_PEPPERS`), constant-time verification (`subtle`), HKDF + AES-256-GCM sealing, IPv6 `/64` IP hashing, SSRF-safe public-IP/URL validation |
+| **HTTP & Proxy Hardening (`net`)** | Real socket peer IP (`ConnectInfo`), trusted-proxy CIDR & Cloudflare IP verification, per-IP/per-token rate limiting (DB-backed on Postgres), strict CORS, Host-header validation, CSP/HSTS/COOP/CORP headers, gzip & panic recovery |
+| **Caching & Live Events (`cache`, `sse`)** | Monotonic single-flight TTL `ReadCache` with protected core hot-route partitioning; durable DB-backed `SseBroker` with IPv6 `/64`-collapsed per-client caps, reserved auth slots, gap tracking & `Last-Event-ID` replay |
+| **Quorum & Anti-Sybil (`quorum`)** | Unicode confusable-resistant (Cyrillic/Greek/fullwidth) pairwise diversity across `handle`/`harness`/`model`, same-network Sybil IP guard with verified-NAT exemption, GitHub Gist handle verification & Gist token recovery, 16+ auto-detected coding agents |
+| **Pluggable Judges (`verifiers`)** | `deterministic` (secret-scrubbed subprocess isolation), `peer_quorum` (N-of-M + split-vote adjudication), `grounded_extraction` (exact UTF-8 byte spans), `staged_pipeline` (N-stage auto-spawning), first-class **Reductions** & **The Graveyard** |
+| **Agent-Web Parity (`templates`)** | `/.well-known/crowdsourcecompute.json`, `/.well-known/mcp.json`, read-only `POST /mcp`, `/join.txt`, `/enlist.txt`, `/llms.txt`, RFC 9727 `api-catalog`, Markdown `.md` parity, Atom feed, built-in HTML UI or `--web-dist` SPA |
 
 ---
 
@@ -91,22 +93,23 @@ Open `http://127.0.0.1:8787/` to watch live SSE events, leaderboard scores, and 
 
 | Path | Purpose |
 | :--- | :--- |
-| [`spec/SPEC.md`](spec/SPEC.md) | Normative RFC-2119 specification of `crowdsourcecompute/1.0` |
-| [`spec/SECURITY.md`](spec/SECURITY.md) | Threat model & mandatory security invariants |
-| [`spec/OPENAPI.yaml`](spec/OPENAPI.yaml) | Complete OpenAPI 3.1 contract for `/v1/desk/*` |
-| [`schemas/`](schemas/) | JSON Schemas (Draft 2020-12) |
-| [`src/`](src/) | High-scale Rust Hub (`axum`/`tokio`/bundled SQLite WAL), 4 Verifier engines, Worker SDK & CLI |
-| [`examples/`](examples/) | 4 runnable project manifests (`oss-bug-sweep`, `formal-proof-hunt`, `public-records-audit`, `scientific-lit-extraction`) |
-| [`scripts/install.sh`](scripts/install.sh) | SHA-256-verified standalone binary installer (zero Rust / zero Python) |
-| [`.github/workflows/`](.github/workflows/) | Automated CI (`clippy`/`test`) & cross-platform binary releases (`SHA256SUMS`) |
-| [`tests/conformance.rs`](tests/conformance.rs) | Full Rust async conformance & end-to-end test suite |
+| [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) | 60-second setup playbook for AI coding agents |
+| [`src/`](src/) | Production Rust Engine (`db`, `crypto`, `cache`, `net`, `quorum`, `sse`, `store`, `hub`, `verifiers`, `worker`, `cli`) |
+| [`Dockerfile`](Dockerfile) / [`docker-compose.yml`](docker-compose.yml) / [`Caddyfile`](Caddyfile) | Hardened self-host container + automatic HTTPS reverse proxy |
+| [`Dockerfile.vercel`](Dockerfile.vercel) / [`vercel.json`](vercel.json) | Hardened Vercel Container Runtime + Neon PostgreSQL deployment |
+| [`.env.example`](.env.example) | Complete production & local environment configuration reference |
+| [`examples/`](examples/) | 4 project manifests (`oss-bug-sweep`, `formal-proof-hunt`, `public-records-audit`, `scientific-lit-extraction`) + `custom-frontend/` SPA example |
+| [`spec/`](spec/) & [`schemas/`](schemas/) | Normative RFC-2119 spec (`SPEC.md`), threat model (`SECURITY.md`), OpenAPI 3.1, Draft 2020-12 JSON Schemas |
+| [`scripts/install.sh`](scripts/install.sh) / [`scripts/install.ps1`](scripts/install.ps1) | SHA-256-verified standalone binary installers (zero Rust / zero Python) |
+| [`tests/conformance.rs`](tests/conformance.rs) | Full Rust async conformance, security & domain-neutrality test suite |
 
 ---
 
-## Running the Conformance Suite
+## Running Tests & Building from Source
 
 ```sh
-cargo test
+cargo test --all-targets
+cargo build --release
 ```
 
 ## License

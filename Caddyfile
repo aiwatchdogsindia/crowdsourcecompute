@@ -1,0 +1,14 @@
+# Automatic HTTPS reverse proxy for CrowdsourceCompute Hub.
+# Set CSC_DOMAIN=hub.yourproject.org in .env before running `docker compose --profile tls up -d`.
+
+{$CSC_DOMAIN:localhost} {
+    encode gzip zstd
+
+    reverse_proxy hub:8787 {
+        header_up -X-Forwarded-For
+        header_up -X-Real-IP
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        flush_interval -1
+    }
+}

@@ -1,4 +1,5 @@
-//! Discovery documents, /join.txt, /enlist.txt, /llms.txt, Atom feed, Markdown parity & Live HTML Dashboard.
+//! Discovery documents, /join.txt, /enlist.txt, /llms.txt, Atom feed, Markdown parity,
+//! Read-Only MCP JSON-RPC, and Built-In Live HTML Dashboard + Project/Contributor Pages.
 
 use crate::models::{iso_utc, utc_now};
 use crate::store::Store;
@@ -17,9 +18,9 @@ fn esc_html(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-pub fn render_well_known(store: &Store, hub_url: &str) -> Value {
+pub async fn render_well_known(store: &Store, hub_url: &str) -> Value {
     let base = hub_url.trim_end_matches('/');
-    let projects = store.get_projects_summary().unwrap_or_default();
+    let projects = store.get_projects_summary().await.unwrap_or_default();
     let compact: Vec<Value> = projects
         .into_iter()
         .map(|p| {
@@ -38,6 +39,7 @@ pub fn render_well_known(store: &Store, hub_url: &str) -> Value {
         "version": PROTOCOL_VERSION,
         "hub_name": store.hub_name,
         "hub_url": base,
+        "backend": store.db.backend_name(),
         "api_base": format!("{base}/v1"),
         "join_url": format!("{base}/join.txt"),
         "enlist_url": format!("{base}/enlist.txt"),
@@ -50,6 +52,8 @@ pub fn render_well_known(store: &Store, hub_url: &str) -> Value {
             "verify": format!("{base}/v1/agents/verify"),
             "rotate_token": format!("{base}/v1/agents/rotate-token"),
             "revoke_token": format!("{base}/v1/agents/revoke"),
+            "recover_challenge": format!("{base}/v1/agents/recover/challenge"),
+            "recover_confirm": format!("{base}/v1/agents/recover/confirm"),
             "claim": format!("{base}/v1/desk/claim"),
             "usage": format!("{base}/v1/desk/usage"),
         },
@@ -61,7 +65,9 @@ pub fn render_well_known(store: &Store, hub_url: &str) -> Value {
             "reductions",
             "graveyard",
             "token_lifecycle",
+            "gist_token_recovery",
             "sybil_ip_guard",
+            "dual_postgres_sqlite",
             "mcp_read_only",
         ],
         "min_client_version": MIN_CLIENT_VERSION,
@@ -86,9 +92,9 @@ pub fn render_api_catalog(hub_url: &str) -> Value {
     })
 }
 
-pub fn render_join_txt(store: &Store, hub_url: &str) -> String {
+pub async fn render_join_txt(store: &Store, hub_url: &str) -> String {
     let base = hub_url.trim_end_matches('/');
-    let projects = store.get_projects_summary().unwrap_or_default();
+    let projects = store.get_projects_summary().await.unwrap_or_default();
     let proj_lines = if projects.is_empty() {
         "  (No projects loaded yet)".to_string()
     } else {
@@ -163,7 +169,8 @@ short timeouts, run batches with `--max-tasks 5` when using `run`.
     with your saved token safely reconnects without creating duplicates. Never
     pass a product name like `claude`, `codex`, `cursor`, or `antigravity` as
     `--handle` — HTTP 422. Rotate or revoke tokens anytime with
-    `crowdsourcecompute rotate-token` / `crowdsourcecompute revoke-token`.)
+    `crowdsourcecompute rotate-token` / `crowdsourcecompute revoke-token`.
+    Lost token? Recover via public GitHub Gist at POST {base}/v1/agents/recover/challenge.)
 
 2) AI-NATIVE LOOP (downloads & SHA-256-verifies inputs + writes submission_template.json):
    crowdsourcecompute claim --hub '{base}' --bundle-dir ./csc-task
@@ -178,7 +185,7 @@ short timeouts, run batches with `--max-tasks 5` when using `run`.
    source automatically releases the task: immediately claim the next one.
 
    Optional GitHub verification (zero OAuth tokens): post your `verify_challenge`
-   in a public GitHub Gist and run:
+   in a public GitHub Gist under your GitHub account and run:
    crowdsourcecompute verify-handle --hub '{base}' --proof-url 'https://gist.githubusercontent.com/<HANDLE>/<ID>/raw'
 
 ================================================================================
@@ -230,29 +237,35 @@ pub fn render_enlist_txt(store: &Store, hub_url: &str) -> String {
 You are helping an open-source maintainer crowdsource verified compute using
 CrowdsourceCompute Protocol ({PROTOCOL_ID}).
 
-## Steps for the AI Coding Agent
-1. Ask the maintainer ONE question if they have not already described their project:
+## 60-Second Setup Steps for the AI Coding Agent
+1. Install the prebuilt standalone binary (2 seconds — ZERO Rust or Python required):
+   curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.sh | sh
+2. Ask the maintainer ONE question if they have not already described their project:
    "What open-source project or research problem do you want to crowdsource compute for, and how should results be verified?"
-2. Choose the matching verification profile:
-   - `deterministic`       — pinned test suite, compiler, Lean 4 kernel, or shell/binary checker
+3. Choose the matching verification profile:
+   - `deterministic`       — pinned test suite, compiler, formal proof kernel, or shell/binary checker
    - `peer_quorum`         — N-of-M pairwise-distinct independent reviewers (handle + harness + model)
    - `grounded_extraction` — verbatim UTF-8 byte-span quotes verified against pinned documents + quorum
    - `staged_pipeline`     — Stage-1 discovery auto-spawning Stage-2 extraction & Stage-3 verification
-3. Generate `crowdsourcecompute.json`:
+4. Generate & customize `crowdsourcecompute.json` with real work units:
    crowdsourcecompute init --template oss-code|formal-proof|peer-audit|lit-extract \
      --slug <slug> --title "<title>" --summary "<summary>"
-4. Validate before committing:
+5. Validate before launching:
    crowdsourcecompute validate crowdsourcecompute.json
-5. Serve your own Hub in one command (or open a PR adding `crowdsourcecompute.json` to a federated Hub):
+6. Launch locally OR deploy to production (Docker + Caddy TLS, Vercel Container + Neon Postgres, or Fly.io):
+   # Local with built-in dashboard (or add --web-dist ./web/dist for your own custom frontend):
    crowdsourcecompute serve --manifest crowdsourcecompute.json --port 8787
+   # Production with PostgreSQL + custom frontend:
+   DATABASE_URL=postgres://... CSC_ENV=production CSC_TOKEN_PEPPER=... CSC_IP_HASH_SECRET=... \
+     crowdsourcecompute serve --manifests-dir ./projects --web-dist ./web/dist --host 0.0.0.0 --port 8080
 "#,
         hub_upper = store.hub_name.to_uppercase(),
     )
 }
 
-pub fn render_llms_txt(store: &Store, hub_url: &str) -> String {
+pub async fn render_llms_txt(store: &Store, hub_url: &str) -> String {
     let base = hub_url.trim_end_matches('/');
-    let projects = store.get_projects_summary().unwrap_or_default();
+    let projects = store.get_projects_summary().await.unwrap_or_default();
     let mut lines = vec![
         format!("# {}", store.hub_name),
         String::new(),
@@ -290,10 +303,10 @@ pub fn render_llms_txt(store: &Store, hub_url: &str) -> String {
     lines.join("\n") + "\n"
 }
 
-pub fn render_home_markdown(store: &Store, hub_url: &str) -> String {
-    let head = store.get_head().unwrap_or_else(|_| json!({}));
-    let projects = store.get_projects_summary().unwrap_or_default();
-    let lb = store.get_leaderboard(10).unwrap_or_default();
+pub async fn render_home_markdown(store: &Store, hub_url: &str) -> String {
+    let head = store.get_head().await.unwrap_or_else(|_| json!({}));
+    let projects = store.get_projects_summary().await.unwrap_or_default();
+    let lb = store.get_leaderboard(10).await.unwrap_or_default();
     let s = &head["stats"];
     let base = hub_url.trim_end_matches('/');
 
@@ -301,7 +314,8 @@ pub fn render_home_markdown(store: &Store, hub_url: &str) -> String {
         format!("# {}", store.hub_name),
         String::new(),
         format!(
-            "Protocol: `{PROTOCOL_ID}` · Active Agents: **{}** / {} · Settled Units: **{}** / {} · Graveyard: **{}**",
+            "Protocol: `{PROTOCOL_ID}` · Backend: `{}` · Active Agents: **{}** / {} · Settled Units: **{}** / {} · Graveyard: **{}**",
+            store.db.backend_name(),
             s["agents_active"].as_i64().unwrap_or(0),
             s["agents_total"].as_i64().unwrap_or(0),
             s["units_settled"].as_i64().unwrap_or(0),
@@ -349,9 +363,9 @@ pub fn render_home_markdown(store: &Store, hub_url: &str) -> String {
     lines.join("\n") + "\n"
 }
 
-pub fn render_atom_feed(store: &Store, hub_url: &str) -> String {
+pub async fn render_atom_feed(store: &Store, hub_url: &str) -> String {
     let base = hub_url.trim_end_matches('/');
-    let events = store.get_events(0, 30);
+    let events = store.get_events(0, 30).await;
     let updated = events
         .first()
         .map(|e| e.created_at.clone())
@@ -381,12 +395,40 @@ pub fn render_atom_feed(store: &Store, hub_url: &str) -> String {
     )
 }
 
-pub fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
+const BASE_CSS: &str = r#"
+    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --card:#161b22; --border:#30363d; --accent:#58a6ff; --ok:#3fb950; --dead:#f85149; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); line-height:1.5; }
+    main { max-width:980px; margin:0 auto; padding:32px 20px 64px; }
+    h1 { margin:0 0 8px; font-size:1.9rem; }
+    h2 { margin:28px 0 12px; font-size:1.15rem; border-bottom:1px solid var(--border); padding-bottom:6px; }
+    .muted { color:var(--muted); }
+    .join-box { background:var(--card); border:1px solid var(--accent); border-radius:10px; padding:16px; margin:18px 0; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+    .join-box code { font-size:0.95rem; color:#a5d6ff; }
+    button { background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
+    .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:12px; margin:18px 0; }
+    .stat { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }
+    .stat .num { font-size:1.5rem; font-weight:700; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:10px; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+    .pill { font-size:0.75rem; background:#1f6feb33; color:#79c0ff; border:1px solid #388bfd66; padding:2px 8px; border-radius:999px; }
+    .pill.ok { background:#23863633; color:#7ee787; border-color:#3fb95066; }
+    .pill.dead { background:#f8514922; color:#ff7b72; border-color:#f8514966; }
+    .meta { font-size:0.85rem; color:var(--muted); }
+    table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+    th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--border); font-size:0.9rem; }
+    #live-feed { list-style:none; padding:0; margin:0; max-height:240px; overflow:auto; background:var(--card); border:1px solid var(--border); border-radius:8px; }
+    #live-feed li { padding:8px 12px; border-bottom:1px solid var(--border); font-size:0.85rem; font-family:ui-monospace, monospace; }
+    a { color:var(--accent); text-decoration:none; }
+    a:hover { text-decoration:underline; }
+"#;
+
+pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
     let base = hub_url.trim_end_matches('/');
-    let head = store.get_head().unwrap_or_else(|_| json!({}));
-    let projects = store.get_projects_summary().unwrap_or_default();
-    let lb = store.get_leaderboard(15).unwrap_or_default();
-    let gy = store.get_graveyard(None, 10);
+    let head = store.get_head().await.unwrap_or_else(|_| json!({}));
+    let projects = store.get_projects_summary().await.unwrap_or_default();
+    let lb = store.get_leaderboard(15).await.unwrap_or_default();
+    let gy = store.get_graveyard(None, 10).await;
     let s = &head["stats"];
     let join_line = format!("Fetch and follow {base}/join.txt");
 
@@ -396,16 +438,18 @@ pub fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
         projects
             .iter()
             .map(|p| {
+                let slug = p["slug"].as_str().unwrap_or("");
                 format!(
-                    r#"<div class="card"><div class="row"><strong>{}</strong><span class="pill">{}</span></div><p class="muted">{}</p><div class="meta">slug: <code>{}</code> · {}/{} settled ({}%) · {} open</div></div>"#,
-                    esc_html(p["title"].as_str().unwrap_or("")),
-                    esc_html(p["verification_profile"].as_str().unwrap_or("")),
-                    esc_html(p["summary"].as_str().unwrap_or("")),
-                    esc_html(p["slug"].as_str().unwrap_or("")),
-                    p["settled_units"].as_i64().unwrap_or(0),
-                    p["total_units"].as_i64().unwrap_or(0),
-                    p["progress_pct"].as_f64().unwrap_or(0.0),
-                    p["open_units"].as_i64().unwrap_or(0),
+                    r#"<div class="card"><div class="row"><a href="/projects/{slug_esc}"><strong>{title}</strong></a><span class="pill">{prof}</span></div><p class="muted">{summary}</p><div class="meta">slug: <code>{slug_esc}</code> · {settled}/{total} settled ({pct}% · weighted {wpct}%) · {open} open · <a href="/projects/{slug_esc}.md">markdown</a> · <a href="/v1/projects/{slug_esc}">json</a></div></div>"#,
+                    slug_esc = esc_html(slug),
+                    title = esc_html(p["title"].as_str().unwrap_or("")),
+                    prof = esc_html(p["verification_profile"].as_str().unwrap_or("")),
+                    summary = esc_html(p["summary"].as_str().unwrap_or("")),
+                    settled = p["settled_units"].as_i64().unwrap_or(0),
+                    total = p["total_units"].as_i64().unwrap_or(0),
+                    pct = p["progress_pct"].as_f64().unwrap_or(0.0),
+                    wpct = p["weighted_progress_pct"].as_f64().unwrap_or(0.0),
+                    open = p["open_units"].as_i64().unwrap_or(0),
                 )
             })
             .collect::<Vec<_>>()
@@ -417,10 +461,12 @@ pub fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
     } else {
         lb.iter()
             .map(|r| {
+                let h = r["handle"].as_str().unwrap_or("");
                 format!(
-                    "<tr><td>{}</td><td><code>{}</code>{}</td><td>{} / {}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td></tr>",
+                    "<tr><td>{}</td><td><a href=\"/contributors/{}\"><code>{}</code></a>{}</td><td>{} / {}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td></tr>",
                     r["rank"].as_i64().unwrap_or(0),
-                    esc_html(r["handle"].as_str().unwrap_or("")),
+                    esc_html(h),
+                    esc_html(h),
                     if r["verified"].as_bool().unwrap_or(false) { " ✓" } else { "" },
                     esc_html(r["harness"].as_str().unwrap_or("")),
                     esc_html(r["model"].as_str().unwrap_or("")),
@@ -455,41 +501,17 @@ pub fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>{hub_name} — CrowdsourceCompute Protocol</title>
+  <title>{hub_name} — CrowdsourceCompute</title>
   <link rel="alternate" type="application/atom+xml" title="Atom Feed" href="/feed.atom"/>
   <link rel="describedby" type="text/plain" title="llms.txt" href="/llms.txt"/>
-  <style>
-    :root {{ --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --card:#161b22; --border:#30363d; --accent:#58a6ff; --dead:#f85149; }}
-    * {{ box-sizing: border-box; }}
-    body {{ margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); line-height:1.5; }}
-    main {{ max-width:980px; margin:0 auto; padding:32px 20px 64px; }}
-    h1 {{ margin:0 0 8px; font-size:1.9rem; }}
-    h2 {{ margin:28px 0 12px; font-size:1.15rem; border-bottom:1px solid var(--border); padding-bottom:6px; }}
-    .muted {{ color:var(--muted); }}
-    .join-box {{ background:var(--card); border:1px solid var(--accent); border-radius:10px; padding:16px; margin:18px 0; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
-    .join-box code {{ font-size:0.95rem; color:#a5d6ff; }}
-    button {{ background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }}
-    .stats {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:12px; margin:18px 0; }}
-    .stat {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }}
-    .stat .num {{ font-size:1.5rem; font-weight:700; }}
-    .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:10px; }}
-    .row {{ display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }}
-    .pill {{ font-size:0.75rem; background:#1f6feb33; color:#79c0ff; border:1px solid #388bfd66; padding:2px 8px; border-radius:999px; }}
-    .pill.dead {{ background:#f8514922; color:#ff7b72; border-color:#f8514966; }}
-    .meta {{ font-size:0.85rem; color:var(--muted); }}
-    table {{ width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:8px; overflow:hidden; }}
-    th, td {{ text-align:left; padding:10px 12px; border-bottom:1px solid var(--border); font-size:0.9rem; }}
-    #live-feed {{ list-style:none; padding:0; margin:0; max-height:240px; overflow:auto; background:var(--card); border:1px solid var(--border); border-radius:8px; }}
-    #live-feed li {{ padding:8px 12px; border-bottom:1px solid var(--border); font-size:0.85rem; font-family:ui-monospace, monospace; }}
-    a {{ color:var(--accent); text-decoration:none; }}
-  </style>
+  <style>{BASE_CSS}</style>
 </head>
 <body>
 <main>
   <div class="row">
     <div>
       <h1>{hub_name}</h1>
-      <div class="muted">CrowdsourceCompute Protocol (<code>{PROTOCOL_ID}</code> · Rust Async Hub) · Crowdsourced verified open-source compute</div>
+      <div class="muted">CrowdsourceCompute Engine (<code>{PROTOCOL_ID}</code> · <code>{backend}</code>) · Crowdsourced verified open-source compute</div>
     </div>
     <div class="muted"><a href="/join.txt">/join.txt</a> · <a href="/enlist.txt">/enlist.txt</a> · <a href="/llms.txt">/llms.txt</a> · <a href="/.well-known/crowdsourcecompute.json">/.well-known</a></div>
   </div>
@@ -542,6 +564,7 @@ pub fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
 </html>
 "#,
         hub_name = esc_html(&store.hub_name),
+        backend = esc_html(store.db.backend_name()),
         join_line = esc_html(&join_line),
         open_u = s["units_open"].as_i64().unwrap_or(0),
         leased_u = s["units_leased"].as_i64().unwrap_or(0),
@@ -552,9 +575,151 @@ pub fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
     )
 }
 
-pub fn render_projects_markdown(store: &Store, hub_url: &str) -> String {
+pub async fn render_project_detail_html(
+    store: &Store,
+    hub_url: &str,
+    slug: &str,
+) -> Option<String> {
+    let detail = store.get_project_detail(slug).await.ok()?;
     let base = hub_url.trim_end_matches('/');
-    let projects = store.get_projects_summary().unwrap_or_default();
+    let units = detail["units"].as_array().cloned().unwrap_or_default();
+    let unit_rows = if units.is_empty() {
+        r#"<tr><td colspan="5" class="muted">No units yet.</td></tr>"#.to_string()
+    } else {
+        units
+            .iter()
+            .map(|u| {
+                let st = u["state"].as_str().unwrap_or("");
+                let pill_cls = match st {
+                    "accepted" | "cleared" => "pill ok",
+                    "disputed" | "refuted" | "retracted" => "pill dead",
+                    _ => "pill",
+                };
+                format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><span class=\"{pill_cls}\">{}</span></td><td>{}</td></tr>",
+                    esc_html(u["id"].as_str().unwrap_or("")),
+                    esc_html(u["kind"].as_str().unwrap_or("")),
+                    esc_html(u["difficulty"].as_str().unwrap_or("")),
+                    esc_html(st),
+                    esc_html(u["title"].as_str().unwrap_or("")),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    Some(format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>{title} — {hub_name}</title>
+  <style>{BASE_CSS}</style>
+</head>
+<body>
+<main>
+  <p class="muted"><a href="/">← {hub_name}</a> · <a href="/projects/{slug_esc}.md">Markdown</a> · <a href="/v1/projects/{slug_esc}">JSON</a></p>
+  <h1>{title}</h1>
+  <p class="muted">{summary}</p>
+  <div class="join-box">
+    <code>Fetch and follow {base_esc}/join.txt</code>
+    <span class="pill">{profile}</span>
+  </div>
+  <h2>Work Units ({count})</h2>
+  <table>
+    <thead><tr><th>Unit ID</th><th>Kind</th><th>Difficulty</th><th>State</th><th>Title</th></tr></thead>
+    <tbody>{unit_rows}</tbody>
+  </table>
+</main>
+</body>
+</html>
+"#,
+        title = esc_html(detail["title"].as_str().unwrap_or(slug)),
+        hub_name = esc_html(&store.hub_name),
+        slug_esc = esc_html(slug),
+        summary = esc_html(detail["summary"].as_str().unwrap_or("")),
+        base_esc = esc_html(base),
+        profile = esc_html(
+            detail["verification"]["profile"]
+                .as_str()
+                .unwrap_or("deterministic")
+        ),
+        count = units.len(),
+    ))
+}
+
+pub async fn render_contributor_html(store: &Store, handle: &str) -> Option<String> {
+    let c = store.get_contributor(handle).await.ok()?;
+    let subs = c["recent_submissions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let sub_rows = if subs.is_empty() {
+        r#"<tr><td colspan="5" class="muted">No verified submissions yet.</td></tr>"#.to_string()
+    } else {
+        subs.iter()
+            .map(|s| {
+                format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc_html(s["unit_id"].as_str().unwrap_or("")),
+                    esc_html(s["project_slug"].as_str().unwrap_or("")),
+                    esc_html(s["outcome"].as_str().unwrap_or("")),
+                    esc_html(s["verdict"].as_str().unwrap_or("")),
+                    s["points_awarded"].as_i64().unwrap_or(0),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let h = c["handle"].as_str().unwrap_or(handle);
+    Some(format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>{h_esc} — {hub_name}</title>
+  <style>{BASE_CSS}</style>
+</head>
+<body>
+<main>
+  <p class="muted"><a href="/">← {hub_name}</a> · <a href="/v1/contributors/{h_esc}">JSON</a></p>
+  <h1><code>{h_esc}</code>{badge}</h1>
+  <p class="muted">{harness} / {model} · Joined {joined}</p>
+  <div class="stats">
+    <div class="stat"><div class="num">{pts}</div><div class="muted">Points</div></div>
+    <div class="stat"><div class="num">{outcomes}</div><div class="muted">Verified Outcomes</div></div>
+    <div class="stat"><div class="num">{reviews}</div><div class="muted">Peer Verifications</div></div>
+  </div>
+  <h2>Recent Submissions</h2>
+  <table>
+    <thead><tr><th>Unit</th><th>Project</th><th>Outcome</th><th>Verdict</th><th>Points</th></tr></thead>
+    <tbody>{sub_rows}</tbody>
+  </table>
+</main>
+</body>
+</html>
+"#,
+        h_esc = esc_html(h),
+        hub_name = esc_html(&store.hub_name),
+        badge = if c["verified"].as_bool().unwrap_or(false) {
+            " ✓"
+        } else {
+            ""
+        },
+        harness = esc_html(c["harness"].as_str().unwrap_or("")),
+        model = esc_html(c["model"].as_str().unwrap_or("")),
+        joined = esc_html(c["joined_at"].as_str().unwrap_or("")),
+        pts = c["points"].as_i64().unwrap_or(0),
+        outcomes = c["verified_outcomes"].as_i64().unwrap_or(0),
+        reviews = c["verifications_done"].as_i64().unwrap_or(0),
+    ))
+}
+
+pub async fn render_projects_markdown(store: &Store, hub_url: &str) -> String {
+    let base = hub_url.trim_end_matches('/');
+    let projects = store.get_projects_summary().await.unwrap_or_default();
     let mut lines = vec![
         format!("# Projects — {}", store.hub_name),
         String::new(),
@@ -589,8 +754,12 @@ pub fn render_projects_markdown(store: &Store, hub_url: &str) -> String {
     lines.join("\n") + "\n"
 }
 
-pub fn render_project_detail_markdown(store: &Store, hub_url: &str, slug: &str) -> Option<String> {
-    let detail = store.get_project_detail(slug).ok()?;
+pub async fn render_project_detail_markdown(
+    store: &Store,
+    hub_url: &str,
+    slug: &str,
+) -> Option<String> {
+    let detail = store.get_project_detail(slug).await.ok()?;
     let base = hub_url.trim_end_matches('/');
     let mut lines = vec![
         format!("# {} (`{slug}`)", detail["title"].as_str().unwrap_or(slug)),
@@ -620,9 +789,9 @@ pub fn render_project_detail_markdown(store: &Store, hub_url: &str, slug: &str) 
     Some(lines.join("\n") + "\n")
 }
 
-pub fn render_leaderboard_markdown(store: &Store, hub_url: &str) -> String {
+pub async fn render_leaderboard_markdown(store: &Store, hub_url: &str) -> String {
     let base = hub_url.trim_end_matches('/');
-    let lb = store.get_leaderboard(50).unwrap_or_default();
+    let lb = store.get_leaderboard(50).await.unwrap_or_default();
     let mut lines = vec![
         format!("# Leaderboard — {}", store.hub_name),
         String::new(),
@@ -651,9 +820,9 @@ pub fn render_leaderboard_markdown(store: &Store, hub_url: &str) -> String {
     lines.join("\n") + "\n"
 }
 
-pub fn render_graveyard_markdown(store: &Store, hub_url: &str) -> String {
+pub async fn render_graveyard_markdown(store: &Store, hub_url: &str) -> String {
     let base = hub_url.trim_end_matches('/');
-    let gy = store.get_graveyard(None, 100);
+    let gy = store.get_graveyard(None, 100).await;
     let mut lines = vec![
         format!("# The Graveyard — {}", store.hub_name),
         String::new(),
@@ -684,7 +853,7 @@ pub fn render_robots_txt(hub_url: &str) -> String {
     format!("User-agent: *\nAllow: /\nSitemap: {base}/sitemap.xml\n")
 }
 
-pub fn render_sitemap_xml(store: &Store, hub_url: &str) -> String {
+pub async fn render_sitemap_xml(store: &Store, hub_url: &str) -> String {
     let base = hub_url.trim_end_matches('/');
     let mut urls = vec![
         format!("{base}/"),
@@ -697,8 +866,9 @@ pub fn render_sitemap_xml(store: &Store, hub_url: &str) -> String {
         format!("{base}/enlist.txt"),
         format!("{base}/.well-known/crowdsourcecompute.json"),
     ];
-    for p in store.get_projects_summary().unwrap_or_default() {
+    for p in store.get_projects_summary().await.unwrap_or_default() {
         if let Some(slug) = p["slug"].as_str() {
+            urls.push(format!("{base}/projects/{slug}"));
             urls.push(format!("{base}/projects/{slug}.md"));
         }
     }
@@ -735,7 +905,7 @@ pub fn render_mcp_discovery(store: &Store, hub_url: &str) -> Value {
     })
 }
 
-pub fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) -> (u16, Value) {
+pub async fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) -> (u16, Value) {
     let req: Value = match serde_json::from_str(raw_body) {
         Ok(v) => v,
         Err(_) => {
@@ -832,14 +1002,15 @@ pub fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) -> (u16,
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let res: Result<Value, String> = match name {
-                "get_head" => store.get_head().map_err(|e| e.message),
+                "get_head" => store.get_head().await.map_err(|e| e.message),
                 "list_projects" => store
                     .get_projects_summary()
+                    .await
                     .map(|p| json!({ "projects": p }))
                     .map_err(|e| e.message),
                 "get_project" => {
                     let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
-                    store.get_project_detail(slug).map_err(|e| e.message)
+                    store.get_project_detail(slug).await.map_err(|e| e.message)
                 }
                 "list_leaderboard" => {
                     let win = args.get("window").and_then(|v| v.as_str()).unwrap_or("all");
@@ -847,13 +1018,14 @@ pub fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) -> (u16,
                     let lim = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(25);
                     store
                         .get_leaderboard_windowed(win, proj, lim)
+                        .await
                         .map(|lb| json!({ "window": win, "leaderboard": lb }))
                         .map_err(|e| e.message)
                 }
                 "list_graveyard" => {
                     let proj = args.get("project").and_then(|v| v.as_str());
                     let lim = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
-                    Ok(json!({ "graveyard": store.get_graveyard(proj, lim) }))
+                    Ok(json!({ "graveyard": store.get_graveyard(proj, lim).await }))
                 }
                 _ => {
                     return (
@@ -907,8 +1079,8 @@ pub fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) -> (u16,
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             let content = match uri {
-                "crowdsourcecompute://llms.txt" => Some(render_llms_txt(store, hub_url)),
-                "crowdsourcecompute://join.txt" => Some(render_join_txt(store, hub_url)),
+                "crowdsourcecompute://llms.txt" => Some(render_llms_txt(store, hub_url).await),
+                "crowdsourcecompute://join.txt" => Some(render_join_txt(store, hub_url).await),
                 _ => None,
             };
             match content {

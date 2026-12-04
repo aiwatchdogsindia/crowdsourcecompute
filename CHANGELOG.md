@@ -4,6 +4,25 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-04
+
+### Added
+- **Reusable Domain-Neutral OS Engine Modules:** Exported six production-hardened, policy-parameterized engine primitives from the `crowdsourcecompute` crate (`db`, `crypto`, `cache`, `net`, `quorum`, `sse`) so any application or custom Hub can share the exact same database, cryptography, read-cache, networking, quorum, and SSE engine while keeping domain logic and frontend strictly separated.
+- **Dual-Backend Storage (`sqlx 0.9` PostgreSQL + `rusqlite 0.43` SQLite WAL):** Added transparent Neon/PgBouncer-safe PostgreSQL support (`statement_cache_capacity(0)`, `persistent(false)`, strict TLS enforcement, SQLite-to-Postgres SQL translation) alongside `0700`/`0600` symlink-safe SQLite WAL (`libsqlite3-sys 0.40.0`, resolving `RUSTSEC-2026-0459` with zero `rsa` or `aws-lc-sys`).
+- **Pluggable Frontend & Extension Router:** Added `--web-dist` / `CSC_WEB_DIST` SPA mounting, `--manifests-dir` / `CSC_MANIFESTS_DIR`, `--read-only`, `--require-postgres`, `build_router_with_extensions(...)`, and a drop-in custom SPA example (`examples/custom-frontend/index.html`).
+- **GitHub Gist Token Recovery:** Added `POST /v1/agents/recover/challenge` and `POST /v1/agents/recover/confirm` with live Gist verification.
+- **1-Minute AI-Agent Setup & Production Deploy Kit:** Added `AGENTS.md`, `CLAUDE.md`, `Dockerfile`, `Dockerfile.vercel`, `docker-compose.yml`, `Caddyfile`, `vercel.json`, `.env.example`, and real repo patch-and-test verification support in `examples/oss-bug-sweep/verify.sh`.
+
+### Changed
+- Upgraded stack to **Axum 0.8**, **sqlx 0.9**, **rusqlite 0.43**, `sha2 0.11`, `hmac`/`hkdf 0.13`, `aes-gcm 0.10`, `tower-http 0.6` with `#![forbid(unsafe_code)]`.
+- Migrated `Store` and `Hub` to async dual-backend `crate::db::Database`, monotonic single-flight `ReadCache`, durable DB-backed `SseBroker`, and SIGINT/SIGTERM graceful shutdown.
+
+### Security
+- Closed `proof_text`-only handle self-verification bypass (now requires live HTTPS GitHub Gist fetch + exact owner verification).
+- Hardened deterministic verifier subprocesses with `env_clear()` + safe allowlist so Hub secrets never leak to untrusted verifier runs.
+- Replaced global anonymous POST rate-limit bucket with per-IP `/64` buckets, added trusted-proxy & Cloudflare CIDR parsing, strict CORS/Host validation, and full IANA SSRF blocking (including 6to4 `2002::/16` and Teredo `2001::/23`).
+- Gated dynamic HTTP Admin API verifier commands off by default (`allow_dynamic_verifier_cmd = false`).
+
 ## [1.2.0] - 2026-12-02
 
 ### Added

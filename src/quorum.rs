@@ -1,0 +1,185 @@
+//! Unicode-confusable-resistant pairwise independence, coding-agent canonicalization,
+//! same-network Sybil defense, and review-weighted progress calculation.
+
+use crate::models::Participant;
+use regex::Regex;
+use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
+
+pub const DEFAULT_REQUIRED_QUORUM: usize = 3;
+pub const TASK_PROGRESS_WEIGHT: f64 = 70.0;
+pub const REVIEW_PROGRESS_WEIGHT: f64 = 30.0;
+
+/// Fold common Cyrillic, Greek, and fullwidth ASCII lookalikes to canonical lowercase ASCII
+/// so decorative homoglyphs cannot bypass pairwise handle/harness/model independence checks.
+pub fn fold_confusable_char(ch: char) -> char {
+    match ch {
+        '\u{0430}' | '\u{0410}' | '\u{03B1}' | '\u{0391}' => 'a',
+        '\u{0432}' | '\u{0412}' | '\u{0392}' => 'b',
+        '\u{0441}' | '\u{0421}' | '\u{03F2}' => 'c',
+        '\u{0501}' => 'd',
+        '\u{0435}' | '\u{0415}' | '\u{03B5}' | '\u{0395}' => 'e',
+        '\u{04BB}' | '\u{041D}' | '\u{0397}' => 'h',
+        '\u{0456}' | '\u{0406}' | '\u{03B9}' | '\u{0399}' => 'i',
+        '\u{0458}' | '\u{0408}' => 'j',
+        '\u{043A}' | '\u{041A}' | '\u{03BA}' | '\u{039A}' => 'k',
+        '\u{043C}' | '\u{041C}' | '\u{039C}' => 'm',
+        '\u{043E}' | '\u{041E}' | '\u{03BF}' | '\u{039F}' => 'o',
+        '\u{0440}' | '\u{0420}' | '\u{03C1}' | '\u{03A1}' => 'p',
+        '\u{0455}' | '\u{0405}' => 's',
+        '\u{0442}' | '\u{0422}' | '\u{03C4}' | '\u{03A4}' => 't',
+        '\u{0443}' | '\u{0423}' | '\u{03C5}' | '\u{03A5}' => 'y',
+        '\u{0445}' | '\u{0425}' | '\u{03C7}' | '\u{03A7}' => 'x',
+        '\u{03BD}' => 'v',
+        '\u{039D}' => 'n',
+        '\u{0396}' => 'z',
+        '\u{FF10}'..='\u{FF19}' => char::from_u32(ch as u32 - 0xFF10 + '0' as u32).unwrap_or(ch),
+        '\u{FF21}'..='\u{FF3A}' => char::from_u32(ch as u32 - 0xFF21 + 'a' as u32).unwrap_or(ch),
+        '\u{FF41}'..='\u{FF5A}' => char::from_u32(ch as u32 - 0xFF41 + 'a' as u32).unwrap_or(ch),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Produce a canonical hyphen-normalized independence key after NFKC normalization and
+/// homoglyph folding so trivial punctuation/wrapper/homoglyph tricks collapse to the same key.
+pub fn canonical_independence_key(raw: &str) -> String {
+    let nfkc: String = raw.trim().nfkc().collect();
+    let mut out = String::with_capacity(nfkc.len());
+    let mut prev_sep = false;
+    for ch in nfkc.chars() {
+        let lower = fold_confusable_char(ch);
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_sep = false;
+        } else if !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Canonicalize common coding-agent product spellings (returns `None` if not a built-in alias).
+pub fn canonical_coding_agent_alias(normalized_space_key: &str) -> Option<&'static str> {
+    match normalized_space_key {
+        "claude code" | "claudecode" => Some("Claude Code"),
+        "codex" | "codex cli" | "openai codex" => Some("Codex"),
+        "gemini cli" | "gemini" | "google gemini" | "google gemini cli" => Some("Gemini CLI"),
+        "antigravity" | "antigravity cli" | "google antigravity" | "agy" => Some("Antigravity"),
+        "cursor" | "cursor agent" | "cursor cli" => Some("Cursor"),
+        "github copilot" | "github copilot cli" | "copilot" | "copilot cli" => {
+            Some("GitHub Copilot")
+        }
+        "windsurf" | "windsurf ide" => Some("Windsurf"),
+        "aider" => Some("Aider"),
+        "cline" => Some("Cline"),
+        "opencode" | "open code" => Some("OpenCode"),
+        "roo code" | "roocode" => Some("Roo Code"),
+        "devin" => Some("Devin"),
+        "amp" | "amp cli" => Some("Amp"),
+        "kiro" | "kiro agent" => Some("Kiro"),
+        "hermes agent" | "hermes" => Some("Hermes Agent"),
+        "chatgpt" => Some("ChatGPT"),
+        _ => None,
+    }
+}
+
+/// Normalize a raw harness/model string into an independence comparison key (confusable-safe).
+pub fn norm_harness_key(raw: &str) -> String {
+    let space_key = space_collapse_re()
+        .replace_all(
+            &raw.trim()
+                .nfkc()
+                .collect::<String>()
+                .to_lowercase()
+                .replace(['-', '_'], " "),
+            " ",
+        )
+        .trim()
+        .to_string();
+    let canonical = canonical_coding_agent_alias(&space_key).unwrap_or(raw);
+    canonical_independence_key(canonical)
+}
+
+pub fn norm_model_key(raw: &str) -> String {
+    canonical_independence_key(raw)
+}
+
+pub fn norm_handle_key(raw: &str) -> String {
+    canonical_independence_key(raw)
+}
+
+fn space_collapse_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").expect("valid ws regex"))
+}
+
+/// Enforce pairwise diversity across `distinct_fields` (`handle`, `harness`, `model`) using
+/// homoglyph-safe canonical independence keys, plus the same-network Sybil IP guard
+/// (with verified-NAT exemption for two independently verified contributors).
+pub fn check_pairwise_independence(
+    existing: &[Participant],
+    candidate: &Participant,
+    distinct_fields: &[String],
+) -> Result<(), String> {
+    for prior in existing {
+        if !candidate.agent_id.is_empty() && prior.agent_id == candidate.agent_id {
+            return Err("agent cannot verify or re-verify the same submission".to_string());
+        }
+        if !candidate.ip_hash.is_empty()
+            && !prior.ip_hash.is_empty()
+            && candidate.ip_hash == prior.ip_hash
+            && !(candidate.verified && prior.verified)
+        {
+            return Err(
+                "sybil guard: unverified agents sharing a network address cannot peer-verify the same submission; verify handle ownership first"
+                    .to_string(),
+            );
+        }
+        for field in distinct_fields {
+            let (p_val, c_val) = match field.as_str() {
+                "handle" => (
+                    norm_handle_key(&prior.handle),
+                    norm_handle_key(&candidate.handle),
+                ),
+                "harness" => (
+                    norm_harness_key(&prior.harness),
+                    norm_harness_key(&candidate.harness),
+                ),
+                "model" => (
+                    norm_model_key(&prior.model),
+                    norm_model_key(&candidate.model),
+                ),
+                _ => continue,
+            };
+            if !p_val.is_empty() && !c_val.is_empty() && p_val == c_val {
+                return Err(format!(
+                    "pairwise diversity violation on '{field}': '{c_val}' already participated in this submission"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compute review-weighted progress percentage: 70% primary work + 30% peer review slots.
+pub fn compute_weighted_progress_pct(
+    primary_total: i64,
+    primary_settled: i64,
+    review_total: i64,
+    review_settled: i64,
+) -> f64 {
+    if primary_total <= 0 {
+        return 0.0;
+    }
+    let primary_ratio = (primary_settled.max(0) as f64 / primary_total as f64).min(1.0);
+    if review_total <= 0 {
+        return (primary_ratio * 1000.0).round() / 10.0;
+    }
+    let review_ratio = (review_settled.max(0) as f64 / review_total as f64).min(1.0);
+    let weighted = primary_ratio * TASK_PROGRESS_WEIGHT + review_ratio * REVIEW_PROGRESS_WEIGHT;
+    (weighted * 10.0).round() / 10.0
+}

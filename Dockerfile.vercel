@@ -1,0 +1,46 @@
+# Vercel Container Runtime image for CrowdsourceCompute Hub
+# Non-root, zero Python, listens on 0.0.0.0:$PORT (default 80 for Vercel Container Runtime)
+# Connects to Neon / PostgreSQL via DATABASE_URL and serves optional custom frontend in /app/web/dist.
+
+FROM rust:1.100.1-bookworm AS builder
+
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src/ ./src/
+
+RUN cargo build --release --locked --bin crowdsourcecompute \
+    && /app/target/release/crowdsourcecompute --version
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl libcap2-bin \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+ENV CSC_ENV=production \
+    CSC_REQUIRE_POSTGRES=1 \
+    CSC_MANIFESTS_DIR=/app/projects \
+    CSC_HOST=0.0.0.0 \
+    PORT=80 \
+    RUST_LOG=info,crowdsourcecompute=info,sqlx=warn
+
+COPY --from=builder --chown=root:root /app/target/release/crowdsourcecompute /usr/local/bin/crowdsourcecompute
+COPY --chown=root:root examples/ /app/examples/
+COPY --chown=root:root LICENSE /app/LICENSE
+
+RUN mkdir -p /app/projects /app/web \
+    && useradd --create-home --shell /usr/sbin/nologin csc \
+    && setcap 'cap_net_bind_service=+ep' /usr/local/bin/crowdsourcecompute \
+    && apt-get purge -y --auto-remove libcap2-bin \
+    && rm -rf /var/lib/apt/lists/*
+
+USER csc
+
+EXPOSE 80
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${PORT:-80}/health" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
+
+CMD ["crowdsourcecompute", "serve", "--host", "0.0.0.0"]

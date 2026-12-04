@@ -588,6 +588,17 @@ pub struct VerifyHandleRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverChallengeRequest {
+    pub handle: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverConfirmRequest {
+    pub handle: String,
+    pub gist_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageReportRequest {
     pub unit_ids: Vec<String>,
     pub usage: Value,
@@ -629,26 +640,31 @@ pub fn parse_iso(s: &str) -> Option<DateTime<Utc>> {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    crate::crypto::compute_sha256(bytes)
 }
 
-/// Returns `true` only for `https://` URLs with a valid host or `http://` targeting exact loopback
-/// (`127.0.0.1`, `localhost`, `::1`). Rejects prefix-spoofed hosts like `http://localhost.evil.com`.
+/// Returns `true` only for SSRF-safe public `https://` URLs (blocking private, CGNAT, metadata,
+/// loopback, non-canonical numeric hosts, userinfo, and zone IDs) or `http://` targeting exact
+/// loopback (`127.0.0.1`, `localhost`, `::1`) for local development and conformance tests.
 pub fn is_safe_fetch_url(raw: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+    let trimmed = raw.trim();
+    if crate::crypto::validate_safe_http_url_opts(trimmed, true, false, 2048).is_ok() {
+        return true;
+    }
+    let Ok(cleaned) = crate::crypto::validate_safe_http_url_opts(trimmed, false, true, 2048) else {
         return false;
     };
+    let Ok(parsed) = reqwest::Url::parse(&cleaned) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
     let host_low = host.trim_matches(['[', ']']).to_lowercase();
-    match parsed.scheme() {
-        "https" => !host_low.is_empty(),
-        "http" => matches!(host_low.as_str(), "127.0.0.1" | "localhost" | "::1"),
-        _ => false,
-    }
+    matches!(host_low.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
 pub fn canonical_json_bytes(val: &Value) -> Vec<u8> {
@@ -797,25 +813,9 @@ pub fn normalize_harness(raw: &str) -> String {
     if key.is_empty() || PLACEHOLDER_AGENT_VALUES.contains(&key.as_str()) {
         return String::new();
     }
-    let canonical = match key.as_str() {
-        "claude code" | "claude-code" | "claudecode" => Some("Claude Code"),
-        "codex" | "codex cli" | "codex-cli" | "openai codex" => Some("Codex"),
-        "gemini cli" | "gemini-cli" => Some("Gemini CLI"),
-        "antigravity" | "antigravity cli" | "google antigravity" | "agy" => Some("Antigravity"),
-        "cursor" | "cursor agent" | "cursor-agent" => Some("Cursor"),
-        "github copilot" | "copilot" | "copilot cli" => Some("GitHub Copilot"),
-        "windsurf" => Some("Windsurf"),
-        "aider" => Some("Aider"),
-        "cline" => Some("Cline"),
-        "opencode" | "open-code" => Some("OpenCode"),
-        "roo code" | "roo-code" => Some("Roo Code"),
-        "amp" | "amp cli" => Some("Amp"),
-        "kiro" => Some("Kiro"),
-        "hermes" | "hermes agent" | "hermes-agent" => Some("Hermes Agent"),
-        "chatgpt" => Some("ChatGPT"),
-        _ => None,
-    };
-    if let Some(c) = canonical {
+    let space_key = key.replace(['-', '_'], " ");
+    let collapsed = space_key.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(c) = crate::quorum::canonical_coding_agent_alias(&collapsed) {
         return c.to_string();
     }
     sanitize_terminal_text(unwrapped, 80)
