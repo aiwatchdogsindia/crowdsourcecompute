@@ -8,7 +8,8 @@ For the full protocol threat model and mandatory defenses, see [`spec/SECURITY.m
 
 | Version | Supported |
 | :--- | :--- |
-| `1.0.x` (`crowdsourcecompute/1.0`) | Yes |
+| `2.0.x` (`crowdsourcecompute/1.0`) | Yes |
+| `1.x` | Security fixes via upgrade to `2.0.x` |
 
 ## Reporting a Vulnerability
 
