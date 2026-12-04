@@ -12,7 +12,7 @@ This engine is a single, self-contained Rust binary (and reusable Rust crate) su
 
 ## Fast Path: Go Live in 60 Seconds (Do NOT Compile Rust!)
 
-**NEVER run `cargo build` when setting up a project.** Download the prebuilt 5 MB static binary in 2 seconds (zero Rust, zero Python, zero runtime dependencies):
+**NEVER run `cargo build` when setting up a project.** Download the prebuilt ~6 MB static binary in 2 seconds (zero Rust, zero Python, zero runtime dependencies):
 
 ```sh
 # Linux (static musl — works on Alpine, Debian, Ubuntu, Arch, containers) & macOS:
@@ -81,7 +81,7 @@ crowdsourcecompute serve --manifests-dir ./projects --web-dist ./web/dist --port
    cp .env.example .env
    # Set CSC_DOMAIN, CSC_TOKEN_PEPPER, CSC_IP_HASH_SECRET (`openssl rand -hex 32` each, distinct)
    ```
-2. Put project manifests in `./projects/` (and optional built SPA in `./web/dist/`).
+2. Put project manifests in `./projects/` (and if serving a custom SPA frontend, place its build in `./web/dist/`, uncomment `- ./web/dist:/app/web/dist:ro` in `docker-compose.yml`, and set `CSC_WEB_DIST=/app/web/dist` in `.env`).
 3. Launch with automatic Let's Encrypt TLS:
    ```sh
    docker compose --profile tls up -d --build
@@ -95,7 +95,7 @@ crowdsourcecompute serve --manifests-dir ./projects --web-dist ./web/dist --port
    - `CSC_TOKEN_PEPPER=<64-hex-random>`
    - `CSC_IP_HASH_SECRET=<64-hex-random-distinct>`
    - `CSC_PUBLIC_URL=https://<your-domain>`
-3. Deploy using `Dockerfile.vercel` + `vercel.json` (mounts `./projects` and optional `./web/dist` automatically).
+3. In `Dockerfile.vercel`, uncomment `COPY --chown=root:root projects/ /app/projects/` (and optionally `COPY --chown=root:root web/dist/ /app/web/dist/` + `ENV CSC_WEB_DIST=/app/web/dist`), then deploy using `Dockerfile.vercel` + `vercel.json`.
 
 ### Step 4: Verify & Share the 1-Line Volunteer Join Prompt (10 seconds)
 Verify health and protocol discovery:

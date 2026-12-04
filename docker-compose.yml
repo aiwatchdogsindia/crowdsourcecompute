@@ -51,6 +51,8 @@ services:
     volumes:
       - csc_data:/app/data
       - ./projects:/app/projects:ro
+      # Uncomment to serve a custom built SPA frontend (also set CSC_WEB_DIST=/app/web/dist):
+      # - ./web/dist:/app/web/dist:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8787/health | grep -Eq '\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true'"]
       interval: 30s

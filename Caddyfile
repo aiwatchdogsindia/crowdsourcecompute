@@ -10,5 +10,8 @@
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-Proto {scheme}
         flush_interval -1
+        transport http {
+            read_timeout 315s
+        }
     }
 }

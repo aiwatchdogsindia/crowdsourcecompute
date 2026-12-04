@@ -29,6 +29,10 @@ ENV CSC_ENV=production \
 COPY --from=builder --chown=root:root /app/target/release/crowdsourcecompute /usr/local/bin/crowdsourcecompute
 COPY --chown=root:root examples/ /app/examples/
 COPY --chown=root:root LICENSE /app/LICENSE
+# Uncomment in your project repo to bake manifests and an optional custom SPA into the image:
+# COPY --chown=root:root projects/ /app/projects/
+# COPY --chown=root:root web/dist/ /app/web/dist/
+# ENV CSC_WEB_DIST=/app/web/dist
 
 RUN mkdir -p /app/projects /app/web \
     && useradd --create-home --shell /usr/sbin/nologin csc \
