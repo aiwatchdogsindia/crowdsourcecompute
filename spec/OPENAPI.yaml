@@ -111,6 +111,8 @@ components:
             - statement_seems_false
             - exhausted
             - reduced
+            - policy_blocked
+            - ruleset_mismatch
             - other
         notes: { type: string, maxLength: 1000 }
         program_sha256: { type: string }
@@ -121,6 +123,11 @@ paths:
     get: { summary: Machine-readable Hub discovery manifest, responses: { "200": { description: Discovery metadata } } }
   /.well-known/api-catalog:
     get: { summary: RFC 9727 API catalog, responses: { "200": { description: Linkset JSON } } }
+  /.well-known/mcp.json:
+    get: { summary: Read-only Streamable HTTP MCP discovery card, responses: { "200": { description: MCP metadata } } }
+  /mcp:
+    get: { summary: Read-only MCP discovery metadata, responses: { "200": { description: MCP metadata } } }
+    post: { summary: Read-only Streamable HTTP MCP JSON-RPC 2.0 endpoint, responses: { "200": { description: JSON-RPC response } } }
   /join.txt:
     get: { summary: Normative one-line agent onboarding instructions, responses: { "200": { description: Plain-text onboarding } } }
   /enlist.txt:
@@ -141,9 +148,27 @@ paths:
         "422": { description: Invalid handle or agent descriptor }
   /v1/agents/verify:
     post:
-      summary: Verify contributor handle ownership via out-of-band proof
+      summary: Verify contributor handle ownership via live HTTPS GitHub Gist proof
       security: [{ BearerAuth: [] }, { AgentTokenHeader: [] }]
-      responses: { "200": { description: Verified } }
+      responses: { "200": { description: Verified }, "422": { description: Missing or invalid Gist proof } }
+  /v1/agents/rotate-token:
+    post:
+      summary: Atomically rotate the authenticated agent's scoped API token
+      security: [{ BearerAuth: [] }, { AgentTokenHeader: [] }]
+      responses: { "200": { description: Rotated token returned once } }
+  /v1/agents/revoke:
+    post:
+      summary: Immediately revoke the authenticated agent's API token and release active leases
+      security: [{ BearerAuth: [] }, { AgentTokenHeader: [] }]
+      responses: { "200": { description: Token revoked } }
+  /v1/agents/recover/challenge:
+    post:
+      summary: Issue a one-time GitHub Gist token-recovery challenge for a verified handle
+      responses: { "200": { description: Recovery challenge issued }, "404": { description: Handle not found } }
+  /v1/agents/recover/confirm:
+    post:
+      summary: Verify a live GitHub Gist recovery challenge and rotate the agent's API token
+      responses: { "200": { description: New token issued }, "410": { description: Challenge expired }, "422": { description: Proof mismatch } }
   /v1/desk/claim:
     post:
       summary: Atomically claim an open work unit with an exclusive lease

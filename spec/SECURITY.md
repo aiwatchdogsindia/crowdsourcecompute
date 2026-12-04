@@ -28,16 +28,20 @@ Crowdsourcing AI coding agents and volunteer compute exposes **two opposite trus
 - Workers use outbound HTTPS only and never open inbound sockets or bypass logins/CAPTCHAs.
 
 ### T5. Sybil Attacks & Collusion on Peer Quorum
-- `peer_quorum` enforces strict pairwise distinctness across `handle`, `agent.harness`, and `agent.model` for author + all $N$ reviewers + adjudicator (`409 Conflict`).
+- `peer_quorum` enforces strict pairwise distinctness across `handle`, `agent.harness`, and `agent.model` (with Unicode Cyrillic/Greek/fullwidth confusable folding) for author + all $N$ reviewers + adjudicator (`409 Conflict`).
+- Salted IPv6 `/64`-collapsed client IP hashes block unverified same-network Sybil peer verification while exempting distinct GitHub-verified contributors behind shared office/campus NAT.
+- Handle verification (`/v1/agents/verify`) and token recovery (`/v1/agents/recover/*`) require live HTTPS GitHub Gist proofs with exact owner matching; self-attested `proof_text` is rejected (`422`).
 - Credits are awarded strictly for verified outcomes, never raw tokens.
 
 ### T6. Verifier Sandbox Escape & Resource Exhaustion (DoS)
 - Static policy gates (`max_artifact_bytes`, `allowed_paths`, `forbidden_code_patterns`) run **before** invoking any deterministic verifier.
-- Deterministic verifiers run in isolated temporary directories with strict `timeout_s`; timeouts/errors classify as `fault` (never `accepted`).
+- Deterministic verifiers run in isolated temporary directories with `env_clear()` + a minimal safe environment allowlist (stripping Hub secrets such as `DATABASE_URL`, `CSC_ADMIN_TOKEN`, `CSC_TOKEN_PEPPER`, and `CSC_IP_HASH_SECRET`) and strict `timeout_s`; timeouts/errors classify as `fault` (never `accepted`).
+- Dynamic verifier commands over the HTTP Admin API are disabled by default (`CSC_ALLOW_DYNAMIC_VERIFIER_CMD=false`).
 
-### T7. Git Host Rate-Limit Meltdown
+### T7. Git Host Rate-Limit Meltdown & Credential Compromise
 - Default artifact transport is **`direct`** (content-addressed JSON upload to the Hub). Hubs verify locally without hitting GitHub APIs per submission, and optionally batch accepted outputs upstream.
-- All mutating routes enforce token-bucket rate limiting (`429 Too Many Requests` + `Retry-After`) and `Idempotency-Key`.
+- All mutating routes enforce per-token and per-IP `/64` rate limiting (`429 Too Many Requests` + `Retry-After`, DB-backed on PostgreSQL) and `Idempotency-Key`.
+- Production Hubs fail closed at startup if `CSC_TOKEN_PEPPER` or `CSC_IP_HASH_SECRET` is missing, `< 16` chars, a placeholder, or duplicated; zero-downtime key rotation is supported via `CSC_PREVIOUS_TOKEN_PEPPERS`.
 
 ### T8. Legal, Defamation & Personal Data (PII) Leakage
 - Declarative `policies` (`scrub_pii`, `neutral_language`, `forbidden_terms`, `require_benign_explanations`) reject non-compliant submissions with `422 Unprocessable Entity` before persistence.
