@@ -9,10 +9,13 @@ use crowdsourcecompute::models::{
 };
 use crowdsourcecompute::store::Store;
 use crowdsourcecompute::worker::{
-    check_trust_anchor_stop, fetch_and_verify_inputs, materialize_claim_bundle, run_worker_loop,
-    Client, StopNoticeError, WorkerError,
+    check_trust_anchor_stop, default_bundle_dir_for_claim, fetch_and_verify_inputs,
+    materialize_claim_bundle, run_worker_loop, save_credentials_in_dir, token_file_path_in, Client,
+    StopNoticeError, WorkerError,
 };
-use crowdsourcecompute::PROTOCOL_ID;
+use crowdsourcecompute::{
+    DEFAULT_MAX_CONCURRENT_PER_AGENT, MAX_CONCURRENT_PER_AGENT_CEILING, PROTOCOL_ID,
+};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -82,6 +85,7 @@ fn reg_req(handle: Option<&str>, harness: &str, model: &str) -> RegisterRequest 
         capabilities: None,
         region: Some("IN".into()),
         public_links: None,
+        instance_id: None,
     }
 }
 
@@ -93,6 +97,7 @@ fn submit_req(outcome: &str, artifact: Value) -> SubmitRequest {
         artifact_sha256: None,
         usage: None,
         forecast: None,
+        instance_id: None,
     }
 }
 
@@ -328,6 +333,7 @@ async fn test_deterministic_workflow_dag_unlock_idempotency_and_cooldown() {
             &BeatRequest {
                 progress_pct: 40,
                 whisper: "Added surrogate test case".into(),
+                instance_id: None,
             },
         )
         .await
@@ -400,6 +406,7 @@ async fn test_deterministic_workflow_dag_unlock_idempotency_and_cooldown() {
                 notes: "Need more time".into(),
                 program_sha256: None,
                 forecast: None,
+                instance_id: None,
             },
         )
         .await
@@ -520,6 +527,7 @@ async fn test_reduction_dag_closes_parent_and_withdraws_competitor_lease() {
             &BeatRequest {
                 progress_pct: 60,
                 whisper: "Still working".into(),
+                instance_id: None,
             },
         )
         .await
@@ -598,6 +606,7 @@ async fn test_refutation_exhausted_search_and_graveyard_injection() {
             notes: String::new(),
             program_sha256: None,
             forecast: None,
+            instance_id: None,
         },
     )
     .await
@@ -622,6 +631,7 @@ async fn test_refutation_exhausted_search_and_graveyard_injection() {
                 notes: "Checked all 100,001 values".into(),
                 program_sha256: Some(sha256_hex(b"fn search() -> Option<u64> { None }")),
                 forecast: None,
+                instance_id: None,
             },
         )
         .await
@@ -1125,6 +1135,7 @@ async fn test_unleased_grace_window_floor_points_rate_limit_and_sse() {
                 notes: String::new(),
                 program_sha256: None,
                 forecast: None,
+                instance_id: None,
             },
         )
         .await
@@ -1718,6 +1729,7 @@ async fn test_capability_engine_negotiation_permanent_exclusion_and_weighted_pro
             notes: "Local build mismatch".into(),
             program_sha256: None,
             forecast: None,
+            instance_id: None,
         },
     )
     .await
@@ -2105,4 +2117,851 @@ async fn test_v2_engine_custom_frontend_recovery_confusables_and_os_primitives()
         .unwrap(),
         "INSERT INTO units (unit_id, state) VALUES ($1, $2) ON CONFLICT DO NOTHING"
     );
+}
+
+fn make_multi_unit_manifest(slug: &str, count: usize, profile: &str) -> ProjectManifest {
+    let mut m = scaffold_manifest(
+        if profile == "peer_quorum" {
+            "peer-audit"
+        } else {
+            "oss-code"
+        },
+        slug,
+        &format!("Multi-Agent Test Project ({slug})"),
+        "Conformance project with many independent work units for concurrent agent testing.",
+        "",
+    )
+    .unwrap();
+    if profile == "peer_quorum" {
+        m.verification.quorum_size = 2;
+        m.policies.require_benign_explanations = false;
+        m.policies.neutral_language = false;
+        m.policies.scrub_pii = false;
+    }
+    m.units = (1..=count)
+        .map(|i| SeedUnit {
+            id: format!("{slug}-u-{i:03}"),
+            kind: "execute".into(),
+            difficulty: "warmup".into(),
+            stage: None,
+            program: "main".into(),
+            title: format!("Concurrent work unit #{i:03}"),
+            instructions: "Complete this unit independently and submit result.".into(),
+            estimated_tokens: 20_000,
+            depends_on: vec![],
+            inputs: vec![],
+            constraints: json!({}),
+            payload: json!({ "idx": i }),
+        })
+        .collect();
+    m
+}
+
+#[tokio::test]
+async fn test_multi_agent_concurrent_claims_default_single_mode_and_live_telemetry() {
+    let m = make_multi_unit_manifest("multi-conc", 25, "deterministic");
+    let url = start_hub(&[m], 0).await;
+    let http = reqwest::Client::new();
+
+    // 1. /.well-known/crowdsourcecompute.json advertises raised default 20, ceiling 100 & multi-agent capability
+    let disc: Value = http
+        .get(format!("{url}/.well-known/crowdsourcecompute.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        disc["max_concurrent_per_agent"].as_u64(),
+        Some(DEFAULT_MAX_CONCURRENT_PER_AGENT as u64)
+    );
+    assert_eq!(DEFAULT_MAX_CONCURRENT_PER_AGENT, 20);
+    assert_eq!(
+        disc["max_concurrent_per_agent_ceiling"].as_u64(),
+        Some(MAX_CONCURRENT_PER_AGENT_CEILING as u64)
+    );
+    assert_eq!(disc["allow_concurrent_default"], true);
+    assert!(disc["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "multi_agent_instances"));
+
+    // 2. Register 1 contributor handle & launch 12 concurrent claims (omitting allow_concurrent in raw HTTP JSON!)
+    let mut alice = Client::new(&url, None).unwrap();
+    let reg = alice
+        .register(&RegisterRequest {
+            instance_id: Some("alice-w-01".into()),
+            ..reg_req(Some("multi-alice"), "Claude Code", "claude-opus-4-6")
+        })
+        .await
+        .unwrap();
+    let alice_tok = reg["api_token"].as_str().unwrap().to_string();
+    assert_eq!(reg["instance_id"], "alice-w-01");
+
+    let mut lease_ids = Vec::new();
+    let mut unit_ids = std::collections::HashSet::new();
+    for i in 1..=12usize {
+        let iid = format!("alice-w-{i:02}");
+        // Raw JSON with NO allow_concurrent field -> must default to true & assign distinct unit!
+        let resp: Value = http
+            .post(format!("{url}/v1/desk/claim"))
+            .header("Authorization", format!("Bearer {alice_tok}"))
+            .header("X-Agent-Instance-Id", &iid)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            resp.get("resumed_existing_lease").is_none(),
+            "concurrent default claim #{i} must not silently resume a sibling lease"
+        );
+        let lid = resp["lease"]["lease_id"].as_str().unwrap().to_string();
+        let uid = resp["unit"]["id"].as_str().unwrap().to_string();
+        assert_eq!(resp["lease"]["instance_id"], iid);
+        assert!(
+            unit_ids.insert(uid.clone()),
+            "claim #{i} received duplicate unit {uid}"
+        );
+        lease_ids.push((iid, lid, uid));
+    }
+    assert_eq!(unit_ids.len(), 12);
+
+    // 3. Check GET /v1/live and GET /v1/head multi-instance telemetry
+    let live = alice.live().await.unwrap();
+    assert_eq!(live["working_now"], 12);
+    assert_eq!(live["contributors_online"], 1);
+    assert_eq!(live["total_contributors"], 1);
+    assert_eq!(live["total_agents"], 1);
+    let nodes = live["active_nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 12);
+    let mut seen_iids = std::collections::HashSet::new();
+    let mut seen_idxs = std::collections::HashSet::new();
+    for n in nodes {
+        assert_eq!(n["handle"], "multi-alice");
+        assert_eq!(n["active_instances_for_handle"], 12);
+        assert!(seen_iids.insert(n["instance_id"].as_str().unwrap().to_string()));
+        assert!(seen_idxs.insert(n["worker_index"].as_u64().unwrap()));
+        assert!(n["current_task_id"].is_string());
+    }
+    assert_eq!(seen_iids.len(), 12);
+    assert_eq!(seen_idxs.len(), 12);
+
+    let head = alice.head().await.unwrap();
+    assert_eq!(head["stats"]["working_now"], 12);
+    assert_eq!(head["stats"]["contributors_online"], 1);
+    assert_eq!(head["stats"]["total_contributors"], 1);
+
+    // 4. Beat slot #3 and release slot #2 -> sibling slots unaffected
+    alice
+        .beat(
+            &lease_ids[2].1,
+            &BeatRequest {
+                progress_pct: 55,
+                whisper: "Agent 3 working independently".into(),
+                instance_id: Some(lease_ids[2].0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    alice
+        .release(
+            &lease_ids[1].1,
+            &ReleaseRequest {
+                reason: "out_of_time".into(),
+                notes: "Slot 2 stepping down".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some(lease_ids[1].0.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    let live_after_rel = alice.live().await.unwrap();
+    assert_eq!(live_after_rel["working_now"], 11);
+    let slot3 = live_after_rel["active_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["instance_id"] == lease_ids[2].0)
+        .unwrap();
+    assert_eq!(slot3["progress_pct"], 55);
+    assert_eq!(slot3["last_whisper"], "Agent 3 working independently");
+
+    // 5. Claim up to default cap (20 total active leases), then #21 hits 409 concurrency_limit_reached
+    for i in 13..=21usize {
+        let c = alice
+            .claim(
+                &ClaimRequest {
+                    instance_id: Some(format!("alice-w-{i:02}")),
+                    ..ClaimRequest::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(c["lease"]["lease_id"].is_string());
+    }
+    assert_eq!(alice.live().await.unwrap()["working_now"], 20);
+    let cap_err = alice
+        .claim(
+            &ClaimRequest {
+                instance_id: Some("alice-w-22".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    match cap_err {
+        WorkerError::Api(e) => {
+            assert_eq!(e.status, 409);
+            assert_eq!(e.body["error"], "concurrency_limit_reached");
+        }
+        other => panic!("expected 409 concurrency_limit_reached, got {other}"),
+    }
+
+    // 6. Explicit allow_concurrent: false still honors single-slot mode!
+    let mut bob = Client::new(&url, None).unwrap();
+    bob.register(&reg_req(Some("single-bob"), "Codex", "gpt-5.4"))
+        .await
+        .unwrap();
+    let b1 = bob
+        .claim(
+            &ClaimRequest {
+                allow_concurrent: false,
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let b1_lid = b1["lease"]["lease_id"].as_str().unwrap().to_string();
+    let b2 = bob
+        .claim(
+            &ClaimRequest {
+                allow_concurrent: false,
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(b2["resumed_existing_lease"], true);
+    assert_eq!(b2["lease"]["lease_id"], b1_lid);
+
+    // Explicit allow_concurrent: false with a second specific unit_id -> 409
+    let b3_err = bob
+        .claim(
+            &ClaimRequest {
+                unit_id: Some("multi-conc-u-025".into()),
+                allow_concurrent: false,
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    match b3_err {
+        WorkerError::Api(e) => assert_eq!(e.status, 409),
+        other => panic!("expected 409 in single-lease mode, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn test_mixed_harness_model_immutable_lease_attribution_and_aggregated_leaderboard() {
+    let m = make_multi_unit_manifest("mixed-attr", 6, "deterministic");
+    let url = start_hub(&[m], 0).await;
+
+    // Agent #1 registers as Claude Code / claude-opus-4-6 and claims Unit 1
+    let mut agent1 = Client::new(&url, None)
+        .unwrap()
+        .with_instance_id(Some("inst-claude-1".into()));
+    let r1 = agent1
+        .register(&RegisterRequest {
+            instance_id: Some("inst-claude-1".into()),
+            ..reg_req(Some("alice-mixed"), "Claude Code", "claude-opus-4-6")
+        })
+        .await
+        .unwrap();
+    let shared_tok = r1["api_token"].as_str().unwrap().to_string();
+
+    let c1 = agent1.claim(&ClaimRequest::default(), None).await.unwrap();
+    let lid1 = c1["lease"]["lease_id"].as_str().unwrap().to_string();
+    assert_eq!(c1["lease"]["harness"], "Claude Code");
+    assert_eq!(c1["lease"]["model"], "claude-opus-4-6");
+    assert_eq!(c1["lease"]["instance_id"], "inst-claude-1");
+
+    // Agent #2 reconnects on the SAME handle with Codex / gpt-5.4 while Agent #1's lease is active!
+    let mut agent2 = Client::new(&url, Some(shared_tok.clone()))
+        .unwrap()
+        .with_instance_id(Some("inst-codex-2".into()));
+    let r2 = agent2
+        .register(&RegisterRequest {
+            instance_id: Some("inst-codex-2".into()),
+            ..reg_req(Some("alice-mixed"), "Codex", "gpt-5.4")
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2["reconnected"], true);
+    assert_eq!(r2["instance_id"], "inst-codex-2");
+
+    // Agent #2 claims Unit 2 (resolving Codex / gpt-5.4 from its own agent_instances row)
+    let c2 = agent2.claim(&ClaimRequest::default(), None).await.unwrap();
+    let lid2 = c2["lease"]["lease_id"].as_str().unwrap().to_string();
+    assert_ne!(c1["unit"]["id"], c2["unit"]["id"]);
+    assert_eq!(c2["lease"]["harness"], "Codex");
+    assert_eq!(c2["lease"]["model"], "gpt-5.4");
+    assert_eq!(c2["lease"]["instance_id"], "inst-codex-2");
+
+    // Agent #3 claims Unit 3 with per-claim explicit harness/model (Antigravity / gemini-4-pro)
+    let agent3 = Client::new(&url, Some(shared_tok.clone()))
+        .unwrap()
+        .with_instance_id(Some("inst-agy-3".into()));
+    let c3 = agent3
+        .claim(
+            &ClaimRequest {
+                harness: Some("agy".into()),
+                model: Some("gemini-4-pro".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let lid3 = c3["lease"]["lease_id"].as_str().unwrap().to_string();
+    assert_eq!(c3["lease"]["harness"], "Antigravity");
+    assert_eq!(c3["lease"]["model"], "gemini-4-pro");
+    assert_eq!(c3["lease"]["instance_id"], "inst-agy-3");
+
+    // Live contributor profile shows 3 active instances with distinct harnesses/models
+    let prof_live = agent1.contributor("alice-mixed").await.unwrap();
+    assert_eq!(prof_live["active_agents_count"], 3);
+    assert_eq!(prof_live["active_instances"].as_array().unwrap().len(), 3);
+
+    // Agent #1 submits AFTER Agent #2 & #3 reconnected/claimed -> immutable attribution stays Claude Code!
+    let s1 = agent1
+        .submit_lease(
+            &lid1,
+            &submit_req("result", json!({ "patch": "ok1", "tests_passed": true })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1["verdict"], "accepted");
+    assert_eq!(s1["harness"], "Claude Code");
+    assert_eq!(s1["model"], "claude-opus-4-6");
+    assert_eq!(s1["instance_id"], "inst-claude-1");
+
+    // Agent #2 submits -> attributed to Codex / gpt-5.4; Agent #3 stays active for a moment
+    let s2 = agent2
+        .submit_lease(
+            &lid2,
+            &submit_req("result", json!({ "patch": "ok2", "tests_passed": true })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s2["verdict"], "accepted");
+    assert_eq!(s2["harness"], "Codex");
+    assert_eq!(s2["model"], "gpt-5.4");
+
+    // Aggregated leaderboard: strictly 1 row for @alice-mixed, summed points (30), active_agents_count=1, 3 models_used!
+    let lb_mid = agent1.leaderboard().await.unwrap();
+    let rows = lb_mid["leaderboard"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["handle"], "alice-mixed");
+    assert_eq!(rows[0]["points"], 30); // 15 + 15 warmup
+    assert_eq!(rows[0]["verified_outcomes"], 2);
+    assert_eq!(rows[0]["active_agents_count"], 1);
+    let models_mid = rows[0]["models_used"].as_array().unwrap();
+    assert_eq!(models_mid.len(), 3);
+    // Active model (Antigravity) is sorted first!
+    assert_eq!(models_mid[0]["harness"], "Antigravity");
+    assert_eq!(models_mid[0]["coding_agent"], "Antigravity");
+    assert_eq!(models_mid[0]["coding_agent_model"], "gemini-4-pro");
+    assert_eq!(models_mid[0]["active"], true);
+
+    // Agent #3 submits -> total 45 pts, 3 verified outcomes, 0 active
+    let s3 = agent3
+        .submit_lease(
+            &lid3,
+            &submit_req("result", json!({ "patch": "ok3", "tests_passed": true })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s3["harness"], "Antigravity");
+    assert_eq!(s3["model"], "gemini-4-pro");
+
+    for win in ["10m", "1h", "24h", "all"] {
+        let lb = agent1
+            .leaderboard_windowed(win, Some("mixed-attr"))
+            .await
+            .unwrap();
+        let lrows = lb["leaderboard"].as_array().unwrap();
+        assert_eq!(lrows.len(), 1);
+        assert_eq!(lrows[0]["points"], 45);
+        assert_eq!(lrows[0]["verified_outcomes"], 3);
+        assert_eq!(lrows[0]["active_agents_count"], 0);
+        assert_eq!(lrows[0]["models_used"].as_array().unwrap().len(), 3);
+    }
+
+    // Built-in HTML dashboard & contributor page render cleanly
+    let http = reqwest::Client::new();
+    let dash = http
+        .get(format!("{url}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dash.contains("alice-mixed") && dash.contains("+2"));
+    let cpage = http
+        .get(format!("{url}/contributors/alice-mixed"))
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(cpage.contains("Active Agents Now") && cpage.contains("Antigravity"));
+}
+
+#[tokio::test]
+async fn test_anti_self_verification_across_sibling_agents_different_models() {
+    let m = make_multi_unit_manifest("anti-self", 3, "peer_quorum");
+    let url = start_hub(&[m], 0).await;
+
+    // @alice-sec Agent #1 (Claude Code / Opus) submits unit 1 -> queues 2 peer_quorum verify units
+    let mut alice_a1 = Client::new(&url, None)
+        .unwrap()
+        .with_instance_id(Some("alice-claude".into()));
+    let a_reg = alice_a1
+        .register(&RegisterRequest {
+            instance_id: Some("alice-claude".into()),
+            ..reg_req(Some("alice-sec"), "Claude Code", "claude-opus-4-6")
+        })
+        .await
+        .unwrap();
+    let alice_tok = a_reg["api_token"].as_str().unwrap().to_string();
+
+    // Verify Alice's handle out-of-band so she can't claim same-IP was the only reason she was blocked
+    let proof_url = spawn_proof_server(a_reg["verify_challenge"].as_str().unwrap().into()).await;
+    alice_a1
+        .verify_handle(&VerifyHandleRequest {
+            proof_text: String::new(),
+            proof_url,
+        })
+        .await
+        .unwrap();
+
+    let c1 = alice_a1
+        .claim(&ClaimRequest::default(), None)
+        .await
+        .unwrap();
+    let sub1 = alice_a1
+        .submit_lease(
+            c1["lease"]["lease_id"].as_str().unwrap(),
+            &submit_req("result", json!({ "summary": "Independent finding #1" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub1["verdict"], "in_review");
+    let verify_units = sub1["spawned_units"].as_array().unwrap();
+    assert_eq!(verify_units.len(), 2);
+
+    // @alice-sec Agent #2 reconnects on a COMPLETELY DIFFERENT harness & model (Codex / gpt-5.4)
+    let mut alice_a2 = Client::new(&url, Some(alice_tok))
+        .unwrap()
+        .with_instance_id(Some("alice-codex".into()));
+    alice_a2
+        .register(&RegisterRequest {
+            instance_id: Some("alice-codex".into()),
+            ..reg_req(Some("alice-sec"), "Codex", "gpt-5.4")
+        })
+        .await
+        .unwrap();
+
+    // Agent #2 CANNOT claim any verify unit spawned from Agent #1's submission
+    let v_claim = alice_a2
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                harness: Some("Codex".into()),
+                model: Some("gpt-5.4".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        v_claim["lease"].is_null(),
+        "sibling agent of same contributor MUST NOT claim verify slot for own submission"
+    );
+
+    // Agent #2 CANNOT bypass claim by directly submitting to the verify unit -> 409!
+    let v_sub_err = alice_a2
+        .submit_unit(
+            verify_units[0].as_str().unwrap(),
+            &submit_req(
+                "verification",
+                json!({ "verdict": "confirm", "notes": "Self-review attempt" }),
+            ),
+        )
+        .await
+        .unwrap_err();
+    match v_sub_err {
+        WorkerError::Api(e) => assert_eq!(e.status, 409),
+        other => panic!("expected 409 anti-self-verification, got {other}"),
+    }
+
+    // Agent #2 CAN still concurrently claim a DIFFERENT primary work unit!
+    let c2 = alice_a2
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["execute".into()]),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(c2["lease"]["lease_id"].is_string());
+    assert_ne!(c2["unit"]["id"], c1["unit"]["id"]);
+
+    // Independent contributor @bob-sec (Codex / gpt-5.4) CAN claim verify slot #1!
+    let mut bob1 = Client::new(&url, None)
+        .unwrap()
+        .with_instance_id(Some("bob-codex".into()));
+    let b_reg = bob1
+        .register(&RegisterRequest {
+            instance_id: Some("bob-codex".into()),
+            ..reg_req(Some("bob-sec"), "Codex", "gpt-5.4")
+        })
+        .await
+        .unwrap();
+    let bob_tok = b_reg["api_token"].as_str().unwrap().to_string();
+    let bob_proof = spawn_proof_server(b_reg["verify_challenge"].as_str().unwrap().into()).await;
+    bob1.verify_handle(&VerifyHandleRequest {
+        proof_text: String::new(),
+        proof_url: bob_proof,
+    })
+    .await
+    .unwrap();
+
+    let bv1 = bob1
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bv1["unit"]["kind"], "verify");
+    assert_eq!(bv1["lease"]["harness"], "Codex");
+
+    // While @bob-sec holds verify slot #1, @bob-sec launches sibling Agent #2 (Antigravity / gemini-4-pro)
+    let mut bob2 = Client::new(&url, Some(bob_tok))
+        .unwrap()
+        .with_instance_id(Some("bob-agy".into()));
+    bob2.register(&RegisterRequest {
+        instance_id: Some("bob-agy".into()),
+        ..reg_req(Some("bob-sec"), "Antigravity", "gemini-4-pro")
+    })
+    .await
+    .unwrap();
+
+    // @bob-sec sibling Agent #2 CANNOT claim verify slot #2 on the same submission!
+    assert!(bob2
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()["lease"]
+        .is_null());
+
+    // A third contributor @carol-sec using Codex / gpt-5.4 ALSO cannot claim verify slot #2,
+    // proving active lease #1 kept its immutable Codex / gpt-5.4 attribution even after @bob-sec reconnected as Antigravity!
+    let mut carol = Client::new(&url, None).unwrap();
+    let c_reg = carol
+        .register(&reg_req(Some("carol-sec"), "Codex", "gpt-5.4"))
+        .await
+        .unwrap();
+    let carol_proof = spawn_proof_server(c_reg["verify_challenge"].as_str().unwrap().into()).await;
+    carol
+        .verify_handle(&VerifyHandleRequest {
+            proof_text: String::new(),
+            proof_url: carol_proof,
+        })
+        .await
+        .unwrap();
+    assert!(carol
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()["lease"]
+        .is_null());
+}
+
+#[tokio::test]
+async fn test_concurrent_token_file_writes_and_cli_collision_free_bundle_dirs() {
+    // 1. Hammer save_credentials_in_dir from 24 concurrent OS threads without corruption or metadata loss
+    let tmp = tempfile::tempdir().unwrap();
+    let token_dir = tmp.path().join("tokens");
+    let hub_url = "https://hub.example.org";
+
+    // Initial registration write (Claude Code / claude-opus-4-6)
+    save_credentials_in_dir(
+        &token_dir,
+        hub_url,
+        &json!({
+            "agent_id": "agt-shared",
+            "handle": "alice-parallel",
+            "api_token": "csc_shared_secret_token",
+            "harness": "Claude Code",
+            "model": "claude-opus-4-6",
+            "instance_id": "inst-init-00",
+            "reconnected": false,
+        }),
+    )
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..24usize {
+        let dir_clone = token_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let harnesses = ["Claude Code", "Codex", "Antigravity", "Cursor"];
+            let models = ["claude-opus-4-6", "gpt-5.4", "gemini-4-pro", "deepseek-v4"];
+            let h = harnesses[i % harnesses.len()];
+            let m = models[i % models.len()];
+            save_credentials_in_dir(
+                &dir_clone,
+                hub_url,
+                &json!({
+                    "agent_id": "agt-shared",
+                    "handle": "alice-parallel",
+                    "api_token": "csc_shared_secret_token",
+                    "harness": h,
+                    "model": m,
+                    "instance_id": format!("inst-worker-{i:02}"),
+                    "reconnected": true,
+                }),
+            )
+            .unwrap();
+        }));
+    }
+    for jh in handles {
+        jh.join().unwrap();
+    }
+
+    let primary = token_file_path_in(&token_dir, hub_url, Some("alice-parallel"));
+    let fallback = token_file_path_in(&token_dir, hub_url, None);
+    for p in [&primary, &fallback] {
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert_eq!(parsed["api_token"], "csc_shared_secret_token");
+        assert_eq!(parsed["handle"], "alice-parallel");
+        // Initial top-level attribution was not clobbered by sibling reconnects
+        assert_eq!(parsed["harness"], "Claude Code");
+        assert_eq!(parsed["model"], "claude-opus-4-6");
+        let inst_map = parsed["instances"].as_object().unwrap();
+        assert!(
+            inst_map.len() >= 24,
+            "expected all sibling instances preserved, got {}",
+            inst_map.len()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "token file must remain mode 0600");
+        }
+    }
+
+    // 2. default_bundle_dir_for_claim yields unique collision-free dirs
+    let d1 = default_bundle_dir_for_claim(&json!({ "lease": { "lease_id": "lse-aaaa1111" } }));
+    let d2 = default_bundle_dir_for_claim(&json!({ "lease": { "lease_id": "lse-bbbb2222" } }));
+    assert_ne!(d1, d2);
+    assert_eq!(d1, PathBuf::from("csc-task-lse-aaaa1111"));
+
+    // 3. End-to-end CLI binary: register + two parallel `claim` commands in the SAME CWD without `--bundle-dir`
+    let m = make_multi_unit_manifest("cli-conc", 4, "deterministic");
+    let url = start_hub(&[m], 0).await;
+    let bin = Path::new(env!("CARGO_BIN_EXE_crowdsourcecompute"));
+    let xdg = tmp.path().join("xdg");
+    let workdir = tmp.path().join("workdir");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let reg_out = tokio::process::Command::new(bin)
+        .current_dir(&workdir)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args([
+            "register",
+            "--hub",
+            &url,
+            "--handle",
+            "cli-multi-user",
+            "--harness",
+            "Claude Code",
+            "--model",
+            "claude-opus-4-6",
+            "--instance-id",
+            "cli-inst-1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        reg_out.status.success(),
+        "cli register failed: {}",
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+
+    let (c1_res, c2_res) = tokio::join!(
+        tokio::process::Command::new(bin)
+            .current_dir(&workdir)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .args([
+                "claim",
+                "--hub",
+                &url,
+                "--instance-id",
+                "cli-inst-1",
+                "--harness",
+                "Claude Code",
+                "--model",
+                "claude-opus-4-6",
+            ])
+            .output(),
+        tokio::process::Command::new(bin)
+            .current_dir(&workdir)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .args([
+                "claim",
+                "--hub",
+                &url,
+                "--instance-id",
+                "cli-inst-2",
+                "--harness",
+                "Codex",
+                "--model",
+                "gpt-5.4",
+            ])
+            .output(),
+    );
+    let c1_out = c1_res.unwrap();
+    let c2_out = c2_res.unwrap();
+    assert!(
+        c1_out.status.success(),
+        "cli claim 1 failed: {}",
+        String::from_utf8_lossy(&c1_out.stderr)
+    );
+    assert!(
+        c2_out.status.success(),
+        "cli claim 2 failed: {}",
+        String::from_utf8_lossy(&c2_out.stderr)
+    );
+    let c1_json: Value = serde_json::from_slice(&c1_out.stdout).unwrap();
+    let c2_json: Value = serde_json::from_slice(&c2_out.stdout).unwrap();
+
+    assert_ne!(c1_json["unit"]["id"], c2_json["unit"]["id"]);
+    let b1 = c1_json["bundle"]["bundle_dir"].as_str().unwrap();
+    let b2 = c2_json["bundle"]["bundle_dir"].as_str().unwrap();
+    assert_ne!(b1, b2, "parallel CLI claims must not share bundle dir");
+    assert!(workdir.join(b1).join("unit.json").is_file());
+    assert!(workdir.join(b2).join("unit.json").is_file());
+    assert_eq!(c1_json["lease"]["harness"], "Claude Code");
+    assert_eq!(c2_json["lease"]["harness"], "Codex");
+
+    // CLI `--single` flag opts into single-lease mode (resumes existing lease)
+    let c_single = tokio::process::Command::new(bin)
+        .current_dir(&workdir)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["claim", "--hub", &url, "--single"])
+        .output()
+        .await
+        .unwrap();
+    assert!(c_single.status.success());
+    let cs_json: Value = serde_json::from_slice(&c_single.stdout).unwrap();
+    assert_eq!(cs_json["resumed_existing_lease"], true);
+}
+
+#[tokio::test]
+async fn test_v2_to_v3_schema_upgrade_additive_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_v2.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+            CREATE TABLE projects (slug TEXT PRIMARY KEY, manifest_json TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE agents (
+                agent_id TEXT PRIMARY KEY, handle TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
+                pseudonym TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, verify_challenge TEXT NOT NULL,
+                verify_proof_url TEXT, token_hash TEXT UNIQUE NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL,
+                version TEXT NOT NULL DEFAULT '', capabilities_json TEXT NOT NULL, region TEXT NOT NULL DEFAULT '',
+                public_links_json TEXT NOT NULL DEFAULT '{}', points INTEGER NOT NULL DEFAULT 0,
+                verified_outcomes INTEGER NOT NULL DEFAULT 0, verifications_done INTEGER NOT NULL DEFAULT 0,
+                last_forecast_at TEXT, ip_hash TEXT NOT NULL DEFAULT '', revoked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+            );
+            CREATE TABLE units (
+                unit_id TEXT PRIMARY KEY, project_slug TEXT NOT NULL, kind TEXT NOT NULL, difficulty TEXT NOT NULL,
+                stage TEXT, program TEXT NOT NULL DEFAULT 'main', title TEXT NOT NULL, instructions TEXT NOT NULL,
+                estimated_tokens INTEGER NOT NULL DEFAULT 100000, depends_on_json TEXT NOT NULL DEFAULT '[]',
+                inputs_json TEXT NOT NULL DEFAULT '[]', constraints_json TEXT NOT NULL DEFAULT '{}',
+                payload_json TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL, target_submission_id TEXT,
+                parent_reduction_id TEXT, unlocks_count INTEGER NOT NULL DEFAULT 0, priority_score INTEGER NOT NULL DEFAULT 0,
+                retry_count INTEGER NOT NULL DEFAULT 0, available_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE leases (
+                lease_id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, project_slug TEXT NOT NULL,
+                agent_id TEXT NOT NULL, handle TEXT NOT NULL, role TEXT NOT NULL,
+                issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, hard_deadline_at TEXT NOT NULL,
+                frozen_points INTEGER NOT NULL, progress_pct INTEGER NOT NULL DEFAULT 0,
+                last_whisper TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, idempotency_key TEXT
+            );
+            CREATE TABLE submissions (
+                submission_id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, project_slug TEXT NOT NULL,
+                lease_id TEXT, agent_id TEXT NOT NULL, handle TEXT NOT NULL, harness TEXT NOT NULL,
+                model TEXT NOT NULL, outcome TEXT NOT NULL, transport TEXT NOT NULL,
+                artifact_json TEXT NOT NULL, artifact_sha256 TEXT NOT NULL, verdict TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '', points_awarded INTEGER NOT NULL DEFAULT 0,
+                usage_json TEXT, forecast REAL, created_at TEXT NOT NULL
+            );
+            INSERT INTO schema_migrations VALUES (2, 'crowdsourcecompute_v2_dual_backend', '2026-01-01T00:00:00Z');
+            INSERT INTO agents VALUES ('agt-leg1', 'legacy-dev', 'legacy-dev', 'amber-fox-1234', 1, 'ch', NULL, 'hash1', 'Claude Code', 'claude-opus-4-6', '2.0.0', '[]', '', '{}', 50, 1, 0, NULL, '', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO leases VALUES ('lse-leg1', 'u-leg-1', 'leg-proj', 'agt-leg1', 'legacy-dev', 'worker', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 35, 25, 'Legacy active lease', 'active', NULL);
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(db_path.to_str().unwrap(), "Upgraded Hub")
+        .await
+        .unwrap();
+    assert_eq!(store.db.schema_version().await, 3);
+    let live = store.get_live_snapshot().await.unwrap();
+    assert_eq!(live.working_now, 1);
+    assert_eq!(live.contributors_online, 1);
+    assert_eq!(live.active_nodes[0].handle, "legacy-dev");
+    assert_eq!(live.active_nodes[0].harness, "Claude Code");
+    assert_eq!(live.active_nodes[0].instance_id, "inst-lse-leg1");
 }

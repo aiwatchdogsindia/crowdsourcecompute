@@ -1,0 +1,71 @@
+name: Notify aiwatchdogs.in
+
+# Sends an immediate repository_dispatch to aiwatchdogsindia/aiwatchdogs.in whenever
+# commits land on main or a release is published, so aiwatchdogs.in picks up the new
+# crowdsourcecompute commit within seconds. Falls back cleanly to aiwatchdogs.in's
+# 15-minute scheduled sync if AIWATCHDOGS_SYNC_TOKEN is not configured.
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Optional 40-char commit SHA to dispatch (defaults to current ref SHA)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notify-aiwatchdogs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch sync event to aiwatchdogs.in
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send repository_dispatch to aiwatchdogsindia/aiwatchdogs.in
+        shell: bash
+        env:
+          SYNC_TOKEN: ${{ secrets.AIWATCHDOGS_SYNC_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+          INPUT_SHA: ${{ inputs.sha || '' }}
+          TARGET_REPO: aiwatchdogsindia/aiwatchdogs.in
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SYNC_TOKEN}" ]; then
+            echo "::notice::AIWATCHDOGS_SYNC_TOKEN secret is not set; skipping instant repository_dispatch to ${TARGET_REPO}. Add a fine-grained PAT with Contents: Read and write on ${TARGET_REPO} as repository secret AIWATCHDOGS_SYNC_TOKEN for instant propagation. The scheduled sync workflow in ${TARGET_REPO} (every 15 minutes) will still sync this commit automatically."
+            exit 0
+          fi
+
+          DISPATCH_SHA="${GITHUB_SHA_VAL}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_SHA}" ]; then
+            if ! [[ "${INPUT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid sha input '${INPUT_SHA}'; expected a 40-character lowercase hex commit SHA." >&2
+              exit 1
+            fi
+            DISPATCH_SHA="${INPUT_SHA}"
+          fi
+
+          payload="$(jq -n \
+            --arg sha "${DISPATCH_SHA}" \
+            --arg ref "${GITHUB_REF_VAL}" \
+            --arg release_tag "${RELEASE_TAG}" \
+            '{event_type: "crowdsourcecompute-updated", client_payload: {sha: $sha, ref: $ref, release_tag: $release_tag}}')"
+
+          GH_TOKEN="${SYNC_TOKEN}" gh api \
+            --method POST \
+            "repos/${TARGET_REPO}/dispatches" \
+            --input - <<<"${payload}"
+
+          echo "Dispatched crowdsourcecompute-updated to ${TARGET_REPO} (sha=${DISPATCH_SHA}, ref=${GITHUB_REF_VAL}, release_tag=${RELEASE_TAG:-none})."

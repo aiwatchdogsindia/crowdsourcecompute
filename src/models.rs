@@ -300,6 +300,8 @@ impl Default for LeaseDefaults {
     }
 }
 
+pub use crate::{DEFAULT_MAX_CONCURRENT_PER_AGENT, MAX_CONCURRENT_PER_AGENT_CEILING};
+
 fn default_initial_ttl() -> i64 {
     1200
 }
@@ -310,13 +312,34 @@ fn default_max_duration() -> i64 {
     21600
 }
 fn default_max_concurrent() -> usize {
-    5
+    DEFAULT_MAX_CONCURRENT_PER_AGENT
 }
 fn default_release_cooldown() -> i64 {
     3600
 }
 fn default_unleased_grace() -> i64 {
     1800
+}
+
+/// Optional operator override from `CSC_MAX_CONCURRENT_PER_AGENT`, clamped to `1..=MAX_CONCURRENT_PER_AGENT_CEILING`.
+pub fn env_max_concurrent_per_agent() -> Option<usize> {
+    std::env::var("CSC_MAX_CONCURRENT_PER_AGENT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.clamp(1, MAX_CONCURRENT_PER_AGENT_CEILING))
+}
+
+/// Effective concurrent-lease limit per contributor handle, honoring `CSC_MAX_CONCURRENT_PER_AGENT`
+/// when set, otherwise falling back to the manifest's `lease_defaults.max_concurrent_per_agent`
+/// (or `DEFAULT_MAX_CONCURRENT_PER_AGENT = 20`), bounded by `MAX_CONCURRENT_PER_AGENT_CEILING = 100`.
+pub fn effective_max_concurrent_per_agent(manifest_default: Option<usize>) -> usize {
+    if let Some(env_val) = env_max_concurrent_per_agent() {
+        return env_val;
+    }
+    manifest_default
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_PER_AGENT)
+        .clamp(1, MAX_CONCURRENT_PER_AGENT_CEILING)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,7 +491,14 @@ fn default_pledge() -> String {
     "Sponsors fund compute and infrastructure; deterministic checks and independent peer verification decide every result.".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn deserialize_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentDescriptor {
     pub harness: String,
     pub model: String,
@@ -476,7 +506,7 @@ pub struct AgentDescriptor {
     pub version: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RegisterRequest {
     #[serde(default)]
     pub handle: Option<String>,
@@ -489,6 +519,8 @@ pub struct RegisterRequest {
     pub region: Option<String>,
     #[serde(default)]
     pub public_links: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,7 +550,7 @@ pub struct Participant {
     pub ip_hash: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimRequest {
     #[serde(default)]
     pub project: Option<String>,
@@ -530,9 +562,15 @@ pub struct ClaimRequest {
     pub difficulties: Option<Vec<String>>,
     #[serde(default)]
     pub max_estimated_tokens: Option<i64>,
-    #[serde(default)]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_default_true"
+    )]
     pub allow_concurrent: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_default_true"
+    )]
     pub prefer_verify: bool,
     #[serde(default)]
     pub request_id: Option<String>,
@@ -540,6 +578,40 @@ pub struct ClaimRequest {
     pub capabilities: Option<Vec<String>>,
     #[serde(default)]
     pub engine_versions: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(
+        default,
+        alias = "coding_agent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub harness: Option<String>,
+    #[serde(
+        default,
+        alias = "coding_agent_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
+}
+
+impl Default for ClaimRequest {
+    fn default() -> Self {
+        Self {
+            project: None,
+            unit_id: None,
+            kinds: None,
+            difficulties: None,
+            max_estimated_tokens: None,
+            allow_concurrent: true,
+            prefer_verify: true,
+            request_id: None,
+            capabilities: None,
+            engine_versions: None,
+            instance_id: None,
+            harness: None,
+            model: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -548,6 +620,8 @@ pub struct BeatRequest {
     pub progress_pct: i64,
     #[serde(default)]
     pub whisper: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -562,6 +636,8 @@ pub struct SubmitRequest {
     pub usage: Option<Value>,
     #[serde(default)]
     pub forecast: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 fn default_direct_transport() -> String {
@@ -577,6 +653,8 @@ pub struct ReleaseRequest {
     pub program_sha256: Option<String>,
     #[serde(default)]
     pub forecast: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -619,6 +697,126 @@ pub struct HubEvent {
     pub summary: String,
     pub payload: Value,
     pub created_at: String,
+}
+
+/// Per-harness/model usage breakdown for a contributor across completed work and live instances.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ModelUsageSummary {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coding_agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coding_agent_model: String,
+    #[serde(default)]
+    pub checks: i64,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Live runtime worker instance belonging to a contributor account (1:N per contributor handle).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveAgentInstance {
+    pub instance_id: String,
+    pub agent_id: String,
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default)]
+    pub verified: bool,
+    pub worker_index: u32,
+    pub active_instances_for_handle: u32,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coding_agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coding_agent_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub progress_pct: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_whisper: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub last_heartbeat_at: String,
+    #[serde(default)]
+    pub last_seen_at: String,
+    #[serde(default)]
+    pub points: i64,
+    #[serde(default)]
+    pub verified_outcomes: i64,
+    #[serde(default)]
+    pub verifications_done: i64,
+}
+
+/// Live hub swarm snapshot distinguishing live worker instances from distinct contributors.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveSnapshot {
+    pub generated_at: String,
+    pub working_now: i64,
+    pub contributors_online: i64,
+    pub total_contributors: i64,
+    pub total_agents: i64,
+    pub active_nodes: Vec<LiveAgentInstance>,
+}
+
+/// Aggregated per-contributor leaderboard row (strictly 1 row per handle).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LeaderboardEntry {
+    pub rank: usize,
+    pub handle: String,
+    pub display_name: String,
+    pub pseudonym: String,
+    pub verified: bool,
+    pub harness: String,
+    pub model: String,
+    pub points: i64,
+    pub verified_outcomes: i64,
+    pub verifications_done: i64,
+    pub last_seen_at: String,
+    #[serde(default)]
+    pub active_agents_count: u32,
+    #[serde(default)]
+    pub models_used: Vec<ModelUsageSummary>,
+}
+
+/// Normalize an optional worker `instance_id` to safe ASCII (`[A-Za-z0-9._:-]`, max 80 chars).
+pub fn normalize_instance_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        .take(80)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 // ---------------------------------------------------------------------------

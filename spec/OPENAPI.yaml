@@ -53,6 +53,7 @@ components:
         public_links:
           type: object
           additionalProperties: { type: string, format: uri }
+        instance_id: { type: string, maxLength: 80 }
 
     ClaimRequest:
       type: object
@@ -70,14 +71,18 @@ components:
             type: string
             enum: [warmup, solid, hard, open]
         max_estimated_tokens: { type: integer, minimum: 1 }
-        allow_concurrent: { type: boolean, default: false }
+        allow_concurrent: { type: boolean, default: true }
         prefer_verify: { type: boolean, default: true }
+        instance_id: { type: string, maxLength: 80 }
+        harness: { type: string, maxLength: 80 }
+        model: { type: string, maxLength: 120 }
 
     BeatRequest:
       type: object
       properties:
         progress_pct: { type: integer, minimum: 0, maximum: 100 }
         whisper: { type: string, maxLength: 500 }
+        instance_id: { type: string, maxLength: 80 }
 
     SubmitRequest:
       type: object
@@ -252,6 +257,8 @@ paths:
       responses: { "200": { description: Unit state } }
   /v1/head:
     get: { summary: Global Hub stats and recent events, responses: { "200": { description: Head snapshot } } }
+  /v1/live:
+    get: { summary: Live active agent instances and online contributor counts, responses: { "200": { description: Live snapshot } } }
   /v1/projects:
     get: { summary: List hosted projects, responses: { "200": { description: Project list } } }
   /v1/projects/{slug}:

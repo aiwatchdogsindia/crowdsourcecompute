@@ -565,6 +565,7 @@ pub fn build_cors_layer(allowed_origins: Vec<String>, is_prod: bool) -> CorsLaye
         header::ACCEPT,
         header::AUTHORIZATION,
         HeaderName::from_static("x-agent-token"),
+        HeaderName::from_static("x-agent-instance-id"),
         HeaderName::from_static("x-crowdsourcecompute-version"),
         HeaderName::from_static("idempotency-key"),
         HeaderName::from_static("last-event-id"),

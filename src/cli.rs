@@ -3,14 +3,15 @@
 use crate::hub;
 use crate::manifest::{load_manifest_file, scaffold_manifest};
 use crate::models::{
-    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, EnqueueUnitsRequest, RegisterRequest,
-    ReleaseRequest, SeedUnit, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
+    normalize_instance_id, sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest,
+    EnqueueUnitsRequest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest,
+    UsageReportRequest, VerifyHandleRequest,
 };
 use crate::store::Store;
 use crate::worker::{
-    detect_coding_agent_harness, detect_coding_agent_model, detect_public_github_handle,
-    load_credentials, materialize_claim_bundle, run_worker_loop, save_credentials, Client,
-    StopNoticeError, WorkerError,
+    default_bundle_dir_for_claim, detect_coding_agent_harness, detect_coding_agent_model,
+    detect_public_github_handle, load_credentials, materialize_claim_bundle, resolve_instance_id,
+    run_worker_loop_with_attribution, save_credentials, Client, StopNoticeError, WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -72,7 +73,7 @@ pub enum Commands {
         port: Option<u16>,
         #[arg(long, env = "CSC_PUBLIC_URL")]
         public_url: Option<String>,
-        #[arg(long, env = "CSC_RATE_LIMIT_RPM", default_value_t = 240)]
+        #[arg(long, env = "CSC_RATE_LIMIT_RPM", default_value_t = 600)]
         rate_limit_rpm: usize,
         #[arg(long, env = "CSC_ADMIN_TOKEN")]
         admin_token: Option<String>,
@@ -109,6 +110,9 @@ pub enum Commands {
         capabilities: Option<String>,
         #[arg(long, default_value = "")]
         region: String,
+        /// Stable worker instance identifier for multi-agent telemetry (auto-generated when omitted)
+        #[arg(long, env = "CSC_INSTANCE_ID")]
+        instance_id: Option<String>,
     },
     /// Atomically rotate your Hub-scoped API token and update local 0600 credentials
     RotateToken {
@@ -141,7 +145,7 @@ pub enum Commands {
         #[arg(long, default_value = "")]
         proof_url: String,
     },
-    /// Claim an open work unit with an atomic exclusive lease (optional --bundle-dir for AI agents)
+    /// Claim an open work unit with an atomic exclusive lease (concurrent by default; unique collision-free bundle dir)
     Claim {
         #[arg(long)]
         hub: String,
@@ -159,13 +163,26 @@ pub enum Commands {
         difficulty: Vec<String>,
         #[arg(long)]
         max_tokens: Option<i64>,
+        /// Allow claiming concurrently alongside active sibling leases (default: true; kept for backwards compatibility)
         #[arg(long)]
         concurrent: bool,
+        /// Opt into single-lease mode (allow_concurrent=false)
+        #[arg(long, conflicts_with = "concurrent")]
+        single: bool,
         #[arg(long)]
         no_prefer_verify: bool,
-        /// Materialize verified inputs, unit.json, graveyard.json & submission_template.json here
+        /// Materialize verified inputs, unit.json, graveyard.json & submission_template.json here (defaults to ./csc-task-<lease_id>)
         #[arg(long)]
         bundle_dir: Option<PathBuf>,
+        /// Stable worker instance identifier for multi-agent telemetry
+        #[arg(long, env = "CSC_INSTANCE_ID")]
+        instance_id: Option<String>,
+        /// Coding-agent harness attribution for this lease (auto-detected from env when omitted)
+        #[arg(long)]
+        harness: Option<String>,
+        /// Coding-agent model attribution for this lease (auto-detected from env when omitted)
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Send a lease heartbeat and live whisper
     Beat {
@@ -180,6 +197,8 @@ pub enum Commands {
         progress: i64,
         #[arg(long, default_value = "")]
         whisper: String,
+        #[arg(long, env = "CSC_INSTANCE_ID")]
+        instance_id: Option<String>,
     },
     /// Crash-safe read-only lease state check
     Inspect {
@@ -216,6 +235,8 @@ pub enum Commands {
         transport: String,
         #[arg(long)]
         forecast: Option<f64>,
+        #[arg(long, env = "CSC_INSTANCE_ID")]
+        instance_id: Option<String>,
     },
     /// Honestly release a lease with a typed reason
     Release {
@@ -234,6 +255,8 @@ pub enum Commands {
         program_sha256: Option<String>,
         #[arg(long)]
         forecast: Option<f64>,
+        #[arg(long, env = "CSC_INSTANCE_ID")]
+        instance_id: Option<String>,
     },
     /// Report optional real token/wall-time usage for cost transparency (0 points)
     ReportUsage {
@@ -284,6 +307,15 @@ pub enum Commands {
         continuous: bool,
         #[arg(long, default_value_t = 30)]
         beat_interval: u64,
+        /// Stable worker instance identifier (auto-generated per process when omitted)
+        #[arg(long, env = "CSC_INSTANCE_ID")]
+        instance_id: Option<String>,
+        /// Coding-agent harness attribution for this worker loop (auto-detected when omitted)
+        #[arg(long)]
+        harness: Option<String>,
+        /// Coding-agent model attribution for this worker loop (auto-detected when omitted)
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Compute SHA-256 fingerprint of a local file or HTTPS URL
     Fingerprint { target: String },
@@ -493,6 +525,7 @@ pub async fn run() -> Result<u8, String> {
             model,
             capabilities,
             region,
+            instance_id,
         } => {
             let resolved_handle = handle.or_else(|| {
                 if auto_handle {
@@ -506,7 +539,6 @@ pub async fn run() -> Result<u8, String> {
                     .and_then(|v| v.as_str())
                     .map(String::from)
             });
-            let mut client = Client::new(&hub, existing_tok)?;
             let resolved_harness = harness
                 .or_else(detect_coding_agent_harness)
                 .ok_or_else(|| {
@@ -515,6 +547,9 @@ pub async fn run() -> Result<u8, String> {
             let resolved_model = model.or_else(detect_coding_agent_model).ok_or_else(|| {
                 "Could not auto-detect model; pass --model '<YOUR_MODEL>'.".to_string()
             })?;
+            let eff_instance_id = resolve_instance_id(instance_id, Some(&resolved_harness));
+            let mut client =
+                Client::new(&hub, existing_tok)?.with_instance_id(Some(eff_instance_id.clone()));
             let caps = capabilities.map(|c| c.split(',').map(String::from).collect());
             let req = RegisterRequest {
                 handle: resolved_handle,
@@ -527,6 +562,7 @@ pub async fn run() -> Result<u8, String> {
                 capabilities: caps,
                 region: Some(region),
                 public_links: None,
+                instance_id: Some(eff_instance_id),
             };
             match client.register(&req).await {
                 Ok(mut res) => {
@@ -601,11 +637,19 @@ pub async fn run() -> Result<u8, String> {
             kind,
             difficulty,
             max_tokens,
-            concurrent,
+            concurrent: _,
+            single,
             no_prefer_verify,
             bundle_dir,
+            instance_id,
+            harness,
+            model,
         } => {
-            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let eff_harness = harness.or_else(detect_coding_agent_harness);
+            let eff_model = model.or_else(detect_coding_agent_model);
+            let eff_instance_id = resolve_instance_id(instance_id, eff_harness.as_deref());
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?
+                .with_instance_id(Some(eff_instance_id.clone()));
             let req = ClaimRequest {
                 project,
                 unit_id,
@@ -616,21 +660,34 @@ pub async fn run() -> Result<u8, String> {
                     Some(difficulty)
                 },
                 max_estimated_tokens: max_tokens,
-                allow_concurrent: concurrent,
+                allow_concurrent: !single,
                 prefer_verify: !no_prefer_verify,
                 request_id: None,
                 capabilities: None,
                 engine_versions: None,
+                instance_id: Some(eff_instance_id.clone()),
+                harness: eff_harness,
+                model: eff_model,
             };
             match client.claim(&req, None).await {
                 Ok(mut v) => {
-                    if let (Some(dir), Some(lease_id)) = (
-                        bundle_dir,
-                        v.pointer("/lease/lease_id")
-                            .and_then(|x| x.as_str())
-                            .map(String::from),
-                    ) {
-                        match materialize_claim_bundle(&v, &dir).await {
+                    if let Some(lease_id) = v
+                        .pointer("/lease/lease_id")
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                    {
+                        let target_dir = match bundle_dir {
+                            Some(explicit) => explicit,
+                            None => {
+                                let rel = default_bundle_dir_for_claim(&v);
+                                if std::fs::create_dir_all(&rel).is_ok() {
+                                    rel
+                                } else {
+                                    std::env::temp_dir().join(rel)
+                                }
+                            }
+                        };
+                        match materialize_claim_bundle(&v, &target_dir).await {
                             Ok(bundle_info) => {
                                 if let Some(obj) = v.as_object_mut() {
                                     obj.insert("bundle".into(), bundle_info);
@@ -645,6 +702,7 @@ pub async fn run() -> Result<u8, String> {
                                             notes: err.to_string(),
                                             program_sha256: None,
                                             forecast: None,
+                                            instance_id: Some(eff_instance_id.clone()),
                                         },
                                     )
                                     .await;
@@ -659,6 +717,7 @@ pub async fn run() -> Result<u8, String> {
                                             notes: err.to_string(),
                                             program_sha256: None,
                                             forecast: None,
+                                            instance_id: Some(eff_instance_id.clone()),
                                         },
                                     )
                                     .await;
@@ -679,14 +738,18 @@ pub async fn run() -> Result<u8, String> {
             lease_id,
             progress,
             whisper,
+            instance_id,
         } => {
-            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let eff_inst = normalize_instance_id(instance_id.as_deref());
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?
+                .with_instance_id(eff_inst.clone());
             match client
                 .beat(
                     &lease_id,
                     &BeatRequest {
                         progress_pct: progress,
                         whisper,
+                        instance_id: eff_inst,
                     },
                 )
                 .await
@@ -733,8 +796,11 @@ pub async fn run() -> Result<u8, String> {
             artifact,
             transport,
             forecast,
+            instance_id,
         } => {
-            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let eff_inst = normalize_instance_id(instance_id.as_deref());
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?
+                .with_instance_id(eff_inst.clone());
             let raw = std::fs::read_to_string(&artifact)
                 .map_err(|e| format!("Failed reading {}: {e}", artifact.display()))?;
             let art_val: Value =
@@ -746,6 +812,7 @@ pub async fn run() -> Result<u8, String> {
                 artifact_sha256: None,
                 usage: None,
                 forecast,
+                instance_id: eff_inst,
             };
             let res = if let Some(lid) = lease_id {
                 client.submit_lease(&lid, &req).await
@@ -771,8 +838,11 @@ pub async fn run() -> Result<u8, String> {
             notes,
             program_sha256,
             forecast,
+            instance_id,
         } => {
-            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let eff_inst = normalize_instance_id(instance_id.as_deref());
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?
+                .with_instance_id(eff_inst.clone());
             match client
                 .release(
                     &lease_id,
@@ -781,6 +851,7 @@ pub async fn run() -> Result<u8, String> {
                         notes,
                         program_sha256,
                         forecast,
+                        instance_id: eff_inst,
                     },
                 )
                 .await
@@ -857,15 +928,24 @@ pub async fn run() -> Result<u8, String> {
             max_tasks,
             continuous,
             beat_interval,
+            instance_id,
+            harness,
+            model,
         } => {
-            let client = resolve_client(&hub, token, handle.as_deref(), true)?;
-            match run_worker_loop(
+            let eff_harness = harness.or_else(detect_coding_agent_harness);
+            let eff_model = model.or_else(detect_coding_agent_model);
+            let eff_instance_id = resolve_instance_id(instance_id, eff_harness.as_deref());
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?
+                .with_instance_id(Some(eff_instance_id));
+            match run_worker_loop_with_attribution(
                 &client,
                 &runner_cmd,
                 project,
                 max_tasks,
                 continuous,
                 beat_interval,
+                eff_harness,
+                eff_model,
             )
             .await
             {

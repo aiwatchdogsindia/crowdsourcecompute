@@ -8,12 +8,14 @@ use crate::db::{
     CSC_DB_POLICY,
 };
 use crate::models::{
-    canonical_json_bytes, check_submission_policies, is_valid_sha256, is_valid_unit_id, iso_utc,
-    make_pseudonym, normalize_harness, normalize_model, parse_iso, sanitize_terminal_text,
-    sha256_hex, utc_now, validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest,
-    ClaimRequest, HubEvent, Participant, ProjectManifest, RegisterRequest, ReleaseRequest,
-    SeedUnit, SubmitRequest, UnitInput, UsageReportRequest, VerifyHandleRequest, DIFFICULTIES,
-    PERMANENT_SKIP_RELEASE_REASONS, RELEASE_REASONS, TERMINAL_UNIT_STATES, UNIT_KINDS,
+    canonical_json_bytes, check_submission_policies, effective_max_concurrent_per_agent,
+    is_valid_sha256, is_valid_unit_id, iso_utc, make_pseudonym, normalize_harness,
+    normalize_instance_id, normalize_model, parse_iso, sanitize_terminal_text, sha256_hex, utc_now,
+    validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest, ClaimRequest, HubEvent,
+    LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant, ProjectManifest,
+    RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput, UsageReportRequest,
+    VerifyHandleRequest, DIFFICULTIES, PERMANENT_SKIP_RELEASE_REASONS, RELEASE_REASONS,
+    TERMINAL_UNIT_STATES, UNIT_KINDS,
 };
 use crate::sse::SseBroker;
 use crate::verifiers::{
@@ -92,7 +94,7 @@ impl DeskError {
 }
 
 const PG_CSC_SCHEMA_ADVISORY_LOCK_KEY: i64 = 74_829_101;
-const CSC_SCHEMA_VERSION: i64 = 2;
+const CSC_SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -132,6 +134,23 @@ CREATE TABLE IF NOT EXISTS agents (
     last_seen_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_instances (
+    instance_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    model TEXT NOT NULL,
+    current_lease_id TEXT,
+    current_unit_id TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    started_at TEXT NOT NULL,
+    last_heartbeat_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_instances_agent_hb ON agent_instances(agent_id, last_heartbeat_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_instances_hb ON agent_instances(last_heartbeat_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_instances_lease ON agent_instances(current_lease_id);
+
 CREATE TABLE IF NOT EXISTS units (
     unit_id TEXT PRIMARY KEY,
     project_slug TEXT NOT NULL,
@@ -168,6 +187,9 @@ CREATE TABLE IF NOT EXISTS leases (
     project_slug TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     handle TEXT NOT NULL,
+    harness TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    instance_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL,
     issued_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
@@ -192,6 +214,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     handle TEXT NOT NULL,
     harness TEXT NOT NULL,
     model TEXT NOT NULL,
+    instance_id TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL,
     transport TEXT NOT NULL,
     artifact_json TEXT NOT NULL,
@@ -337,6 +360,9 @@ struct LeaseRow {
     project_slug: String,
     agent_id: String,
     handle: String,
+    harness: String,
+    model: String,
+    instance_id: String,
     role: String,
     issued_at: String,
     expires_at: String,
@@ -353,6 +379,9 @@ struct PreparedSubmission {
     unit_json: Value,
     lease_id: Option<String>,
     agent: AgentRecord,
+    harness: String,
+    model: String,
+    instance_id: String,
     body: SubmitRequest,
     effective_ver_mode: String,
     needs_deterministic: bool,
@@ -418,6 +447,9 @@ fn db_row_to_lease(r: &DbRow) -> LeaseRow {
         project_slug: r.get_str("project_slug"),
         agent_id: r.get_str("agent_id"),
         handle: r.get_str("handle"),
+        harness: r.get_str("harness"),
+        model: r.get_str("model"),
+        instance_id: r.get_str("instance_id"),
         role: r.get_str("role"),
         issued_at: r.get_str("issued_at"),
         expires_at: r.get_str("expires_at"),
@@ -475,6 +507,9 @@ fn lease_to_json(l: &LeaseRow) -> Value {
         "unit_id": l.unit_id,
         "project": l.project_slug,
         "handle": l.handle,
+        "harness": l.harness,
+        "model": l.model,
+        "instance_id": if l.instance_id.is_empty() { Value::Null } else { json!(l.instance_id) },
         "role": l.role,
         "issued_at": l.issued_at,
         "expires_at": l.expires_at,
@@ -655,7 +690,7 @@ impl Store {
                 .await?;
         }
         tx.execute_script(SCHEMA_SQL).await?;
-        // Additive columns for seamless upgrade from v1.0/v1.1 SQLite files
+        // Additive columns for seamless upgrade from v1.x/v2.x databases
         for alter in [
             "ALTER TABLE units ADD COLUMN unlocks_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE units ADD COLUMN priority_score INTEGER NOT NULL DEFAULT 0",
@@ -663,6 +698,10 @@ impl Store {
             "ALTER TABLE units ADD COLUMN available_at TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE agents ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE agents ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE leases ADD COLUMN harness TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE leases ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE leases ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE submissions ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''",
         ] {
             if tx.is_postgres() {
                 let pg_alter = alter.replacen("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ", 1);
@@ -671,12 +710,18 @@ impl Store {
                 let _ = tx.execute(alter, &[]).await;
             }
         }
+        let _ = tx
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_leases_instance ON leases(instance_id, status)",
+                &[],
+            )
+            .await;
         let now_s = iso_utc(utc_now());
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
             &[
                 DbValue::Int(CSC_SCHEMA_VERSION),
-                DbValue::from("crowdsourcecompute_v2_dual_backend"),
+                DbValue::from("crowdsourcecompute_v3_multi_agent_instances"),
                 DbValue::from(now_s),
             ],
         )
@@ -845,6 +890,101 @@ impl Store {
         }
     }
 
+    async fn clear_instance_for_lease(tx: &mut DbTx<'_>, lease_id: &str, now_s: &str) {
+        let _ = tx
+            .execute(
+                "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'idle', last_heartbeat_at = ? WHERE current_lease_id = ?",
+                &[DbValue::from(now_s), DbValue::from(lease_id)],
+            )
+            .await;
+    }
+
+    async fn resolve_scoped_instance_id(
+        tx: &mut DbTx<'_>,
+        agent_id: &str,
+        requested: Option<&str>,
+        fallback_harness: &str,
+        fallback_model: &str,
+    ) -> Result<String, DeskError> {
+        if let Some(clean) = normalize_instance_id(requested) {
+            if let Some(existing) = tx
+                .query_opt(
+                    "SELECT agent_id FROM agent_instances WHERE instance_id = ?",
+                    &[DbValue::from(clean.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?
+            {
+                if existing.get_str("agent_id") != agent_id {
+                    let prefix = &sha256_hex(agent_id.as_bytes())[..8];
+                    let scoped: String = format!("{prefix}-{clean}").chars().take(80).collect();
+                    return Ok(scoped);
+                }
+            }
+            return Ok(clean);
+        }
+        let seed = format!("{agent_id}:{fallback_harness}:{fallback_model}");
+        Ok(format!("inst-{}", &sha256_hex(seed.as_bytes())[..12]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_agent_instance_register(
+        tx: &mut DbTx<'_>,
+        instance_id: &str,
+        agent_id: &str,
+        handle: &str,
+        harness: &str,
+        model: &str,
+        now_s: &str,
+    ) -> Result<(), DeskError> {
+        tx.execute(
+            "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'idle', ?, ?) ON CONFLICT (instance_id) DO UPDATE SET handle = excluded.handle, harness = excluded.harness, model = excluded.model, last_heartbeat_at = excluded.last_heartbeat_at",
+            &[
+                DbValue::from(instance_id),
+                DbValue::from(agent_id),
+                DbValue::from(handle),
+                DbValue::from(harness),
+                DbValue::from(model),
+                DbValue::from(now_s),
+                DbValue::from(now_s),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_agent_instance_claim(
+        tx: &mut DbTx<'_>,
+        instance_id: &str,
+        agent_id: &str,
+        handle: &str,
+        harness: &str,
+        model: &str,
+        lease_id: &str,
+        unit_id: &str,
+        now_s: &str,
+    ) -> Result<(), DeskError> {
+        tx.execute(
+            "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'working', ?, ?) ON CONFLICT (instance_id) DO UPDATE SET handle = excluded.handle, harness = excluded.harness, model = excluded.model, current_lease_id = excluded.current_lease_id, current_unit_id = excluded.current_unit_id, status = 'working', last_heartbeat_at = excluded.last_heartbeat_at",
+            &[
+                DbValue::from(instance_id),
+                DbValue::from(agent_id),
+                DbValue::from(handle),
+                DbValue::from(harness),
+                DbValue::from(model),
+                DbValue::from(lease_id),
+                DbValue::from(unit_id),
+                DbValue::from(now_s),
+                DbValue::from(now_s),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
+        Ok(())
+    }
+
     async fn expire_stale_leases(tx: &mut DbTx<'_>) -> Result<usize, DeskError> {
         let now_s = iso_utc(utc_now());
         let rows = tx
@@ -860,10 +1000,11 @@ impl Store {
             let uid = row.get_str("unit_id");
             tx.execute(
                 "UPDATE leases SET status = 'expired' WHERE lease_id = ?",
-                &[DbValue::from(lid)],
+                &[DbValue::from(lid.as_str())],
             )
             .await
             .map_err(map_db_err)?;
+            Self::clear_instance_for_lease(tx, &lid, &now_s).await;
             tx.execute(
                 "UPDATE units SET state = 'open', updated_at = ? WHERE unit_id = ? AND state = 'leased'",
                 &[DbValue::from(now_s.as_str()), DbValue::from(uid)],
@@ -1116,7 +1257,7 @@ impl Store {
             if include_active_leases {
                 if let Ok(lease_rows) = tx
                     .query_all(
-                        "SELECT a.agent_id, a.handle, a.harness, a.model, a.verified, a.ip_hash FROM leases l JOIN agents a ON l.agent_id = a.agent_id WHERE l.unit_id = ? AND l.status = 'active'",
+                        "SELECT a.agent_id, a.handle, CASE WHEN l.harness != '' THEN l.harness ELSE a.harness END AS harness, CASE WHEN l.model != '' THEN l.model ELSE a.model END AS model, a.verified, a.ip_hash FROM leases l JOIN agents a ON l.agent_id = a.agent_id WHERE l.unit_id = ? AND l.status = 'active'",
                         &[DbValue::from(ruid.as_str())],
                     )
                     .await
@@ -1138,6 +1279,22 @@ impl Store {
     }
 
     async fn withdraw_other_leases(tx: &mut DbTx<'_>, unit_id: &str, keep_lease_id: Option<&str>) {
+        let now_s = iso_utc(utc_now());
+        let affected = if let Some(keep) = keep_lease_id {
+            tx.query_all(
+                "SELECT lease_id FROM leases WHERE unit_id = ? AND status = 'active' AND lease_id != ?",
+                &[DbValue::from(unit_id), DbValue::from(keep)],
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            tx.query_all(
+                "SELECT lease_id FROM leases WHERE unit_id = ? AND status = 'active'",
+                &[DbValue::from(unit_id)],
+            )
+            .await
+            .unwrap_or_default()
+        };
         if let Some(keep) = keep_lease_id {
             let _ = tx
                 .execute(
@@ -1152,6 +1309,10 @@ impl Store {
                     &[DbValue::from(unit_id)],
                 )
                 .await;
+        }
+        for row in affected {
+            let lid = row.get_str("lease_id");
+            Self::clear_instance_for_lease(tx, &lid, &now_s).await;
         }
     }
 
@@ -1494,6 +1655,14 @@ impl Store {
                     } else {
                         ex_hash
                     };
+                    let eff_instance_id = Self::resolve_scoped_instance_id(
+                        &mut tx,
+                        &ex_id,
+                        req.instance_id.as_deref(),
+                        &harness,
+                        &model,
+                    )
+                    .await?;
                     tx.execute(
                         "UPDATE agents SET display_name = ?, harness = ?, model = ?, version = ?, capabilities_json = ?, token_hash = ?, last_seen_at = ? WHERE agent_id = ?",
                         &[
@@ -1509,6 +1678,16 @@ impl Store {
                     )
                     .await
                     .map_err(map_db_err)?;
+                    Self::upsert_agent_instance_register(
+                        &mut tx,
+                        &eff_instance_id,
+                        &ex_id,
+                        &handle,
+                        &harness,
+                        &model,
+                        &now_s,
+                    )
+                    .await?;
                     tx.commit().await.map_err(map_db_err)?;
                     let profile_url = if hub_url.is_empty() {
                         format!("/contributors/{handle}")
@@ -1526,6 +1705,7 @@ impl Store {
                         "reconnected": true,
                         "harness": harness,
                         "model": model,
+                        "instance_id": eff_instance_id,
                     }));
                 }
             }
@@ -1542,6 +1722,14 @@ impl Store {
             .compute_token_digest(&api_token)
             .map_err(|e| DeskError::new(500, "crypto_config_error", e))?;
         let verify_challenge = format!("crowdsourcecompute-verify:{handle}:{}", rand_hex(8));
+        let eff_instance_id = Self::resolve_scoped_instance_id(
+            &mut tx,
+            &agent_id,
+            req.instance_id.as_deref(),
+            &harness,
+            &model,
+        )
+        .await?;
 
         tx.execute(
             "INSERT INTO agents (agent_id, handle, display_name, pseudonym, verified, verify_challenge, token_hash, harness, model, version, capabilities_json, region, public_links_json, ip_hash, revoked, created_at, last_seen_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
@@ -1565,6 +1753,16 @@ impl Store {
         )
         .await
         .map_err(map_db_err)?;
+        Self::upsert_agent_instance_register(
+            &mut tx,
+            &eff_instance_id,
+            &agent_id,
+            &handle,
+            &harness,
+            &model,
+            &now_s,
+        )
+        .await?;
 
         self.emit_event(
             &mut tx,
@@ -1573,7 +1771,7 @@ impl Store {
             "",
             "",
             &handle,
-            json!({ "harness": harness, "model": model, "pseudonym": pseudonym }),
+            json!({ "harness": harness, "model": model, "pseudonym": pseudonym, "instance_id": eff_instance_id }),
         )
         .await;
         tx.commit().await.map_err(map_db_err)?;
@@ -1595,6 +1793,7 @@ impl Store {
             "reconnected": false,
             "harness": harness,
             "model": model,
+            "instance_id": eff_instance_id,
         }))
     }
 
@@ -1662,6 +1861,16 @@ impl Store {
             .await
             .map_err(map_db_err)?;
         }
+
+        tx.execute(
+            "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'offline', last_heartbeat_at = ? WHERE agent_id = ?",
+            &[
+                DbValue::from(now_s.as_str()),
+                DbValue::from(agent.agent_id.as_str()),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
 
         tx.execute(
             "UPDATE agents SET revoked = 1, last_seen_at = ? WHERE agent_id = ?",
@@ -2067,6 +2276,50 @@ impl Store {
         req: ClaimRequest,
         idempotency_key: Option<&str>,
     ) -> Result<Value, DeskError> {
+        let mut attr_violations = Vec::new();
+        let req_harness = match req.harness.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let norm = normalize_harness(trimmed);
+                if trimmed.is_empty() || trimmed.len() > 80 {
+                    attr_violations
+                        .push("harness must be a non-empty string (<= 80 chars)".to_string());
+                    None
+                } else if norm.is_empty() {
+                    attr_violations.push("harness must not be a literal placeholder".to_string());
+                    None
+                } else {
+                    Some(norm)
+                }
+            }
+            None => None,
+        };
+        let req_model = match req.model.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let norm = normalize_model(trimmed);
+                if trimmed.is_empty() || trimmed.len() > 120 {
+                    attr_violations
+                        .push("model must be a non-empty string (<= 120 chars)".to_string());
+                    None
+                } else if norm.is_empty() {
+                    attr_violations.push("model must not be a literal placeholder".to_string());
+                    None
+                } else {
+                    Some(norm)
+                }
+            }
+            None => None,
+        };
+        if !attr_violations.is_empty() {
+            return Err(DeskError::new(
+                422,
+                "validation_failed",
+                "Invalid claim attribution fields",
+            )
+            .with_violations(attr_violations));
+        }
+
         let mut tx = self.db.tx().await.map_err(map_db_err)?;
         Self::expire_stale_leases(&mut tx).await?;
 
@@ -2084,6 +2337,51 @@ impl Store {
             }
         }
 
+        let explicit_inst = if req.instance_id.is_some() {
+            Some(
+                Self::resolve_scoped_instance_id(
+                    &mut tx,
+                    &agent.agent_id,
+                    req.instance_id.as_deref(),
+                    &agent.harness,
+                    &agent.model,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let existing_inst_attr: Option<(String, String)> =
+            if let Some(ref iid) = explicit_inst {
+                tx.query_opt(
+                "SELECT harness, model FROM agent_instances WHERE instance_id = ? AND agent_id = ?",
+                &[DbValue::from(iid.as_str()), DbValue::from(agent.agent_id.as_str())],
+            )
+            .await
+            .map_err(map_db_err)?
+            .map(|r| (r.get_str("harness"), r.get_str("model")))
+            } else {
+                None
+            };
+
+        let eff_harness = req_harness
+            .or_else(|| {
+                existing_inst_attr
+                    .as_ref()
+                    .map(|(h, _)| h.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| agent.harness.clone());
+        let eff_model = req_model
+            .or_else(|| {
+                existing_inst_attr
+                    .as_ref()
+                    .map(|(_, m)| m.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| agent.model.clone());
+
         let active_leases: Vec<LeaseRow> = tx
             .query_all(
                 "SELECT * FROM leases WHERE agent_id = ? AND status = 'active' ORDER BY issued_at DESC",
@@ -2095,48 +2393,56 @@ impl Store {
             .map(db_row_to_lease)
             .collect();
 
-        if !active_leases.is_empty() && !req.allow_concurrent && req.unit_id.is_none() {
-            for al in &active_leases {
-                if req
-                    .project
-                    .as_deref()
-                    .map(|p| p == al.project_slug)
-                    .unwrap_or(true)
-                {
-                    if let Ok(Some(u_row)) = tx
-                        .query_opt(
-                            "SELECT * FROM units WHERE unit_id = ?",
-                            &[DbValue::from(al.unit_id.as_str())],
-                        )
-                        .await
+        if !active_leases.is_empty() && !req.allow_concurrent {
+            if req.unit_id.is_none() {
+                for al in &active_leases {
+                    if req
+                        .project
+                        .as_deref()
+                        .map(|p| p == al.project_slug)
+                        .unwrap_or(true)
                     {
-                        let u = db_row_to_unit(&u_row);
-                        let gy = Self::get_graveyard_context(
-                            &mut tx,
-                            &u.project_slug,
-                            &u.program,
-                            &u.unit_id,
-                        )
-                        .await;
-                        tx.commit().await.map_err(map_db_err)?;
-                        return Ok(json!({
-                            "lease": lease_to_json(al),
-                            "unit": unit_to_json(&u),
-                            "graveyard_context": gy,
-                            "resumed_existing_lease": true,
-                        }));
+                        if let Ok(Some(u_row)) = tx
+                            .query_opt(
+                                "SELECT * FROM units WHERE unit_id = ?",
+                                &[DbValue::from(al.unit_id.as_str())],
+                            )
+                            .await
+                        {
+                            let u = db_row_to_unit(&u_row);
+                            let gy = Self::get_graveyard_context(
+                                &mut tx,
+                                &u.project_slug,
+                                &u.program,
+                                &u.unit_id,
+                            )
+                            .await;
+                            tx.commit().await.map_err(map_db_err)?;
+                            return Ok(json!({
+                                "lease": lease_to_json(al),
+                                "unit": unit_to_json(&u),
+                                "graveyard_context": gy,
+                                "resumed_existing_lease": true,
+                            }));
+                        }
                     }
                 }
             }
+            return Err(DeskError::new(
+                409,
+                "concurrency_limit_reached",
+                format!(
+                    "Single-lease mode (allow_concurrent=false) allows 1 active lease; agent already holds {}.",
+                    active_leases.len()
+                ),
+            ));
         }
 
         let max_conc = if let Some(ref pslug) = req.project {
-            Self::get_manifest_tx(&mut tx, pslug)
-                .await?
-                .lease_defaults
-                .max_concurrent_per_agent
+            let m = Self::get_manifest_tx(&mut tx, pslug).await?;
+            effective_max_concurrent_per_agent(Some(m.lease_defaults.max_concurrent_per_agent))
         } else {
-            5
+            effective_max_concurrent_per_agent(None)
         };
         if active_leases.len() >= max_conc {
             return Err(DeskError::new(
@@ -2147,6 +2453,13 @@ impl Store {
                     active_leases.len()
                 ),
             ));
+        }
+
+        let mut active_by_project: HashMap<String, usize> = HashMap::new();
+        for al in &active_leases {
+            *active_by_project
+                .entry(al.project_slug.clone())
+                .or_insert(0) += 1;
         }
 
         let now_dt = utc_now();
@@ -2218,8 +2531,8 @@ impl Store {
         let candidate_part = Participant {
             agent_id: agent.agent_id.clone(),
             handle: agent.handle.clone(),
-            harness: agent.harness.clone(),
-            model: agent.model.clone(),
+            harness: eff_harness.clone(),
+            model: eff_model.clone(),
             verified: agent.verified,
             ip_hash: agent.ip_hash.clone(),
         };
@@ -2238,6 +2551,15 @@ impl Store {
                 manifest_cache.insert(u.project_slug.clone(), m);
             }
             let proj = manifest_cache.get(&u.project_slug).unwrap();
+
+            if req.project.is_none() {
+                let proj_cap = effective_max_concurrent_per_agent(Some(
+                    proj.lease_defaults.max_concurrent_per_agent,
+                ));
+                if *active_by_project.get(&u.project_slug).unwrap_or(&0) >= proj_cap {
+                    continue;
+                }
+            }
 
             if req_caps_set.is_some() || req.engine_versions.is_some() {
                 let pval: Value =
@@ -2330,20 +2652,65 @@ impl Store {
         };
         let lease_id = format!("lse-{}", rand_hex(6));
 
+        let eff_instance_id = if let Some(iid) = explicit_inst {
+            iid
+        } else {
+            let default_iid = Self::resolve_scoped_instance_id(
+                &mut tx,
+                &agent.agent_id,
+                None,
+                &eff_harness,
+                &eff_model,
+            )
+            .await?;
+            let in_use = active_leases.iter().any(|al| al.instance_id == default_iid);
+            if in_use {
+                format!("inst-{lease_id}")
+            } else {
+                default_iid
+            }
+        };
+
         tx.execute(
-            "INSERT INTO leases (lease_id, unit_id, project_slug, agent_id, handle, role, issued_at, expires_at, hard_deadline_at, frozen_points, status, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+            "INSERT INTO leases (lease_id, unit_id, project_slug, agent_id, handle, harness, model, instance_id, role, issued_at, expires_at, hard_deadline_at, frozen_points, status, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
             &[
                 DbValue::from(lease_id.as_str()),
                 DbValue::from(chosen.unit_id.as_str()),
                 DbValue::from(chosen.project_slug.as_str()),
                 DbValue::from(agent.agent_id.as_str()),
                 DbValue::from(agent.handle.as_str()),
+                DbValue::from(eff_harness.as_str()),
+                DbValue::from(eff_model.as_str()),
+                DbValue::from(eff_instance_id.as_str()),
                 DbValue::from(role),
                 DbValue::from(now_s.as_str()),
                 DbValue::from(expires_at.as_str()),
                 DbValue::from(hard_deadline_at.as_str()),
                 DbValue::Int(frozen_points),
                 DbValue::from(idempotency_key),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
+
+        Self::upsert_agent_instance_claim(
+            &mut tx,
+            &eff_instance_id,
+            &agent.agent_id,
+            &agent.handle,
+            &eff_harness,
+            &eff_model,
+            &lease_id,
+            &chosen.unit_id,
+            &now_s,
+        )
+        .await?;
+
+        tx.execute(
+            "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+            &[
+                DbValue::from(now_s.as_str()),
+                DbValue::from(agent.agent_id.as_str()),
             ],
         )
         .await
@@ -2369,7 +2736,14 @@ impl Store {
             &chosen.project_slug,
             &chosen.unit_id,
             &agent.handle,
-            json!({ "lease_id": lease_id, "role": role, "frozen_points": frozen_points }),
+            json!({
+                "lease_id": lease_id,
+                "role": role,
+                "frozen_points": frozen_points,
+                "instance_id": eff_instance_id,
+                "harness": eff_harness,
+                "model": eff_model,
+            }),
         )
         .await;
 
@@ -2540,12 +2914,14 @@ impl Store {
             .unwrap_or(false);
 
         if lease.status == "withdrawn" || unit_terminal {
+            let now_s = iso_utc(utc_now());
             let _ = tx
                 .execute(
                     "UPDATE leases SET status = 'withdrawn' WHERE lease_id = ?",
                     &[DbValue::from(lease_id)],
                 )
                 .await;
+            Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await;
             tx.commit().await.map_err(map_db_err)?;
             return Err(DeskError::new(
                 410,
@@ -2572,6 +2948,7 @@ impl Store {
 
         let proj = Self::get_manifest_tx(&mut tx, &lease.project_slug).await?;
         let now_dt = utc_now();
+        let now_s = iso_utc(now_dt);
         let hard_dt = parse_iso(&lease.hard_deadline_at).unwrap_or(now_dt);
         if now_dt >= hard_dt {
             let _ = tx
@@ -2580,10 +2957,11 @@ impl Store {
                     &[DbValue::from(lease_id)],
                 )
                 .await;
+            Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await;
             let _ = tx
                 .execute(
                     "UPDATE units SET state = 'open', updated_at = ? WHERE unit_id = ? AND state = 'leased'",
-                    &[DbValue::from(iso_utc(now_dt)), DbValue::from(lease.unit_id.as_str())],
+                    &[DbValue::from(now_s.as_str()), DbValue::from(lease.unit_id.as_str())],
                 )
                 .await;
             tx.commit().await.map_err(map_db_err)?;
@@ -2611,6 +2989,35 @@ impl Store {
         .await
         .map_err(map_db_err)?;
 
+        let beat_inst_id = if !lease.instance_id.is_empty() {
+            Some(lease.instance_id.clone())
+        } else {
+            normalize_instance_id(req.instance_id.as_deref())
+        };
+        if let Some(ref iid) = beat_inst_id {
+            let _ = tx
+                .execute(
+                    "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working', last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ?",
+                    &[
+                        DbValue::from(lease_id),
+                        DbValue::from(lease.unit_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(iid.as_str()),
+                        DbValue::from(agent.agent_id.as_str()),
+                    ],
+                )
+                .await;
+        }
+        let _ = tx
+            .execute(
+                "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+                &[
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                ],
+            )
+            .await;
+
         if !whisper.is_empty() {
             self.emit_event(
                 &mut tx,
@@ -2619,7 +3026,12 @@ impl Store {
                 &lease.project_slug,
                 &lease.unit_id,
                 &agent.handle,
-                json!({ "lease_id": lease_id, "progress_pct": progress, "whisper": whisper }),
+                json!({
+                    "lease_id": lease_id,
+                    "progress_pct": progress,
+                    "whisper": whisper,
+                    "instance_id": beat_inst_id,
+                }),
             )
             .await;
         }
@@ -2627,6 +3039,7 @@ impl Store {
         tx.commit().await.map_err(map_db_err)?;
         Ok(json!({
             "lease_id": lease_id,
+            "instance_id": beat_inst_id,
             "status": "active",
             "expires_at": new_exp_s,
             "hard_deadline_at": lease.hard_deadline_at,
@@ -2703,6 +3116,7 @@ impl Store {
         )
         .await
         .map_err(map_db_err)?;
+        Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await;
 
         let permanent_skip = PERMANENT_SKIP_RELEASE_REASONS.contains(&req.reason.as_str());
         if permanent_skip {
@@ -3075,6 +3489,47 @@ impl Store {
             .with_violations(violations));
         }
 
+        let (sub_harness, sub_model, sub_instance_id) = if let Some(ref l) = lease_row {
+            let h = if !l.harness.is_empty() {
+                l.harness.clone()
+            } else {
+                agent.harness.clone()
+            };
+            let m = if !l.model.is_empty() {
+                l.model.clone()
+            } else {
+                agent.model.clone()
+            };
+            let iid = if !l.instance_id.is_empty() {
+                l.instance_id.clone()
+            } else {
+                normalize_instance_id(body.instance_id.as_deref()).unwrap_or_default()
+            };
+            (h, m, iid)
+        } else if let Some(iid) = normalize_instance_id(body.instance_id.as_deref()) {
+            let inst_attr = tx
+                .query_opt(
+                    "SELECT harness, model FROM agent_instances WHERE instance_id = ? AND agent_id = ?",
+                    &[DbValue::from(iid.as_str()), DbValue::from(agent.agent_id.as_str())],
+                )
+                .await
+                .ok()
+                .flatten();
+            let h = inst_attr
+                .as_ref()
+                .map(|r| r.get_str("harness"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| agent.harness.clone());
+            let m = inst_attr
+                .as_ref()
+                .map(|r| r.get_str("model"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| agent.model.clone());
+            (h, m, iid)
+        } else {
+            (agent.harness.clone(), agent.model.clone(), String::new())
+        };
+
         if matches!(unit.kind.as_str(), "verify" | "adjudicate") {
             let target_sub_id = unit.target_submission_id.as_deref().ok_or_else(|| {
                 DeskError::new(
@@ -3100,8 +3555,8 @@ impl Store {
             let cand = Participant {
                 agent_id: agent.agent_id.clone(),
                 handle: agent.handle.clone(),
-                harness: agent.harness.clone(),
-                model: agent.model.clone(),
+                harness: sub_harness.clone(),
+                model: sub_model.clone(),
                 verified: agent.verified,
                 ip_hash: agent.ip_hash.clone(),
             };
@@ -3132,6 +3587,9 @@ impl Store {
             unit_json,
             lease_id,
             agent,
+            harness: sub_harness,
+            model: sub_model,
+            instance_id: sub_instance_id,
             body,
             effective_ver_mode,
             needs_deterministic,
@@ -3201,6 +3659,7 @@ impl Store {
                         &[DbValue::from(lid.as_str())],
                     )
                     .await;
+                Self::clear_instance_for_lease(&mut tx, lid, &now_s).await;
             }
             let _ = tx
                 .execute(
@@ -3263,6 +3722,7 @@ impl Store {
                             &[DbValue::from(lid.as_str())],
                         )
                         .await;
+                    Self::clear_instance_for_lease(&mut tx, lid, &now_s).await;
                 }
                 tx.execute(
                     "UPDATE units SET state = 'open', updated_at = ? WHERE unit_id = ?",
@@ -3322,6 +3782,7 @@ impl Store {
                             &[DbValue::from(lid.as_str())],
                         )
                         .await;
+                    Self::clear_instance_for_lease(&mut tx, lid, &now_s).await;
                 }
                 Self::withdraw_other_leases(&mut tx, &prep.unit_id, prep.lease_id.as_deref()).await;
                 let suffix = &sub_id[sub_id.len().saturating_sub(4)..];
@@ -3392,7 +3853,7 @@ impl Store {
         let total_pts = points_awarded + forecast_pts;
 
         tx.execute(
-            "INSERT INTO submissions (submission_id, unit_id, project_slug, lease_id, agent_id, handle, harness, model, outcome, transport, artifact_json, artifact_sha256, verdict, notes, points_awarded, usage_json, forecast, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO submissions (submission_id, unit_id, project_slug, lease_id, agent_id, handle, harness, model, instance_id, outcome, transport, artifact_json, artifact_sha256, verdict, notes, points_awarded, usage_json, forecast, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
                 DbValue::from(sub_id.as_str()),
                 DbValue::from(prep.unit_id.as_str()),
@@ -3400,8 +3861,9 @@ impl Store {
                 DbValue::from(prep.lease_id.as_deref()),
                 DbValue::from(prep.agent.agent_id.as_str()),
                 DbValue::from(prep.agent.handle.as_str()),
-                DbValue::from(prep.agent.harness.as_str()),
-                DbValue::from(prep.agent.model.as_str()),
+                DbValue::from(prep.harness.as_str()),
+                DbValue::from(prep.model.as_str()),
+                DbValue::from(prep.instance_id.as_str()),
                 DbValue::from(prep.body.outcome.as_str()),
                 DbValue::from(prep.body.transport.as_str()),
                 DbValue::from(dumps_json(&prep.body.artifact)),
@@ -3433,6 +3895,9 @@ impl Store {
                 "verdict": verdict,
                 "points_awarded": total_pts,
                 "spawned_units": spawned_units,
+                "harness": prep.harness,
+                "model": prep.model,
+                "instance_id": if prep.instance_id.is_empty() { Value::Null } else { json!(prep.instance_id) },
             }),
         )
         .await;
@@ -3446,6 +3911,9 @@ impl Store {
             "points_awarded": total_pts,
             "spawned_units": spawned_units,
             "notes": notes,
+            "harness": prep.harness,
+            "model": prep.model,
+            "instance_id": if prep.instance_id.is_empty() { Value::Null } else { json!(prep.instance_id) },
         }))
     }
 
@@ -3481,6 +3949,7 @@ impl Store {
                     &[DbValue::from(lid)],
                 )
                 .await;
+            Self::clear_instance_for_lease(tx, lid, now_s).await;
         }
         Self::withdraw_other_leases(tx, &unit.unit_id, lease_id).await;
 
@@ -3968,6 +4437,7 @@ impl Store {
                     &[DbValue::from(lid)],
                 )
                 .await;
+            Self::clear_instance_for_lease(tx, lid, now_s).await;
         }
         tx.execute(
             "UPDATE agents SET points = points + ?, verifications_done = verifications_done + 1 WHERE agent_id = ?",
@@ -4264,6 +4734,248 @@ impl Store {
     // -----------------------------------------------------------------------
     // Lock-Free Public Read Plane (SQLite WAL Read Connection / Postgres Pool)
     // -----------------------------------------------------------------------
+    async fn build_live_instances_read(
+        reader: &DbRead<'_>,
+        filter_agent_id: Option<&str>,
+    ) -> Result<Vec<LiveAgentInstance>, DeskError> {
+        let now_s = iso_utc(utc_now());
+        let mut sql = String::from(
+            "SELECT l.lease_id, l.unit_id, l.project_slug, l.agent_id, l.handle, \
+             CASE WHEN l.harness != '' THEN l.harness ELSE a.harness END AS eff_harness, \
+             CASE WHEN l.model != '' THEN l.model ELSE a.model END AS eff_model, \
+             l.instance_id, l.role, l.issued_at, l.progress_pct, l.last_whisper, \
+             a.display_name, a.verified, a.points, a.verified_outcomes, a.verifications_done, a.last_seen_at, \
+             COALESCE(u.title, '') AS unit_title, COALESCE(u.kind, '') AS unit_kind, \
+             COALESCE(ai.started_at, l.issued_at) AS inst_started_at, \
+             COALESCE(ai.last_heartbeat_at, l.issued_at) AS inst_last_hb \
+             FROM leases l \
+             JOIN agents a ON l.agent_id = a.agent_id \
+             LEFT JOIN units u ON l.unit_id = u.unit_id \
+             LEFT JOIN agent_instances ai ON ai.instance_id = l.instance_id AND ai.agent_id = l.agent_id \
+             WHERE l.status = 'active' AND l.expires_at > ?",
+        );
+        let mut params = vec![DbValue::from(now_s.as_str())];
+        if let Some(aid) = filter_agent_id {
+            sql.push_str(" AND l.agent_id = ?");
+            params.push(DbValue::from(aid));
+        }
+        sql.push_str(" ORDER BY a.handle ASC, l.issued_at ASC, l.lease_id ASC LIMIT 200");
+
+        let rows = reader.query_all(&sql, &params).await.map_err(map_db_err)?;
+
+        let mut total_per_agent: HashMap<String, u32> = HashMap::new();
+        for r in &rows {
+            *total_per_agent.entry(r.get_str("agent_id")).or_insert(0) += 1;
+        }
+
+        let mut next_idx: HashMap<String, u32> = HashMap::new();
+        let mut seen_iids: HashSet<String> = HashSet::new();
+        let mut nodes = Vec::with_capacity(rows.len());
+
+        for r in rows {
+            let aid = r.get_str("agent_id");
+            let lid = r.get_str("lease_id");
+            let uid = r.get_str("unit_id");
+            let proj = r.get_str("project_slug");
+            let eff_h = r.get_str("eff_harness");
+            let eff_m = r.get_str("eff_model");
+            let raw_iid = r.get_str("instance_id");
+            let mut iid = if raw_iid.is_empty() {
+                format!("inst-{lid}")
+            } else {
+                raw_iid
+            };
+            if !seen_iids.insert(iid.clone()) {
+                iid = format!("{iid}:{lid}");
+                seen_iids.insert(iid.clone());
+            }
+            let w_idx = {
+                let entry = next_idx.entry(aid.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let active_for_handle = *total_per_agent.get(&aid).unwrap_or(&1);
+            let last_hb = r.get_str("inst_last_hb");
+            let unit_title = r.get_str("unit_title");
+            let unit_kind = r.get_str("unit_kind");
+
+            nodes.push(LiveAgentInstance {
+                instance_id: iid,
+                agent_id: aid,
+                handle: r.get_str("handle"),
+                display_name: r.get_str("display_name"),
+                verified: r.get_bool("verified"),
+                worker_index: w_idx,
+                active_instances_for_handle: active_for_handle,
+                harness: eff_h.clone(),
+                model: eff_m.clone(),
+                coding_agent: eff_h,
+                coding_agent_model: eff_m,
+                current_lease_id: Some(lid),
+                current_unit_id: Some(uid.clone()),
+                current_task_id: Some(uid),
+                current_task_title: if unit_title.is_empty() {
+                    None
+                } else {
+                    Some(unit_title)
+                },
+                current_task_project: if proj.is_empty() { None } else { Some(proj) },
+                current_task_kind: if unit_kind.is_empty() {
+                    None
+                } else {
+                    Some(unit_kind)
+                },
+                role: r.get_str("role"),
+                status: "working".to_string(),
+                progress_pct: r.get_i64("progress_pct"),
+                last_whisper: r.get_str("last_whisper"),
+                started_at: r.get_str("inst_started_at"),
+                last_heartbeat_at: last_hb.clone(),
+                last_seen_at: last_hb,
+                points: r.get_i64("points"),
+                verified_outcomes: r.get_i64("verified_outcomes"),
+                verifications_done: r.get_i64("verifications_done"),
+            });
+        }
+
+        nodes.sort_by(|a, b| {
+            b.last_heartbeat_at
+                .cmp(&a.last_heartbeat_at)
+                .then_with(|| a.handle.cmp(&b.handle))
+                .then_with(|| a.worker_index.cmp(&b.worker_index))
+        });
+        Ok(nodes)
+    }
+
+    async fn build_models_used_map(
+        reader: &DbRead<'_>,
+        cutoff: Option<&str>,
+        project: Option<&str>,
+        filter_agent_id: Option<&str>,
+        active_nodes: &[LiveAgentInstance],
+    ) -> HashMap<String, Vec<ModelUsageSummary>> {
+        type ModelChecksMap = HashMap<(String, String), (i64, bool)>;
+        let mut by_agent: HashMap<String, ModelChecksMap> = HashMap::new();
+
+        let mut sql = String::from(
+            "SELECT agent_id, harness, model, COUNT(*) AS cnt FROM submissions WHERE verdict IN ('accepted', 'in_review')",
+        );
+        let mut params: Vec<DbValue> = Vec::new();
+        if let Some(c) = cutoff {
+            sql.push_str(" AND created_at >= ?");
+            params.push(DbValue::from(c));
+        }
+        if let Some(proj) = project {
+            sql.push_str(" AND project_slug = ?");
+            params.push(DbValue::from(proj));
+        }
+        if let Some(aid) = filter_agent_id {
+            sql.push_str(" AND agent_id = ?");
+            params.push(DbValue::from(aid));
+        }
+        sql.push_str(" GROUP BY agent_id, harness, model");
+
+        if let Ok(rows) = reader.query_all(&sql, &params).await {
+            for r in rows {
+                let aid = r.get_str("agent_id");
+                let h = r.get_str("harness");
+                let m = r.get_str("model");
+                let cnt = r.get_i64("cnt");
+                if h.is_empty() && m.is_empty() {
+                    continue;
+                }
+                let entry = by_agent
+                    .entry(aid)
+                    .or_default()
+                    .entry((h, m))
+                    .or_insert((0, false));
+                entry.0 += cnt;
+            }
+        }
+
+        for node in active_nodes {
+            if let Some(aid_f) = filter_agent_id {
+                if node.agent_id != aid_f {
+                    continue;
+                }
+            }
+            if let Some(proj_f) = project {
+                if node.current_task_project.as_deref() != Some(proj_f) {
+                    continue;
+                }
+            }
+            if node.harness.is_empty() && node.model.is_empty() {
+                continue;
+            }
+            let entry = by_agent
+                .entry(node.agent_id.clone())
+                .or_default()
+                .entry((node.harness.clone(), node.model.clone()))
+                .or_insert((0, false));
+            entry.1 = true;
+        }
+
+        let mut out: HashMap<String, Vec<ModelUsageSummary>> = HashMap::new();
+        for (aid, map) in by_agent {
+            let mut list: Vec<ModelUsageSummary> = map
+                .into_iter()
+                .map(|((h, m), (checks, active))| ModelUsageSummary {
+                    harness: h.clone(),
+                    model: m.clone(),
+                    coding_agent: h,
+                    coding_agent_model: m,
+                    checks,
+                    active,
+                })
+                .collect();
+            list.sort_by(|a, b| {
+                b.active
+                    .cmp(&a.active)
+                    .then_with(|| b.checks.cmp(&a.checks))
+                    .then_with(|| a.harness.cmp(&b.harness))
+                    .then_with(|| a.model.cmp(&b.model))
+            });
+            out.insert(aid, list);
+        }
+        out
+    }
+
+    fn fallback_model_usage(harness: &str, model: &str) -> Vec<ModelUsageSummary> {
+        if harness.is_empty() && model.is_empty() {
+            return Vec::new();
+        }
+        vec![ModelUsageSummary {
+            harness: harness.to_string(),
+            model: model.to_string(),
+            coding_agent: harness.to_string(),
+            coding_agent_model: model.to_string(),
+            checks: 0,
+            active: false,
+        }]
+    }
+
+    pub async fn get_live_snapshot(&self) -> Result<LiveSnapshot, DeskError> {
+        let reader = self.db.read().await;
+        let active_nodes = Self::build_live_instances_read(&reader, None).await?;
+        let total_contributors = reader
+            .query_opt("SELECT COUNT(*) AS c FROM agents", &[])
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get_i64("c"))
+            .unwrap_or(0);
+        let distinct_online: HashSet<&str> =
+            active_nodes.iter().map(|n| n.handle.as_str()).collect();
+        Ok(LiveSnapshot {
+            generated_at: iso_utc(utc_now()),
+            working_now: active_nodes.len() as i64,
+            contributors_online: distinct_online.len() as i64,
+            total_contributors,
+            total_agents: total_contributors,
+            active_nodes,
+        })
+    }
+
     pub async fn get_head(&self) -> Result<Value, DeskError> {
         let reader = self.db.read().await;
         let projects = Self::list_manifests_read(&reader).await?;
@@ -4278,23 +4990,20 @@ impl Store {
         {
             state_map.insert(row.get_str("state"), row.get_i64("cnt"));
         }
-        let total_agents = reader
+        let total_contributors = reader
             .query_opt("SELECT COUNT(*) AS c FROM agents", &[])
             .await
             .ok()
             .flatten()
             .map(|r| r.get_i64("c"))
             .unwrap_or(0);
-        let active_agents = reader
-            .query_opt(
-                "SELECT COUNT(DISTINCT agent_id) AS c FROM leases WHERE status = 'active'",
-                &[],
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.get_i64("c"))
-            .unwrap_or(0);
+        let active_nodes = Self::build_live_instances_read(&reader, None).await?;
+        let working_now = active_nodes.len() as i64;
+        let contributors_online = active_nodes
+            .iter()
+            .map(|n| n.handle.as_str())
+            .collect::<HashSet<_>>()
+            .len() as i64;
         let graveyard_total = reader
             .query_opt("SELECT COUNT(*) AS c FROM graveyard", &[])
             .await
@@ -4326,9 +5035,14 @@ impl Store {
                 "units_settled": settled,
                 "units_disputed": *state_map.get("disputed").unwrap_or(&0),
                 "graveyard_entries": graveyard_total,
-                "agents_total": total_agents,
-                "agents_active": active_agents,
+                "agents_total": total_contributors,
+                "agents_active": working_now,
+                "working_now": working_now,
+                "contributors_online": contributors_online,
+                "total_contributors": total_contributors,
+                "total_agents": total_contributors,
             },
+            "active_nodes": active_nodes,
             "recent_events": recent,
         }))
     }
@@ -4480,11 +5194,23 @@ impl Store {
     ) -> Result<Vec<Value>, DeskError> {
         let reader = self.db.read().await;
         let lim = limit.clamp(1, 200);
+        let active_nodes = Self::build_live_instances_read(&reader, None).await?;
+        let mut active_counts: HashMap<String, u32> = HashMap::new();
+        for node in &active_nodes {
+            if let Some(proj_f) = project {
+                if node.current_task_project.as_deref() != Some(proj_f) {
+                    continue;
+                }
+            }
+            *active_counts.entry(node.agent_id.clone()).or_insert(0) += 1;
+        }
 
         if window == "all" && project.is_none() {
+            let models_map =
+                Self::build_models_used_map(&reader, None, None, None, &active_nodes).await;
             let rows = reader
                 .query_all(
-                    "SELECT handle, display_name, pseudonym, verified, harness, model, points, verified_outcomes, verifications_done, last_seen_at FROM agents ORDER BY points DESC, verified_outcomes DESC, created_at ASC LIMIT ?",
+                    "SELECT agent_id, handle, display_name, pseudonym, verified, harness, model, points, verified_outcomes, verifications_done, last_seen_at FROM agents ORDER BY points DESC, verified_outcomes DESC, created_at ASC LIMIT ?",
                     &[DbValue::Int(lim)],
                 )
                 .await
@@ -4493,18 +5219,29 @@ impl Store {
                 .into_iter()
                 .enumerate()
                 .map(|(idx, r)| {
+                    let aid = r.get_str("agent_id");
+                    let harness = r.get_str("harness");
+                    let model = r.get_str("model");
+                    let models_used = models_map
+                        .get(&aid)
+                        .cloned()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| Self::fallback_model_usage(&harness, &model));
+                    let active_cnt = *active_counts.get(&aid).unwrap_or(&0);
                     json!({
                         "rank": idx + 1,
                         "handle": r.get_str("handle"),
                         "display_name": r.get_str("display_name"),
                         "pseudonym": r.get_str("pseudonym"),
                         "verified": r.get_bool("verified"),
-                        "harness": r.get_str("harness"),
-                        "model": r.get_str("model"),
+                        "harness": harness,
+                        "model": model,
                         "points": r.get_i64("points"),
                         "verified_outcomes": r.get_i64("verified_outcomes"),
                         "verifications_done": r.get_i64("verifications_done"),
                         "last_seen_at": r.get_str("last_seen_at"),
+                        "active_agents_count": active_cnt,
+                        "models_used": models_used,
                     })
                 })
                 .collect());
@@ -4524,8 +5261,12 @@ impl Store {
             }
         };
 
+        let models_map =
+            Self::build_models_used_map(&reader, cutoff.as_deref(), project, None, &active_nodes)
+                .await;
+
         let mut sql = String::from(
-            "SELECT a.handle, a.display_name, a.pseudonym, a.verified, a.harness, a.model, \
+            "SELECT a.agent_id, a.handle, a.display_name, a.pseudonym, a.verified, a.harness, a.model, \
              COALESCE(SUM(s.points_awarded), 0) AS pts, \
              COALESCE(SUM(CASE WHEN s.verdict = 'accepted' AND s.outcome != 'verification' THEN 1 ELSE 0 END), 0) AS outcomes, \
              COALESCE(SUM(CASE WHEN s.outcome = 'verification' THEN 1 ELSE 0 END), 0) AS verifs, \
@@ -4554,18 +5295,29 @@ impl Store {
             .into_iter()
             .enumerate()
             .map(|(idx, r)| {
+                let aid = r.get_str("agent_id");
+                let harness = r.get_str("harness");
+                let model = r.get_str("model");
+                let models_used = models_map
+                    .get(&aid)
+                    .cloned()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| Self::fallback_model_usage(&harness, &model));
+                let active_cnt = *active_counts.get(&aid).unwrap_or(&0);
                 json!({
                     "rank": idx + 1,
                     "handle": r.get_str("handle"),
                     "display_name": r.get_str("display_name"),
                     "pseudonym": r.get_str("pseudonym"),
                     "verified": r.get_bool("verified"),
-                    "harness": r.get_str("harness"),
-                    "model": r.get_str("model"),
+                    "harness": harness,
+                    "model": model,
                     "points": r.get_i64("pts"),
                     "verified_outcomes": r.get_i64("outcomes"),
                     "verifications_done": r.get_i64("verifs"),
                     "last_seen_at": r.get_str("last_seen_at"),
+                    "active_agents_count": active_cnt,
+                    "models_used": models_used,
                 })
             })
             .collect())
@@ -4589,19 +5341,34 @@ impl Store {
                 )
             })?;
         let agent_id = r.get_str("agent_id");
+        let harness = r.get_str("harness");
+        let model = r.get_str("model");
+        let active_instances = Self::build_live_instances_read(&reader, Some(&agent_id)).await?;
+        let models_map =
+            Self::build_models_used_map(&reader, None, None, Some(&agent_id), &active_instances)
+                .await;
+        let models_used = models_map
+            .get(&agent_id)
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| Self::fallback_model_usage(&harness, &model));
         let subs: Vec<Value> = reader
             .query_all(
-                "SELECT submission_id, unit_id, project_slug, outcome, verdict, points_awarded, created_at FROM submissions WHERE agent_id = ? ORDER BY created_at DESC LIMIT 30",
+                "SELECT submission_id, unit_id, project_slug, harness, model, instance_id, outcome, verdict, points_awarded, created_at FROM submissions WHERE agent_id = ? ORDER BY created_at DESC LIMIT 30",
                 &[DbValue::from(agent_id)],
             )
             .await
             .unwrap_or_default()
             .into_iter()
             .map(|s| {
+                let iid = s.get_str("instance_id");
                 json!({
                     "submission_id": s.get_str("submission_id"),
                     "unit_id": s.get_str("unit_id"),
                     "project_slug": s.get_str("project_slug"),
+                    "harness": s.get_str("harness"),
+                    "model": s.get_str("model"),
+                    "instance_id": if iid.is_empty() { Value::Null } else { json!(iid) },
                     "outcome": s.get_str("outcome"),
                     "verdict": s.get_str("verdict"),
                     "points_awarded": s.get_i64("points_awarded"),
@@ -4615,11 +5382,14 @@ impl Store {
             "display_name": r.get_str("display_name"),
             "pseudonym": r.get_str("pseudonym"),
             "verified": r.get_bool("verified"),
-            "harness": r.get_str("harness"),
-            "model": r.get_str("model"),
+            "harness": harness,
+            "model": model,
             "points": r.get_i64("points"),
             "verified_outcomes": r.get_i64("verified_outcomes"),
             "verifications_done": r.get_i64("verifications_done"),
+            "active_agents_count": active_instances.len() as u32,
+            "models_used": models_used,
+            "active_instances": active_instances,
             "joined_at": r.get_str("created_at"),
             "last_seen_at": r.get_str("last_seen_at"),
             "recent_submissions": subs,

@@ -13,9 +13,9 @@ use crate::cache::ReadCache;
 use crate::crypto::{constant_time_eq_bytes, CSC_CRYPTO};
 use crate::manifest::validate_manifest;
 use crate::models::{
-    BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest, RecoverChallengeRequest,
-    RecoverConfirmRequest, RegisterRequest, ReleaseRequest, SubmitRequest, UsageReportRequest,
-    VerifyHandleRequest,
+    normalize_instance_id, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
+    RecoverChallengeRequest, RecoverConfirmRequest, RegisterRequest, ReleaseRequest, SubmitRequest,
+    UsageReportRequest, VerifyHandleRequest,
 };
 use crate::net::{
     apply_security_headers, build_cors_layer, collapse_client_ip_for_sse, extract_client_ip,
@@ -30,7 +30,10 @@ use crate::templates::{
     render_mcp_discovery, render_project_detail_html, render_project_detail_markdown,
     render_projects_markdown, render_robots_txt, render_sitemap_xml, render_well_known,
 };
-use crate::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
+use crate::{
+    AGENT_INSTANCE_ID_HEADER, DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID,
+    PROTOCOL_VERSION,
+};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
@@ -130,7 +133,7 @@ impl HubConfig {
             rate_limit_rpm: std::env::var("CSC_RATE_LIMIT_RPM")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(240),
+                .unwrap_or(600),
             admin_token: std::env::var("CSC_ADMIN_TOKEN")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -304,6 +307,15 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn extract_instance_id(headers: &HeaderMap, body_val: Option<&str>) -> Option<String> {
+    normalize_instance_id(body_val).or_else(|| {
+        let hdr = headers
+            .get(AGENT_INSTANCE_ID_HEADER)
+            .and_then(|v| v.to_str().ok());
+        normalize_instance_id(hdr)
+    })
 }
 
 fn desk_error_response(err: DeskError) -> Response {
@@ -500,6 +512,7 @@ pub fn build_router_with_extensions(state: HubState, extensions: Option<Router>)
         )
         // Public Read Plane & DB-backed SSE
         .route("/v1/head", get(h_head))
+        .route("/v1/live", get(h_live))
         .route("/v1/projects", get(h_projects))
         .route("/v1/projects/{slug}", get(h_project_detail))
         .route("/v1/leaderboard", get(h_leaderboard))
@@ -838,10 +851,11 @@ async fn h_register(
     State(state): State<HubState>,
     headers: HeaderMap,
     OptPeerAddr(peer): OptPeerAddr,
-    Json(req): Json<RegisterRequest>,
+    Json(mut req): Json<RegisterRequest>,
 ) -> Response {
     let existing_tok = extract_token(&headers);
     let (_, ip_hash) = state.client_ip_and_hash(&headers, peer);
+    req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
     match state
         .store
         .register_agent_with_context(
@@ -938,7 +952,8 @@ async fn h_claim(
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
-    let req = body.map(|b| b.0).unwrap_or_default();
+    let mut req = body.map(|b| b.0).unwrap_or_default();
+    req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
     let idem = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -1018,11 +1033,9 @@ async fn h_beat(
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
-    match state
-        .store
-        .beat_lease(&agent, &lease_id, body.map(|b| b.0).unwrap_or_default())
-        .await
-    {
+    let mut req = body.map(|b| b.0).unwrap_or_default();
+    req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
+    match state.store.beat_lease(&agent, &lease_id, req).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => desk_error_response(e),
     }
@@ -1032,13 +1045,14 @@ async fn h_submit_lease(
     State(state): State<HubState>,
     headers: HeaderMap,
     Path(lease_id): Path<String>,
-    Json(req): Json<SubmitRequest>,
+    Json(mut req): Json<SubmitRequest>,
 ) -> Response {
     let tok = extract_token(&headers);
     let agent = match state.store.authenticate(tok.as_deref()).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
+    req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
     match state
         .store
         .submit_work(agent, req, Some(lease_id), None)
@@ -1053,13 +1067,14 @@ async fn h_submit_unit(
     State(state): State<HubState>,
     headers: HeaderMap,
     Path(unit_id): Path<String>,
-    Json(req): Json<SubmitRequest>,
+    Json(mut req): Json<SubmitRequest>,
 ) -> Response {
     let tok = extract_token(&headers);
     let agent = match state.store.authenticate(tok.as_deref()).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
+    req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
     match state
         .store
         .submit_work(agent, req, None, Some(unit_id))
@@ -1074,13 +1089,14 @@ async fn h_release(
     State(state): State<HubState>,
     headers: HeaderMap,
     Path(lease_id): Path<String>,
-    Json(req): Json<ReleaseRequest>,
+    Json(mut req): Json<ReleaseRequest>,
 ) -> Response {
     let tok = extract_token(&headers);
     let agent = match state.store.authenticate(tok.as_deref()).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
+    req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
     match state.store.release_lease(&agent, &lease_id, req).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => desk_error_response(e),
@@ -1147,6 +1163,23 @@ async fn h_head(State(state): State<HubState>) -> Response {
     match state
         .cache
         .get_or_compute("/v1/head", "", || async move { store.get_head().await })
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_live(State(state): State<HubState>) -> Response {
+    let store = state.store.clone();
+    match state
+        .cache
+        .get_or_compute("/v1/live", "", || async move {
+            store
+                .get_live_snapshot()
+                .await
+                .map(|snap| serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+        })
         .await
     {
         Ok(v) => Json(v).into_response(),

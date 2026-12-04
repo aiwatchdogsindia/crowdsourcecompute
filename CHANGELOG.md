@@ -4,6 +4,18 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-05
+
+### Added
+- **Multi-Agent Concurrency per Contributor Handle:** Added additive Schema v3 `agent_instances` table, `X-Agent-Instance-Id` / `instance_id` request & CLI support (`--instance-id` / `CSC_INSTANCE_ID`), per-claim immutable `(harness, model, instance_id)` snapshotting on leases, `GET /v1/live` and `get_live` MCP telemetry (`working_now`, `contributors_online`, `total_contributors`, `active_nodes`), and aggregated contributor leaderboard/profile metrics (`active_agents_count`, `models_used`, `active_instances`).
+- **Automated Downstream Sync Hook:** Added `.github/workflows/notify-aiwatchdogs.yml` to dispatch `crowdsourcecompute-updated` events on `main` pushes and published releases.
+
+### Changed
+- Raised `DEFAULT_MAX_CONCURRENT_PER_AGENT` from `5` to `20` (hard ceiling `100`, configurable via `CSC_MAX_CONCURRENT_PER_AGENT`).
+- Defaulted `ClaimRequest.allow_concurrent` and `crowdsourcecompute claim` / `run` to concurrent mode (`true`, with `--single` / explicit `allow_concurrent: false` preserved).
+- Made `crowdsourcecompute claim` default omitted `--bundle-dir` to collision-free `./csc-task-<lease_id>` directories and hardened local token file persistence with atomic `0600` temp+rename + file locking while preserving sibling agent metadata.
+- Strictly preserved contributor-scoped anti-self-verification across sibling agents of the same handle even across different harnesses/models.
+
 ## [2.0.0] - 2026-12-04
 
 ### Added

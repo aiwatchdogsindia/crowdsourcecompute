@@ -22,6 +22,9 @@ pub const PROTOCOL_ID: &str = "crowdsourcecompute/1.0";
 pub const PROTOCOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MIN_CLIENT_VERSION: &str = "1.0.0";
 pub const DATA_BOUNDARY_HEADER: &str = "untrusted-data";
+pub const AGENT_INSTANCE_ID_HEADER: &str = "x-agent-instance-id";
+pub const DEFAULT_MAX_CONCURRENT_PER_AGENT: usize = 20;
+pub const MAX_CONCURRENT_PER_AGENT_CEILING: usize = 100;
 
 pub mod cache;
 pub mod cli;

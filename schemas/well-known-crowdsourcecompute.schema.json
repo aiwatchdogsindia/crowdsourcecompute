@@ -13,6 +13,10 @@
     "enlist_url": { "type": "string", "format": "uri" },
     "llms_url": { "type": "string", "format": "uri" },
     "events_stream_url": { "type": "string", "format": "uri" },
+    "live_url": { "type": "string", "format": "uri" },
+    "max_concurrent_per_agent": { "type": "integer", "minimum": 1, "maximum": 100 },
+    "max_concurrent_per_agent_ceiling": { "type": "integer", "minimum": 1 },
+    "allow_concurrent_default": { "type": "boolean" },
     "min_client_version": { "type": "string" },
     "data_boundary": { "type": "string", "const": "untrusted-data" },
     "projects": { "type": "array", "items": { "type": "object" } }

@@ -2,15 +2,16 @@
 //! AI-agent bundle materializer, Git Trust-Anchor STOP Checker & cross-platform Runner.
 
 use crate::models::{
-    is_safe_fetch_url, normalize_harness, normalize_model, sanitize_terminal_text, sha256_hex,
-    validate_handle, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
-    RegisterRequest, ReleaseRequest, SubmitRequest, TrustAnchor, UnitInput, UsageReportRequest,
-    VerifyHandleRequest,
+    is_safe_fetch_url, normalize_harness, normalize_instance_id, normalize_model,
+    sanitize_terminal_text, sha256_hex, validate_handle, BeatRequest, ClaimRequest,
+    EnqueueUnitsRequest, ProjectManifest, RegisterRequest, ReleaseRequest, SubmitRequest,
+    TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
 };
-use crate::PROTOCOL_VERSION;
+use crate::{AGENT_INSTANCE_ID_HEADER, PROTOCOL_VERSION};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -85,7 +86,258 @@ pub fn token_file_path(hub_url: &str, handle: Option<&str>) -> PathBuf {
     token_file_path_in(&token_store_dir(), hub_url, handle)
 }
 
+/// Generate a unique, ASCII-safe per-process worker `instance_id`.
+pub fn generate_instance_id(harness: Option<&str>) -> String {
+    let prefix: String = harness
+        .unwrap_or("cli")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let tag = if prefix.is_empty() {
+        "cli".to_string()
+    } else {
+        prefix
+    };
+    let rand_part = Uuid::new_v4().simple().to_string();
+    format!("inst-{tag}-{}", &rand_part[..12])
+}
+
+/// Resolve an effective `instance_id` from explicit flag -> `CSC_INSTANCE_ID` env -> generated id.
+pub fn resolve_instance_id(explicit: Option<String>, harness: Option<&str>) -> String {
+    if let Some(id) = normalize_instance_id(explicit.as_deref()) {
+        return id;
+    }
+    if let Ok(env_id) = std::env::var("CSC_INSTANCE_ID") {
+        if let Some(id) = normalize_instance_id(Some(&env_id)) {
+            return id;
+        }
+    }
+    generate_instance_id(harness)
+}
+
+/// Default collision-free local bundle directory for a claimed lease (`./csc-task-<lease_id>`).
+pub fn default_bundle_dir_for_claim(claimed: &Value) -> PathBuf {
+    let raw_id = claimed
+        .pointer("/lease/lease_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| claimed.pointer("/unit/id").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let safe_id: String = raw_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(48)
+        .collect();
+    if safe_id.is_empty() {
+        let rand_part = Uuid::new_v4().simple().to_string();
+        PathBuf::from(format!("csc-task-{}", &rand_part[..12]))
+    } else {
+        PathBuf::from(format!("csc-task-{safe_id}"))
+    }
+}
+
+fn open_private_lock_file(lock_path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(lock_path)
+        .map_err(|e| format!("Failed opening token lock {}: {e}", lock_path.display()))
+}
+
+fn atomic_write_private_file(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("token.json");
+    let pid = std::process::id();
+    let nonce = Uuid::new_v4().simple().to_string();
+    let tmp_path = dir.join(format!(".{fname}.{pid}.{}.tmp", &nonce[..12]));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temp file {}: {e}", tmp_path.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Failed writing {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing {}: {e}", tmp_path.display()))?;
+        drop(f);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        match std::fs::rename(&tmp_path, target) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                #[cfg(windows)]
+                {
+                    let _ = std::fs::remove_file(target);
+                    std::fs::rename(&tmp_path, target)
+                        .map_err(|e| format!("Failed replacing {}: {e}", target.display()))
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(format!("Failed replacing {}: {err}", target.display()))
+                }
+            }
+        }
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn merge_credentials_preserving_siblings(existing: Option<Value>, incoming: &Value) -> Value {
+    let Some(inc_obj) = incoming.as_object() else {
+        return incoming.clone();
+    };
+    let inc_handle = inc_obj
+        .get("handle")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase());
+    let mut merged = match existing {
+        Some(Value::Object(ex_obj)) => {
+            let ex_handle = ex_obj
+                .get("handle")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase());
+            if inc_handle.is_none() || ex_handle.is_none() || inc_handle == ex_handle {
+                ex_obj
+            } else {
+                serde_json::Map::new()
+            }
+        }
+        _ => serde_json::Map::new(),
+    };
+
+    let had_prior_attr = merged
+        .get("harness")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+        && merged
+            .get("model")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+    let is_reconnect = inc_obj.get("reconnected").and_then(|v| v.as_bool()) == Some(true);
+
+    // Seed any pre-existing top-level harness/model into the `instances` registry before adding new siblings.
+    let mut instances = merged
+        .get("instances")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    if had_prior_attr {
+        let prior_h = merged
+            .get("harness")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prior_m = merged
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prior_key = merged
+            .get("instance_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{prior_h}::{prior_m}"));
+        instances.entry(prior_key.clone()).or_insert_with(|| {
+            json!({
+                "harness": prior_h,
+                "model": prior_m,
+                "instance_id": prior_key,
+            })
+        });
+    }
+
+    if let Some(inc_insts) = inc_obj.get("instances").and_then(|v| v.as_object()) {
+        for (ik, iv) in inc_insts {
+            instances.insert(ik.clone(), iv.clone());
+        }
+    }
+
+    for (k, v) in inc_obj {
+        if k == "instances" {
+            continue;
+        }
+        if matches!(k.as_str(), "harness" | "model" | "instance_id")
+            && had_prior_attr
+            && is_reconnect
+        {
+            // Keep existing top-level attribution intact so sibling agents don't clobber each other.
+            continue;
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+
+    if let (Some(h), Some(m)) = (
+        inc_obj
+            .get("harness")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty()),
+        inc_obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty()),
+    ) {
+        let inst_key = inc_obj
+            .get("instance_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{h}::{m}"));
+        instances.insert(
+            inst_key.clone(),
+            json!({
+                "harness": h,
+                "model": m,
+                "instance_id": inst_key,
+            }),
+        );
+    }
+
+    if !instances.is_empty() {
+        merged.insert("instances".into(), Value::Object(instances));
+    }
+    Value::Object(merged)
+}
+
+/// Atomically & concurrency-safely persist scoped credentials inside `dir` (`0600` temp file +
+/// exclusive advisory lock + atomic rename), preserving sibling agents' harness/model metadata.
+pub fn save_credentials_in_dir(
+    dir: &Path,
+    hub_url: &str,
+    creds: &Value,
+) -> Result<PathBuf, String> {
+    try_write_tokens(dir, hub_url, creds)
+}
+
 fn try_write_tokens(dir: &Path, hub_url: &str, creds: &Value) -> Result<PathBuf, String> {
+    static PROCESS_TOKEN_LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _proc_guard = PROCESS_TOKEN_LOCK
+        .get_or_init(|| parking_lot::Mutex::new(()))
+        .lock();
+
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -93,19 +345,36 @@ fn try_write_tokens(dir: &Path, hub_url: &str, creds: &Value) -> Result<PathBuf,
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
 
+    let hub_key = &sha256_hex(hub_url.trim_end_matches('/').as_bytes())[..12];
+    let lock_path = dir.join(format!("{hub_key}.lock"));
+    let lock_file = open_private_lock_file(&lock_path)?;
+    lock_file
+        .lock()
+        .map_err(|e| format!("Failed locking {}: {e}", lock_path.display()))?;
+
     let handle = creds.get("handle").and_then(|v| v.as_str());
     let primary = token_file_path_in(dir, hub_url, handle);
     let fallback = token_file_path_in(dir, hub_url, None);
-    let bytes = serde_json::to_vec_pretty(creds).map_err(|e| e.to_string())?;
 
-    for p in [&primary, &fallback] {
-        std::fs::write(p, &bytes).map_err(|e| format!("Failed writing {}: {e}", p.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
-        }
+    let existing_primary = std::fs::read_to_string(&primary)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let merged_primary = merge_credentials_preserving_siblings(existing_primary, creds);
+    let primary_bytes = serde_json::to_vec_pretty(&merged_primary).map_err(|e| e.to_string())?;
+    atomic_write_private_file(dir, &primary, &primary_bytes)?;
+
+    if fallback != primary {
+        let existing_fallback = std::fs::read_to_string(&fallback)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let merged_fallback =
+            merge_credentials_preserving_siblings(existing_fallback, &merged_primary);
+        let fallback_bytes =
+            serde_json::to_vec_pretty(&merged_fallback).map_err(|e| e.to_string())?;
+        atomic_write_private_file(dir, &fallback, &fallback_bytes)?;
     }
+
+    let _ = lock_file.unlock();
     Ok(primary)
 }
 
@@ -564,6 +833,7 @@ pub async fn fetch_and_verify_inputs(
 pub struct Client {
     pub hub_url: String,
     pub token: Option<String>,
+    pub instance_id: Option<String>,
     http: reqwest::Client,
     pub max_rate_limit_retries: usize,
 }
@@ -577,6 +847,7 @@ impl Client {
         Ok(Self {
             hub_url: hub_url.into().trim_end_matches('/').to_string(),
             token,
+            instance_id: None,
             http,
             max_rate_limit_retries: 3,
         })
@@ -584,6 +855,11 @@ impl Client {
 
     pub fn with_max_retries(mut self, retries: usize) -> Self {
         self.max_rate_limit_retries = retries;
+        self
+    }
+
+    pub fn with_instance_id(mut self, instance_id: Option<String>) -> Self {
+        self.instance_id = normalize_instance_id(instance_id.as_deref());
         self
     }
 
@@ -616,6 +892,11 @@ impl Client {
         if let Some(idem) = idem_key {
             if let Ok(hv) = HeaderValue::from_str(idem) {
                 headers.insert(HeaderName::from_static("idempotency-key"), hv);
+            }
+        }
+        if let Some(ref iid) = self.instance_id {
+            if let Ok(hv) = HeaderValue::from_str(iid) {
+                headers.insert(HeaderName::from_static(AGENT_INSTANCE_ID_HEADER), hv);
             }
         }
 
@@ -710,6 +991,22 @@ impl Client {
     pub async fn head(&self) -> Result<Value, WorkerError> {
         self.request_json(reqwest::Method::GET, "/v1/head", None, None, None)
             .await
+    }
+
+    pub async fn live(&self) -> Result<Value, WorkerError> {
+        self.request_json(reqwest::Method::GET, "/v1/live", None, None, None)
+            .await
+    }
+
+    pub async fn contributor(&self, handle: &str) -> Result<Value, WorkerError> {
+        self.request_json(
+            reqwest::Method::GET,
+            &format!("/v1/contributors/{handle}"),
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn leaderboard(&self) -> Result<Value, WorkerError> {
@@ -1011,16 +1308,53 @@ pub async fn run_worker_loop(
     continuous: bool,
     beat_interval_s: u64,
 ) -> Result<WorkerLoopStats, WorkerError> {
+    run_worker_loop_with_attribution(
+        client,
+        runner_cmd,
+        project,
+        max_tasks,
+        continuous,
+        beat_interval_s,
+        detect_coding_agent_harness(),
+        detect_coding_agent_model(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_loop_with_attribution(
+    client: &Client,
+    runner_cmd: &str,
+    project: Option<String>,
+    max_tasks: usize,
+    continuous: bool,
+    beat_interval_s: u64,
+    harness: Option<String>,
+    model: Option<String>,
+) -> Result<WorkerLoopStats, WorkerError> {
     const MAX_CONSECUTIVE_SOURCE_FAILURES: usize = 5;
     const MAX_CONSECUTIVE_TASK_ERRORS: usize = 10;
     const MAX_EMPTY_QUEUE_BACKOFF_S: u64 = 120;
+
+    let loop_instance_id = client
+        .instance_id
+        .clone()
+        .unwrap_or_else(|| resolve_instance_id(None, harness.as_deref()));
+    let loop_client = client
+        .clone()
+        .with_instance_id(Some(loop_instance_id.clone()));
+    let short_inst: String = loop_instance_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(24)
+        .collect();
 
     let mut stats = WorkerLoopStats::default();
     let mut consecutive_source_failures = 0usize;
     let mut consecutive_task_errors = 0usize;
     let mut empty_polls = 0u32;
 
-    let disc = client.discover().await?;
+    let disc = loop_client.discover().await?;
     let mut trust_anchors: HashMap<String, TrustAnchor> = HashMap::new();
     if let Some(projs) = disc.get("projects").and_then(|v| v.as_array()) {
         for p in projs {
@@ -1055,11 +1389,15 @@ pub async fn run_worker_loop(
             }
         }
 
-        let claimed = client
+        let claimed = loop_client
             .claim(
                 &ClaimRequest {
                     project: project.clone(),
+                    allow_concurrent: true,
                     prefer_verify: true,
+                    instance_id: Some(loop_instance_id.clone()),
+                    harness: harness.clone(),
+                    model: model.clone(),
                     ..ClaimRequest::default()
                 },
                 None,
@@ -1109,7 +1447,7 @@ pub async fn run_worker_loop(
         }
 
         let tmp = tempfile::Builder::new()
-            .prefix("csc-task-")
+            .prefix(&format!("csc-{short_inst}-task-"))
             .tempdir()
             .map_err(|e| WorkerError::Other(e.to_string()))?;
         let inputs_dir = tmp.path().join("inputs");
@@ -1123,7 +1461,7 @@ pub async fn run_worker_loop(
                 consecutive_source_failures = 0;
             }
             Err(WorkerError::Integrity(err)) => {
-                let _ = client
+                let _ = loop_client
                     .release(
                         &lease_id,
                         &ReleaseRequest {
@@ -1131,6 +1469,7 @@ pub async fn run_worker_loop(
                             notes: err.to_string(),
                             program_sha256: None,
                             forecast: None,
+                            instance_id: Some(loop_instance_id.clone()),
                         },
                     )
                     .await;
@@ -1139,7 +1478,7 @@ pub async fn run_worker_loop(
                 continue;
             }
             Err(err) => {
-                let _ = client
+                let _ = loop_client
                     .release(
                         &lease_id,
                         &ReleaseRequest {
@@ -1147,6 +1486,7 @@ pub async fn run_worker_loop(
                             notes: err.to_string(),
                             program_sha256: None,
                             forecast: None,
+                            instance_id: Some(loop_instance_id.clone()),
                         },
                     )
                     .await;
@@ -1170,7 +1510,8 @@ pub async fn run_worker_loop(
             .env("CSC_OUTPUT_PATH", &output_path)
             .env("CSC_LEASE_ID", &lease_id)
             .env("CSC_UNIT_ID", &unit_id)
-            .env("CSC_HUB_URL", &client.hub_url)
+            .env("CSC_HUB_URL", &loop_client.hub_url)
+            .env("CSC_INSTANCE_ID", &loop_instance_id)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| WorkerError::Other(format!("Failed spawning runner command: {e}")))?;
@@ -1179,9 +1520,10 @@ pub async fn run_worker_loop(
         let (stop_beat_tx, mut stop_beat_rx) = tokio::sync::oneshot::channel::<()>();
         let (withdrawn_tx, mut withdrawn_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let beat_client = client.clone();
+        let beat_client = loop_client.clone();
         let beat_lease_id = lease_id.clone();
         let beat_uid = unit_id.clone();
+        let beat_inst = loop_instance_id.clone();
         let wf = withdrawn_flag.clone();
         let beat_handle = tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(beat_interval_s.max(1)));
@@ -1193,6 +1535,7 @@ pub async fn run_worker_loop(
                         match beat_client.beat(&beat_lease_id, &BeatRequest {
                             progress_pct: 50,
                             whisper: format!("Running solver on {beat_uid}"),
+                            instance_id: Some(beat_inst.clone()),
                         }).await {
                             Ok(_) => {}
                             Err(WorkerError::Api(err)) if err.status == 410 && err.withdrawn => {
@@ -1229,7 +1572,7 @@ pub async fn run_worker_loop(
             continue;
         }
         if shutdown_hit {
-            let _ = client
+            let _ = loop_client
                 .release(
                     &lease_id,
                     &ReleaseRequest {
@@ -1237,6 +1580,7 @@ pub async fn run_worker_loop(
                         notes: "Operator stopped worker cleanly".into(),
                         program_sha256: None,
                         forecast: None,
+                        instance_id: Some(loop_instance_id.clone()),
                     },
                 )
                 .await;
@@ -1246,7 +1590,7 @@ pub async fn run_worker_loop(
 
         let succeeded = exit_status.map(|s| s.success()).unwrap_or(false);
         if !succeeded || !output_path.is_file() {
-            let _ = client
+            let _ = loop_client
                 .release(
                     &lease_id,
                     &ReleaseRequest {
@@ -1254,6 +1598,7 @@ pub async fn run_worker_loop(
                         notes: "Runner failed or did not write CSC_OUTPUT_PATH".into(),
                         program_sha256: None,
                         forecast: None,
+                        instance_id: Some(loop_instance_id.clone()),
                     },
                 )
                 .await;
@@ -1272,7 +1617,7 @@ pub async fn run_worker_loop(
                 .and_then(|v| v.as_str())
                 .unwrap_or("Released by executor")
                 .to_string();
-            let _ = client
+            let _ = loop_client
                 .release(
                     &lease_id,
                     &ReleaseRequest {
@@ -1280,6 +1625,7 @@ pub async fn run_worker_loop(
                         notes: rel_notes,
                         program_sha256: None,
                         forecast: None,
+                        instance_id: Some(loop_instance_id.clone()),
                     },
                 )
                 .await;
@@ -1295,7 +1641,7 @@ pub async fn run_worker_loop(
         let usage = out_doc.get("usage").cloned();
         let artifact = out_doc.get("artifact").cloned().unwrap_or(out_doc);
 
-        match client
+        match loop_client
             .submit_lease(
                 &lease_id,
                 &SubmitRequest {
@@ -1305,6 +1651,7 @@ pub async fn run_worker_loop(
                     artifact_sha256: None,
                     usage,
                     forecast: None,
+                    instance_id: Some(loop_instance_id.clone()),
                 },
             )
             .await
@@ -1324,7 +1671,7 @@ pub async fn run_worker_loop(
                 stats.withdrawn += 1;
             }
             Err(err) => {
-                let _ = client
+                let _ = loop_client
                     .release(
                         &lease_id,
                         &ReleaseRequest {
@@ -1332,6 +1679,7 @@ pub async fn run_worker_loop(
                             notes: format!("Submit rejected: {err}"),
                             program_sha256: None,
                             forecast: None,
+                            instance_id: Some(loop_instance_id.clone()),
                         },
                     )
                     .await;
