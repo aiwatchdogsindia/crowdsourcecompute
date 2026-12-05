@@ -9,8 +9,8 @@
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::Value;
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
-use sqlx::{Column, Row, TypeInfo};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgValueFormat};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -28,6 +28,17 @@ pub struct DbPolicy {
     pub app_dir_name: &'static str,
     pub default_db_filename: &'static str,
     pub temp_dir_prefix: &'static str,
+}
+
+fn vercel_env_is_truthy() -> bool {
+    matches!(
+        std::env::var("VERCEL")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 impl DbPolicy {
@@ -80,14 +91,7 @@ impl DbPolicy {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let vercel = matches!(
-            std::env::var("VERCEL")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "yes" | "on"
-        );
+        let vercel = vercel_env_is_truthy();
         vercel
             || matches!(env_val.as_str(), "prod" | "production")
             || vercel_env == "production"
@@ -102,10 +106,7 @@ impl DbPolicy {
         if self.env_truthy("REQUIRE_POSTGRES") {
             return true;
         }
-        !std::env::var("VERCEL")
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
+        vercel_env_is_truthy()
     }
 
     pub fn is_read_only_deployment(&self) -> bool {
@@ -151,10 +152,7 @@ impl DbPolicy {
         explicit: Option<&Path>,
         create_dir: bool,
     ) -> Result<PathBuf, DbError> {
-        let vercel_set = !std::env::var("VERCEL")
-            .unwrap_or_default()
-            .trim()
-            .is_empty();
+        let vercel_set = vercel_env_is_truthy();
         let resolved = if let Some(p) = explicit {
             p.to_path_buf()
         } else if let Ok(env_p) = std::env::var(self.var_name("DB_PATH")) {
@@ -645,11 +643,14 @@ fn insert_or_ignore_re() -> &'static Regex {
 }
 
 fn ddl_real_re() -> &'static Regex {
-    DDL_REAL_RE.get_or_init(|| Regex::new(r"(?i)^\s*(?:CREATE|ALTER)\s+TABLE\b").expect("regex"))
+    DDL_REAL_RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:CREATE\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?|ALTER\s+)TABLE\b")
+            .expect("regex")
+    })
 }
 
 fn real_type_re() -> &'static Regex {
-    REAL_TYPE_RE.get_or_init(|| Regex::new(r"\bREAL\b").expect("regex"))
+    REAL_TYPE_RE.get_or_init(|| Regex::new(r"(?i)\bREAL\b").expect("regex"))
 }
 
 fn on_conflict_kw_re() -> &'static Regex {
@@ -1656,6 +1657,259 @@ fn is_jsonb_question_operator(sql: &str, q_pos: usize, prev_token_is_expr: bool)
     false
 }
 
+fn rewrite_ddl_outside_quotes_and_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut code_start = 0usize;
+    let n = sql.len();
+    let mut i = 0usize;
+
+    let flush_code = |out: &mut String, span: &str| {
+        if span.is_empty() {
+            return;
+        }
+        let step1 = autoinc_re().replace_all(span, "BIGSERIAL PRIMARY KEY");
+        let step2 = real_type_re().replace_all(&step1, "DOUBLE PRECISION");
+        out.push_str(&step2);
+    };
+
+    while i < n {
+        let rest = &sql[i..];
+        let ch = rest.chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
+        let nxt = rest[ch_len..].chars().next();
+
+        if ch == '-' && nxt == Some('-') {
+            flush_code(&mut out, &sql[code_start..i]);
+            let end = match rest[2..].find('\n') {
+                Some(off) => i + 2 + off + 1,
+                None => n,
+            };
+            out.push_str(&sql[i..end]);
+            i = end;
+            code_start = i;
+            continue;
+        }
+        if ch == '/' && nxt == Some('*') {
+            flush_code(&mut out, &sql[code_start..i]);
+            let end = match rest[2..].find("*/") {
+                Some(off) => i + 2 + off + 2,
+                None => n,
+            };
+            out.push_str(&sql[i..end]);
+            i = end;
+            code_start = i;
+            continue;
+        }
+        if matches!(ch, 'E' | 'e') && nxt == Some('\'') {
+            let prev_ident = i > 0
+                && sql[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '$');
+            if !prev_ident {
+                flush_code(&mut out, &sql[code_start..i]);
+                let start = i;
+                i += 2;
+                while i < n {
+                    let c = sql[i..].chars().next().unwrap_or('\0');
+                    let cl = c.len_utf8();
+                    let nc = sql[i + cl..].chars().next();
+                    if c == '\\' {
+                        i += cl + nc.map(char::len_utf8).unwrap_or(0);
+                        continue;
+                    }
+                    if c == '\'' && nc == Some('\'') {
+                        i += 2;
+                        continue;
+                    }
+                    if c == '\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += cl;
+                }
+                out.push_str(&sql[start..i]);
+                code_start = i;
+                continue;
+            }
+        }
+        if ch == '\'' {
+            flush_code(&mut out, &sql[code_start..i]);
+            let start = i;
+            i += 1;
+            while i < n {
+                let c = sql[i..].chars().next().unwrap_or('\0');
+                let cl = c.len_utf8();
+                let nc = sql[i + cl..].chars().next();
+                if c == '\'' && nc == Some('\'') {
+                    i += 2;
+                    continue;
+                }
+                if c == '\'' {
+                    i += 1;
+                    break;
+                }
+                i += cl;
+            }
+            out.push_str(&sql[start..i]);
+            code_start = i;
+            continue;
+        }
+        if ch == '"' {
+            flush_code(&mut out, &sql[code_start..i]);
+            let start = i;
+            i += 1;
+            while i < n {
+                let c = sql[i..].chars().next().unwrap_or('\0');
+                let cl = c.len_utf8();
+                let nc = sql[i + cl..].chars().next();
+                if c == '"' && nc == Some('"') {
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    i += 1;
+                    break;
+                }
+                i += cl;
+            }
+            out.push_str(&sql[start..i]);
+            code_start = i;
+            continue;
+        }
+        if ch == '$' {
+            if let Some(m) = dollar_tag_re().find(rest) {
+                flush_code(&mut out, &sql[code_start..i]);
+                let tag = m.as_str();
+                let end = match rest[tag.len()..].find(tag) {
+                    Some(end_off) => i + tag.len() + end_off + tag.len(),
+                    None => n,
+                };
+                out.push_str(&sql[i..end]);
+                i = end;
+                code_start = i;
+                continue;
+            }
+        }
+        i += ch_len;
+    }
+
+    flush_code(&mut out, &sql[code_start..]);
+    out
+}
+
+fn ends_with_unterminated_line_comment(sql: &str) -> bool {
+    let n = sql.len();
+    let mut i = 0usize;
+    let mut ended_in_line_comment = false;
+
+    while i < n {
+        let rest = &sql[i..];
+        let ch = rest.chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
+        let nxt = rest[ch_len..].chars().next();
+
+        if ch == '-' && nxt == Some('-') {
+            match rest[2..].find('\n') {
+                Some(off) => {
+                    i += 2 + off + 1;
+                    ended_in_line_comment = false;
+                }
+                None => {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && nxt == Some('*') {
+            match rest[2..].find("*/") {
+                Some(off) => i += 2 + off + 2,
+                None => return false,
+            }
+            continue;
+        }
+        if matches!(ch, 'E' | 'e') && nxt == Some('\'') {
+            let prev_ident = i > 0
+                && sql[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '$');
+            if !prev_ident {
+                i += 2;
+                while i < n {
+                    let c = sql[i..].chars().next().unwrap_or('\0');
+                    let cl = c.len_utf8();
+                    let nc = sql[i + cl..].chars().next();
+                    if c == '\\' {
+                        i += cl + nc.map(char::len_utf8).unwrap_or(0);
+                        continue;
+                    }
+                    if c == '\'' && nc == Some('\'') {
+                        i += 2;
+                        continue;
+                    }
+                    if c == '\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += cl;
+                }
+                continue;
+            }
+        }
+        if ch == '\'' {
+            i += 1;
+            while i < n {
+                let c = sql[i..].chars().next().unwrap_or('\0');
+                let cl = c.len_utf8();
+                let nc = sql[i + cl..].chars().next();
+                if c == '\'' && nc == Some('\'') {
+                    i += 2;
+                    continue;
+                }
+                if c == '\'' {
+                    i += 1;
+                    break;
+                }
+                i += cl;
+            }
+            continue;
+        }
+        if ch == '"' {
+            i += 1;
+            while i < n {
+                let c = sql[i..].chars().next().unwrap_or('\0');
+                let cl = c.len_utf8();
+                let nc = sql[i + cl..].chars().next();
+                if c == '"' && nc == Some('"') {
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    i += 1;
+                    break;
+                }
+                i += cl;
+            }
+            continue;
+        }
+        if ch == '$' {
+            if let Some(m) = dollar_tag_re().find(rest) {
+                let tag = m.as_str();
+                match rest[tag.len()..].find(tag) {
+                    Some(end_off) => i += tag.len() + end_off + tag.len(),
+                    None => i = n,
+                }
+                continue;
+            }
+        }
+        ended_in_line_comment = false;
+        i += ch_len;
+    }
+
+    ended_in_line_comment
+}
+
 /// Translate SQLite-style SQL (`?` placeholders, `AUTOINCREMENT`, `REAL` DDL, `INSERT OR IGNORE`)
 /// into PostgreSQL-compatible SQL (`$1, $2, ...`, `BIGSERIAL`, `DOUBLE PRECISION`, `ON CONFLICT DO NOTHING`)
 /// while preserving string literals, comments, `E'...'`, `$$...$$`, and JSONB `?`/`??`/`?|`/`?&` operators.
@@ -1674,16 +1928,11 @@ pub fn translate_sql_for_postgres(sql: &str) -> Option<String> {
 
     let mut body = body_slice.to_string();
     if ddl_real_re().is_match(&body) {
-        body = autoinc_re()
-            .replace_all(&body, "BIGSERIAL PRIMARY KEY")
-            .into_owned();
-        body = real_type_re()
-            .replace_all(&body, "DOUBLE PRECISION")
-            .into_owned();
+        body = rewrite_ddl_outside_quotes_and_comments(&body);
     }
 
     if insert_or_ignore_re().is_match(&body) {
-        let has_semi = body.ends_with(';');
+        let has_semi = body.ends_with(';') && !ends_with_unterminated_line_comment(&body);
         let mut core = if has_semi {
             body[..body.len() - 1].trim_end().to_string()
         } else {
@@ -1696,9 +1945,19 @@ pub fn translate_sql_for_postgres(sql: &str) -> Option<String> {
             if let Some(ret_idx) = find_top_level_sql_keyword(&core, returning_kw_re(), true) {
                 let before_ret = core[..ret_idx].trim_end();
                 let ret_clause = &core[ret_idx..];
-                core = format!("{before_ret} ON CONFLICT DO NOTHING {ret_clause}");
+                let sep = if ends_with_unterminated_line_comment(before_ret) {
+                    "\n"
+                } else {
+                    " "
+                };
+                core = format!("{before_ret}{sep}ON CONFLICT DO NOTHING {ret_clause}");
             } else {
-                core = format!("{core} ON CONFLICT DO NOTHING");
+                let sep = if ends_with_unterminated_line_comment(&core) {
+                    "\n"
+                } else {
+                    " "
+                };
+                core = format!("{core}{sep}ON CONFLICT DO NOTHING");
             }
         }
         body = if has_semi { format!("{core};") } else { core };
@@ -1840,7 +2099,12 @@ pub fn translate_sql_for_postgres(sql: &str) -> Option<String> {
             }
         }
         if ch == '?' {
-            if matches!(nxt, Some('|') | Some('&') | Some('?')) {
+            let nxt2 = nxt.and_then(|c| rest[ch_len + c.len_utf8()..].chars().next());
+            let is_multi_char_jsonb_op = prev_token_is_expr
+                && ((nxt == Some('|') && nxt2 != Some('|'))
+                    || (nxt == Some('&') && nxt2 != Some('&'))
+                    || nxt == Some('?'));
+            if is_multi_char_jsonb_op {
                 out.push('?');
                 if let Some(nc) = nxt {
                     out.push(nc);
@@ -1990,6 +2254,131 @@ fn sqlite_execute_on_conn(
     Ok(count as u64)
 }
 
+/// Parse a PostgreSQL `NUMERIC` textual representation into a [`DbValue`].
+pub fn decode_pg_numeric_text(text: &str) -> DbValue {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("nan")
+        || trimmed.eq_ignore_ascii_case("infinity")
+        || trimmed.eq_ignore_ascii_case("-infinity")
+        || trimmed.eq_ignore_ascii_case("+infinity")
+    {
+        return DbValue::Null;
+    }
+    if let Some((int_part, frac_part)) = trimmed.split_once('.') {
+        if frac_part.chars().all(|c| c == '0') {
+            if let Ok(i) = int_part.parse::<i64>() {
+                return DbValue::Int(i);
+            }
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                return DbValue::Float(f);
+            }
+        }
+        return DbValue::Text(trimmed.to_string());
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        DbValue::Int(i)
+    } else if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() {
+            DbValue::Float(f)
+        } else {
+            DbValue::Text(trimmed.to_string())
+        }
+    } else {
+        DbValue::Text(trimmed.to_string())
+    }
+}
+
+/// Decode PostgreSQL's binary wire format (`numeric_send`) for OID 1700 (`NUMERIC`) into a [`DbValue`].
+pub fn decode_pg_numeric_binary(bytes: &[u8]) -> DbValue {
+    if bytes.len() < 8 {
+        return DbValue::Null;
+    }
+    let ndigits = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]) as i32;
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let dscale = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
+    if bytes.len() != 8 + ndigits * 2 {
+        return DbValue::Null;
+    }
+    let negative = match sign {
+        0x0000 => false,
+        0x4000 => true,
+        // NaN (0xC000), +Infinity (0xD000), -Infinity (0xF000), or unknown
+        _ => return DbValue::Null,
+    };
+    if ndigits == 0 {
+        return if dscale == 0 {
+            DbValue::Int(0)
+        } else {
+            DbValue::Float(0.0)
+        };
+    }
+    let mut digits = Vec::with_capacity(ndigits);
+    for idx in 0..ndigits {
+        let d = u16::from_be_bytes([bytes[8 + idx * 2], bytes[9 + idx * 2]]);
+        if d >= 10_000 {
+            return DbValue::Null;
+        }
+        digits.push(d);
+    }
+
+    // Reject pathological weights that would allocate huge strings.
+    if !(-1000..=1000).contains(&weight) {
+        return DbValue::Null;
+    }
+
+    let mut decimal = String::new();
+    if negative {
+        decimal.push('-');
+    }
+
+    if weight < 0 {
+        decimal.push('0');
+    } else {
+        for idx in 0..=(weight as usize) {
+            let d = digits.get(idx).copied().unwrap_or(0);
+            if idx == 0 {
+                decimal.push_str(&d.to_string());
+            } else {
+                decimal.push_str(&format!("{d:04}"));
+            }
+        }
+    }
+
+    let frac_start = if weight >= 0 {
+        (weight + 1) as usize
+    } else {
+        0
+    };
+    let mut frac = String::new();
+    if weight < -1 {
+        let zero_groups = ((-weight) - 1) as usize;
+        for _ in 0..zero_groups {
+            frac.push_str("0000");
+        }
+    }
+    for &d in digits.iter().skip(frac_start) {
+        frac.push_str(&format!("{d:04}"));
+    }
+    if dscale > 0 && frac.len() > dscale {
+        frac.truncate(dscale);
+    }
+    let trimmed_frac = frac.trim_end_matches('0');
+    if !trimmed_frac.is_empty() {
+        decimal.push('.');
+        decimal.push_str(trimmed_frac);
+    } else if dscale > 0 {
+        // Keep exact integer representation if no fractional part remains, matching SUM(BIGINT)
+        // and AVG() callers via get_i64/get_f64.
+        decimal.push_str(".0");
+    }
+
+    decode_pg_numeric_text(&decimal)
+}
+
 fn pg_row_to_db_row(row: &PgRow) -> DbRow {
     let cols = row.columns();
     let mut map = HashMap::with_capacity(cols.len());
@@ -2033,6 +2422,21 @@ fn pg_row_to_db_row(row: &PgRow) -> DbRow {
                 .flatten()
                 .map(DbValue::Float)
                 .unwrap_or(DbValue::Null),
+            "NUMERIC" => match row.try_get_raw(idx) {
+                Ok(raw) if !raw.is_null() => match raw.format() {
+                    PgValueFormat::Text => raw
+                        .as_str()
+                        .ok()
+                        .map(decode_pg_numeric_text)
+                        .unwrap_or(DbValue::Null),
+                    PgValueFormat::Binary => raw
+                        .as_bytes()
+                        .ok()
+                        .map(decode_pg_numeric_binary)
+                        .unwrap_or(DbValue::Null),
+                },
+                _ => DbValue::Null,
+            },
             _ => {
                 if let Ok(Some(s)) = row.try_get::<Option<String>, _>(idx) {
                     DbValue::Text(s)
@@ -2079,6 +2483,7 @@ pub struct DbTx<'a> {
     write_gen: Arc<AtomicU64>,
     bump_generation: bool,
     is_postgres: bool,
+    on_commit: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 enum DbTxInner<'a> {
@@ -2114,6 +2519,33 @@ impl<'a> DbTx<'a> {
 
     pub fn mark_mutated(&mut self) {
         self.bump_generation = true;
+    }
+
+    /// Register a callback to run strictly after `commit()` succeeds.
+    /// Dropped without executing if the transaction rolls back or fails to commit.
+    pub fn after_commit<F: FnOnce() + Send + 'static>(&mut self, hook: F) {
+        self.on_commit.push(Box::new(hook));
+    }
+
+    /// Acquire a transaction-scoped advisory lock on PostgreSQL (no-op on SQLite, where
+    /// `BEGIN IMMEDIATE` already serializes writers).
+    pub async fn pg_advisory_xact_lock(&mut self, scope: &str, key: &str) -> Result<(), DbError> {
+        if !self.is_postgres {
+            return Ok(());
+        }
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(scope.as_bytes());
+        h.update(b":");
+        h.update(key.as_bytes());
+        let digest = h.finalize();
+        let lock_id = i64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let _ = self
+            .query_opt("SELECT pg_advisory_xact_lock(?)", &[DbValue::Int(lock_id)])
+            .await?;
+        Ok(())
     }
 
     pub async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbError> {
@@ -2202,6 +2634,9 @@ impl<'a> DbTx<'a> {
         }
         if self.bump_generation {
             self.write_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        for hook in std::mem::take(&mut self.on_commit) {
+            hook();
         }
         Ok(())
     }
@@ -2521,6 +2956,7 @@ impl Database {
                     write_gen: Arc::clone(&self.write_generation),
                     bump_generation,
                     is_postgres: false,
+                    on_commit: Vec::new(),
                 })
             }
             DbBackend::Postgres { pool, .. } => {
@@ -2530,6 +2966,7 @@ impl Database {
                     write_gen: Arc::clone(&self.write_generation),
                     bump_generation,
                     is_postgres: true,
+                    on_commit: Vec::new(),
                 })
             }
         }

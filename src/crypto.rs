@@ -556,6 +556,8 @@ impl CryptoPolicy {
     }
 
     /// Verify and decrypt a sealed registration recovery token (`v2a:`, `v2:`, or legacy `v1:`).
+    /// Tries the current `<PREFIX>_TOKEN_PEPPER` first, followed by each rotated secret in
+    /// `<PREFIX>_PREVIOUS_TOKEN_PEPPERS` to support zero-downtime pepper rotation.
     pub fn unseal_registration_token_with_key(
         &self,
         sealed: &str,
@@ -566,7 +568,9 @@ impl CryptoPolicy {
         if raw.is_empty() {
             return Err("Sealed token is empty.".to_string());
         }
-        let pepper = self.require_reg_seal_pepper()?;
+        let current_pepper = self.require_reg_seal_pepper()?;
+        let mut candidate_peppers = vec![current_pepper.clone()];
+        candidate_peppers.extend(self.previous_token_peppers(&current_pepper));
 
         if let Some(encoded) = raw.strip_prefix("v2a:") {
             let blob = URL_SAFE
@@ -576,27 +580,35 @@ impl CryptoPolicy {
                 return Err("Truncated v2a sealed token.".to_string());
             }
             let (nonce_bytes, ct) = blob.split_at(12);
-            let prk = self.reg_seal_v2_prk(&pepper, registration_key);
-            let hk = Hkdf::<Sha256>::from_prk(&prk).map_err(|_| "HKDF PRK error".to_string())?;
             let info = format!("{}-reg-aesgcm-v2:{agent_id}", self.kdf_namespace);
-            let mut aead_key = [0u8; 32];
-            hk.expand(info.as_bytes(), &mut aead_key)
-                .map_err(|_| "HKDF expand error".to_string())?;
-
-            let cipher = Aes256Gcm::new_from_slice(&aead_key)
-                .map_err(|_| "AES-256-GCM key init failed".to_string())?;
             let aad = format!("{}-reg-v2:{agent_id}", self.kdf_namespace);
-            let pt = cipher
-                .decrypt(
+            let mut last_err = "Token authentication or decryption failed.".to_string();
+            for pepper in &candidate_peppers {
+                let prk = self.reg_seal_v2_prk(pepper, registration_key);
+                let hk =
+                    Hkdf::<Sha256>::from_prk(&prk).map_err(|_| "HKDF PRK error".to_string())?;
+                let mut aead_key = [0u8; 32];
+                hk.expand(info.as_bytes(), &mut aead_key)
+                    .map_err(|_| "HKDF expand error".to_string())?;
+                let cipher = Aes256Gcm::new_from_slice(&aead_key)
+                    .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+                match cipher.decrypt(
                     Nonce::from_slice(nonce_bytes),
                     Payload {
                         msg: ct,
                         aad: aad.as_bytes(),
                     },
-                )
-                .map_err(|_| "Token authentication or decryption failed.".to_string())?;
-            return String::from_utf8(pt)
-                .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+                ) {
+                    Ok(pt) => {
+                        return String::from_utf8(pt)
+                            .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+                    }
+                    Err(_) => {
+                        last_err = "Token authentication or decryption failed.".to_string();
+                    }
+                }
+            }
+            return Err(last_err);
         }
 
         if let Some(encoded) = raw.strip_prefix("v2:") {
@@ -609,29 +621,31 @@ impl CryptoPolicy {
             let nonce = &blob[..16];
             let ct = &blob[16..blob.len() - 32];
             let tag = &blob[blob.len() - 32..];
-            let prk = self.reg_seal_v2_prk(&pepper, registration_key);
-            let enc_key = hmac_sha256_bytes(
-                &prk,
-                format!("{}-reg-enc-v2:{agent_id}\x01", self.kdf_namespace).as_bytes(),
-            );
-            let mac_key = hmac_sha256_bytes(
-                &prk,
-                format!("{}-reg-mac-v2:{agent_id}\x02", self.kdf_namespace).as_bytes(),
-            );
             let aad = format!("{}-reg-v2:{agent_id}", self.kdf_namespace);
             let mut mac_msg = Vec::with_capacity(aad.len() + 1 + nonce.len() + ct.len());
             mac_msg.extend_from_slice(aad.as_bytes());
             mac_msg.push(b':');
             mac_msg.extend_from_slice(nonce);
             mac_msg.extend_from_slice(ct);
-            let expected_tag = hmac_sha256_bytes(&mac_key, &mac_msg);
-            if !bool::from(tag.ct_eq(&expected_tag)) {
-                return Err("v2 sealed token MAC verification failed.".to_string());
+            for pepper in &candidate_peppers {
+                let prk = self.reg_seal_v2_prk(pepper, registration_key);
+                let enc_key = hmac_sha256_bytes(
+                    &prk,
+                    format!("{}-reg-enc-v2:{agent_id}\x01", self.kdf_namespace).as_bytes(),
+                );
+                let mac_key = hmac_sha256_bytes(
+                    &prk,
+                    format!("{}-reg-mac-v2:{agent_id}\x02", self.kdf_namespace).as_bytes(),
+                );
+                let expected_tag = hmac_sha256_bytes(&mac_key, &mac_msg);
+                if bool::from(tag.ct_eq(&expected_tag)) {
+                    let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
+                    let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
+                    return String::from_utf8(pt)
+                        .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+                }
             }
-            let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
-            let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
-            return String::from_utf8(pt)
-                .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+            return Err("v2 sealed token MAC verification failed.".to_string());
         }
 
         if let Some(encoded) = raw.strip_prefix("v1:") {
@@ -644,26 +658,28 @@ impl CryptoPolicy {
             let nonce = &blob[..16];
             let ct = &blob[16..blob.len() - 32];
             let tag = &blob[blob.len() - 32..];
-            let key_material = format!("{registration_key}:{pepper}");
-            let enc_key = hmac_sha256_bytes(
-                key_material.as_bytes(),
-                format!("{}-reg-enc-v1:{agent_id}", self.kdf_namespace).as_bytes(),
-            );
-            let mac_key = hmac_sha256_bytes(
-                key_material.as_bytes(),
-                format!("{}-reg-mac-v1:{agent_id}", self.kdf_namespace).as_bytes(),
-            );
             let mut mac_msg = Vec::with_capacity(nonce.len() + ct.len());
             mac_msg.extend_from_slice(nonce);
             mac_msg.extend_from_slice(ct);
-            let expected_tag = hmac_sha256_bytes(&mac_key, &mac_msg);
-            if !bool::from(tag.ct_eq(&expected_tag)) {
-                return Err("v1 sealed token MAC verification failed.".to_string());
+            for pepper in &candidate_peppers {
+                let key_material = format!("{registration_key}:{pepper}");
+                let enc_key = hmac_sha256_bytes(
+                    key_material.as_bytes(),
+                    format!("{}-reg-enc-v1:{agent_id}", self.kdf_namespace).as_bytes(),
+                );
+                let mac_key = hmac_sha256_bytes(
+                    key_material.as_bytes(),
+                    format!("{}-reg-mac-v1:{agent_id}", self.kdf_namespace).as_bytes(),
+                );
+                let expected_tag = hmac_sha256_bytes(&mac_key, &mac_msg);
+                if bool::from(tag.ct_eq(&expected_tag)) {
+                    let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
+                    let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
+                    return String::from_utf8(pt)
+                        .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+                }
             }
-            let stream = reg_seal_keystream(&enc_key, nonce, ct.len());
-            let pt: Vec<u8> = ct.iter().zip(stream.iter()).map(|(a, b)| a ^ b).collect();
-            return String::from_utf8(pt)
-                .map_err(|_| "Decrypted token is not valid UTF-8.".to_string());
+            return Err("v1 sealed token MAC verification failed.".to_string());
         }
 
         Err("Unsupported sealed token prefix.".to_string())
