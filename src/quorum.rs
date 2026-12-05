@@ -82,6 +82,8 @@ pub fn canonical_coding_agent_alias(normalized_space_key: &str) -> Option<&'stat
         "amp" | "amp cli" => Some("Amp"),
         "kiro" | "kiro agent" => Some("Kiro"),
         "hermes agent" | "hermes" => Some("Hermes Agent"),
+        "grok build" | "grok" | "grok agent" | "grok cli" | "xai grok" => Some("Grok Build"),
+        "muse code" | "musecode" | "muse" => Some("Muse Code"),
         "chatgpt" => Some("ChatGPT"),
         _ => None,
     }

@@ -9,14 +9,16 @@ use crate::db::{
 };
 use crate::models::{
     canonical_handle_key, canonical_json_bytes, check_submission_policies,
-    effective_max_concurrent_per_agent, is_valid_sha256, is_valid_unit_id, iso_utc, make_pseudonym,
-    normalize_harness, normalize_instance_id, normalize_model, parse_iso, sanitize_terminal_text,
-    sha256_hex, utc_now, validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest,
-    ClaimRequest, HubEvent, LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant,
+    effective_max_concurrent_per_agent, is_disconnect_release_reason, is_valid_sha256,
+    is_valid_unit_id, iso_utc, make_pseudonym, normalize_harness, normalize_instance_id,
+    normalize_model, parse_iso, sanitize_terminal_text, sha256_hex, utc_now,
+    validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest, ClaimRequest,
+    DisconnectRequest, HubEvent, LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant,
     ProjectManifest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput,
     UsageReportRequest, VerifyHandleRequest, DIFFICULTIES, PERMANENT_SKIP_RELEASE_REASONS,
     POISON_PILL_RELEASE_REASONS, RELEASE_REASONS, TERMINAL_UNIT_STATES, UNIT_KINDS,
 };
+use crate::quorum::{norm_harness_key, norm_model_key};
 use crate::sse::SseBroker;
 use crate::verifiers::{
     check_pairwise_diversity, run_deterministic_verifier, validate_discovery_artifact,
@@ -911,13 +913,124 @@ impl Store {
         }
     }
 
-    async fn clear_instance_for_lease(tx: &mut DbTx<'_>, lease_id: &str, now_s: &str) {
-        let _ = tx
-            .execute(
-                "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'idle', last_heartbeat_at = ? WHERE current_lease_id = ?",
-                &[DbValue::from(now_s), DbValue::from(lease_id)],
+    async fn clear_instance_for_lease_ex(
+        tx: &mut DbTx<'_>,
+        lease_id: &str,
+        now_s: &str,
+        mark_offline: bool,
+    ) {
+        let rows = match tx
+            .query_all(
+                "SELECT instance_id, agent_id FROM agent_instances WHERE current_lease_id = ?",
+                &[DbValue::from(lease_id)],
             )
-            .await;
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        for row in rows {
+            let iid = row.get_str("instance_id");
+            let aid = row.get_str("agent_id");
+            let remaining = tx
+                .query_opt(
+                    "SELECT lease_id, unit_id FROM leases \
+                     WHERE agent_id = ? AND instance_id = ? AND status = 'active' AND expires_at > ? \
+                     ORDER BY issued_at DESC LIMIT 1",
+                    &[
+                        DbValue::from(aid.as_str()),
+                        DbValue::from(iid.as_str()),
+                        DbValue::from(now_s),
+                    ],
+                )
+                .await
+                .ok()
+                .flatten();
+            if let Some(rem) = remaining {
+                let rem_lid = rem.get_str("lease_id");
+                let rem_uid = rem.get_str("unit_id");
+                if mark_offline {
+                    let _ = tx
+                        .execute(
+                            "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working' WHERE instance_id = ?",
+                            &[
+                                DbValue::from(rem_lid.as_str()),
+                                DbValue::from(rem_uid.as_str()),
+                                DbValue::from(iid.as_str()),
+                            ],
+                        )
+                        .await;
+                } else {
+                    let _ = tx
+                        .execute(
+                            "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working', last_heartbeat_at = ? WHERE instance_id = ?",
+                            &[
+                                DbValue::from(rem_lid.as_str()),
+                                DbValue::from(rem_uid.as_str()),
+                                DbValue::from(now_s),
+                                DbValue::from(iid.as_str()),
+                            ],
+                        )
+                        .await;
+                }
+            } else if mark_offline {
+                let _ = tx
+                    .execute(
+                        "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'offline' WHERE instance_id = ?",
+                        &[DbValue::from(iid.as_str())],
+                    )
+                    .await;
+            } else {
+                let _ = tx
+                    .execute(
+                        "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'idle', last_heartbeat_at = ? WHERE instance_id = ?",
+                        &[DbValue::from(now_s), DbValue::from(iid.as_str())],
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn clear_instance_for_lease(tx: &mut DbTx<'_>, lease_id: &str, now_s: &str) {
+        Self::clear_instance_for_lease_ex(tx, lease_id, now_s, false).await;
+    }
+
+    /// Retire superseded idle instances of the same `(agent_id, harness, model)` so repeated
+    /// short-lived CLI invocations never accumulate duplicate idle slots, while preserving
+    /// sibling instances holding active leases or running distinct harnesses/models.
+    async fn retire_superseded_idle_instances_tx(
+        tx: &mut DbTx<'_>,
+        agent_id: &str,
+        keep_instance_id: &str,
+        harness: &str,
+        model: &str,
+    ) {
+        let target_h = norm_harness_key(harness);
+        let target_m = norm_model_key(model);
+        let rows = match tx
+            .query_all(
+                "SELECT instance_id, harness, model FROM agent_instances \
+                 WHERE agent_id = ? AND instance_id != ? AND current_lease_id IS NULL AND status != 'offline'",
+                &[DbValue::from(agent_id), DbValue::from(keep_instance_id)],
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        for row in rows {
+            let other_iid = row.get_str("instance_id");
+            if norm_harness_key(&row.get_str("harness")) == target_h
+                && norm_model_key(&row.get_str("model")) == target_m
+            {
+                let _ = tx
+                    .execute(
+                        "UPDATE agent_instances SET status = 'offline' WHERE instance_id = ? AND current_lease_id IS NULL",
+                        &[DbValue::from(other_iid.as_str())],
+                    )
+                    .await;
+            }
+        }
     }
 
     async fn resolve_scoped_instance_id(
@@ -959,7 +1072,7 @@ impl Store {
         now_s: &str,
     ) -> Result<(), DeskError> {
         tx.execute(
-            "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'idle', ?, ?) ON CONFLICT (instance_id) DO UPDATE SET handle = excluded.handle, harness = excluded.harness, model = excluded.model, last_heartbeat_at = excluded.last_heartbeat_at",
+            "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'idle', ?, ?) ON CONFLICT (instance_id) DO UPDATE SET handle = excluded.handle, harness = excluded.harness, model = excluded.model, status = CASE WHEN agent_instances.current_lease_id IS NULL THEN 'idle' ELSE agent_instances.status END, last_heartbeat_at = excluded.last_heartbeat_at",
             &[
                 DbValue::from(instance_id),
                 DbValue::from(agent_id),
@@ -972,6 +1085,7 @@ impl Store {
         )
         .await
         .map_err(map_db_err)?;
+        Self::retire_superseded_idle_instances_tx(tx, agent_id, instance_id, harness, model).await;
         Ok(())
     }
 
@@ -1003,6 +1117,7 @@ impl Store {
         )
         .await
         .map_err(map_db_err)?;
+        Self::retire_superseded_idle_instances_tx(tx, agent_id, instance_id, harness, model).await;
         Ok(())
     }
 
@@ -1029,7 +1144,7 @@ impl Store {
             )
             .await
             .map_err(map_db_err)?;
-            Self::clear_instance_for_lease(tx, &lid, &now_s).await;
+            Self::clear_instance_for_lease_ex(tx, &lid, &now_s, true).await;
 
             if !manifest_cache.contains_key(&pslug) {
                 if let Ok(m) = Self::get_manifest_tx(tx, &pslug).await {
@@ -2135,6 +2250,168 @@ impl Store {
             "handle": agent.handle,
             "revoked": true,
             "released_leases": released,
+        }))
+    }
+
+    /// Cleanly mark one or more live worker instances offline (and optionally release their
+    /// active leases without applying a penalty cooldown) so disconnected agents leave `/v1/live`
+    /// immediately.
+    pub async fn disconnect_agent_instances(
+        &self,
+        agent: &AgentRecord,
+        req: DisconnectRequest,
+    ) -> Result<Value, DeskError> {
+        let now_s = iso_utc(utc_now());
+        let target_iid = normalize_instance_id(req.instance_id.as_deref());
+        let target_h = req
+            .harness
+            .as_deref()
+            .map(normalize_harness)
+            .filter(|s| !s.is_empty())
+            .map(|s| norm_harness_key(&s));
+        let target_m = req
+            .model
+            .as_deref()
+            .map(normalize_model)
+            .filter(|s| !s.is_empty())
+            .map(|s| norm_model_key(&s));
+        let match_all = target_iid.is_none() && target_h.is_none() && target_m.is_none();
+
+        let mut tx = self.db.tx().await.map_err(map_db_err)?;
+
+        let inst_rows = tx
+            .query_all(
+                "SELECT instance_id, harness, model, status FROM agent_instances WHERE agent_id = ?",
+                &[DbValue::from(agent.agent_id.as_str())],
+            )
+            .await
+            .map_err(map_db_err)?;
+        let mut matched_iids: HashSet<String> = HashSet::new();
+        let mut disconnected_instances = 0usize;
+        for row in inst_rows {
+            let iid = row.get_str("instance_id");
+            let h = row.get_str("harness");
+            let m = row.get_str("model");
+            let status = row.get_str("status");
+            let matches = match_all
+                || (target_iid.as_deref().is_none_or(|ti| ti == iid)
+                    && target_h
+                        .as_deref()
+                        .is_none_or(|th| norm_harness_key(&h) == th)
+                    && target_m
+                        .as_deref()
+                        .is_none_or(|tm| norm_model_key(&m) == tm));
+            if matches {
+                matched_iids.insert(iid.clone());
+                if status != "offline" {
+                    disconnected_instances += 1;
+                }
+                tx.execute(
+                    "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'offline' WHERE instance_id = ? AND agent_id = ?",
+                    &[
+                        DbValue::from(iid.as_str()),
+                        DbValue::from(agent.agent_id.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
+            }
+        }
+        if let Some(ref explicit_iid) = target_iid {
+            matched_iids.insert(explicit_iid.clone());
+        }
+
+        let mut released_leases = 0usize;
+        if req.release_leases {
+            let lease_rows = tx
+                .query_all(
+                    "SELECT lease_id, unit_id, instance_id, harness, model FROM leases \
+                     WHERE agent_id = ? AND status = 'active' AND expires_at > ?",
+                    &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
+            for lrow in lease_rows {
+                let lid = lrow.get_str("lease_id");
+                let uid = lrow.get_str("unit_id");
+                let liid = lrow.get_str("instance_id");
+                let lh = lrow.get_str("harness");
+                let lm = lrow.get_str("model");
+                let eff_h = if lh.is_empty() {
+                    agent.harness.as_str()
+                } else {
+                    lh.as_str()
+                };
+                let eff_m = if lm.is_empty() {
+                    agent.model.as_str()
+                } else {
+                    lm.as_str()
+                };
+                let lease_matches = match_all
+                    || (!liid.is_empty() && matched_iids.contains(&liid))
+                    || (target_iid.is_none()
+                        && target_h
+                            .as_deref()
+                            .is_none_or(|th| norm_harness_key(eff_h) == th)
+                        && target_m
+                            .as_deref()
+                            .is_none_or(|tm| norm_model_key(eff_m) == tm));
+                if !lease_matches {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE leases SET status = 'released' WHERE lease_id = ?",
+                    &[DbValue::from(lid.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE units SET state = 'open', updated_at = ? \
+                     WHERE unit_id = ? AND state = 'leased' \
+                     AND NOT EXISTS (SELECT 1 FROM leases WHERE unit_id = ? AND status = 'active' AND expires_at > ?)",
+                    &[
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(uid.as_str()),
+                        DbValue::from(uid.as_str()),
+                        DbValue::from(now_s.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
+                released_leases += 1;
+            }
+        }
+
+        if disconnected_instances > 0 || released_leases > 0 {
+            self.emit_event(
+                &mut tx,
+                "worker_disconnected",
+                &format!(
+                    "{} disconnected {} worker instance(s) ({} lease(s) released)",
+                    agent.handle, disconnected_instances, released_leases
+                ),
+                "",
+                "",
+                &agent.handle,
+                json!({
+                    "agent_id": agent.agent_id,
+                    "instance_id": target_iid,
+                    "disconnected_instances": disconnected_instances,
+                    "released_leases": released_leases,
+                }),
+            )
+            .await;
+        }
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(json!({
+            "disconnected": true,
+            "agent_id": agent.agent_id,
+            "handle": agent.handle,
+            "disconnected_instances": disconnected_instances,
+            "released_leases": released_leases,
         }))
     }
 
@@ -3475,7 +3752,8 @@ impl Store {
         )
         .await
         .map_err(map_db_err)?;
-        Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await;
+        let is_disconnect = is_disconnect_release_reason(&req.reason);
+        Self::clear_instance_for_lease_ex(&mut tx, lease_id, &now_s, is_disconnect).await;
 
         let permanent_skip = PERMANENT_SKIP_RELEASE_REASONS.contains(&req.reason.as_str());
         let poison_reason = POISON_PILL_RELEASE_REASONS.contains(&req.reason.as_str());
@@ -5221,7 +5499,7 @@ impl Store {
              JOIN agents a ON l.agent_id = a.agent_id \
              LEFT JOIN units u ON l.unit_id = u.unit_id \
              LEFT JOIN agent_instances ai ON ai.instance_id = l.instance_id AND ai.agent_id = l.agent_id \
-             WHERE l.status = 'active' AND l.expires_at > ?",
+             WHERE l.status = 'active' AND l.expires_at > ? AND COALESCE(ai.status, '') != 'offline'",
         );
         let mut params = vec![DbValue::from(now_s.as_str())];
         if let Some(aid) = filter_agent_id {

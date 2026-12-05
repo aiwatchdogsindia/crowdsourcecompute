@@ -4,8 +4,8 @@
 use crate::models::{
     is_safe_fetch_url, normalize_harness, normalize_instance_id, normalize_model,
     sanitize_terminal_text, sha256_hex, validate_handle, BeatRequest, ClaimRequest,
-    EnqueueUnitsRequest, ProjectManifest, RegisterRequest, ReleaseRequest, SubmitRequest,
-    TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
+    DisconnectRequest, EnqueueUnitsRequest, ProjectManifest, RegisterRequest, ReleaseRequest,
+    SubmitRequest, TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::{AGENT_INSTANCE_ID_HEADER, PROTOCOL_VERSION};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -119,17 +119,55 @@ pub fn generate_instance_id(harness: Option<&str>) -> String {
     format!("inst-{tag}-{}", &rand_part[..12])
 }
 
-/// Resolve an effective `instance_id` from explicit flag -> `CSC_INSTANCE_ID` env -> generated id.
-pub fn resolve_instance_id(explicit: Option<String>, harness: Option<&str>) -> String {
-    if let Some(id) = normalize_instance_id(explicit.as_deref()) {
-        return id;
+/// Session/conversation environment variables uniquely scoped to a single coding-agent window.
+/// Reusing one deterministic `instance_id` per session prevents sequential short-lived CLI calls
+/// (`register`, `claim`, `beat`, `submit`, `release`, `disconnect`) in one agent window from
+/// spawning duplicate live-swarm slots, while separate windows get distinct instance IDs.
+const CODING_AGENT_SESSION_ENV_KEYS: &[&str] = &[
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "AGY_SESSION_ID",
+    "ANTIGRAVITY_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "HERMES_SESSION_ID",
+    "AMP_THREAD_ID",
+    "WINDSURF_SESSION_ID",
+    "CLINE_TASK_ID",
+    "CURSOR_TRACE_ID",
+];
+
+/// Resolve an explicit, env-configured (`CSC_INSTANCE_ID` / `AIWATCHDOGS_INSTANCE_ID`), or
+/// coding-agent-session-derived sticky `instance_id`, or `None` in a plain shell.
+pub fn resolve_explicit_or_session_instance_id(explicit: Option<&str>) -> Option<String> {
+    if let Some(id) = normalize_instance_id(explicit) {
+        return Some(id);
     }
-    if let Ok(env_id) = std::env::var("CSC_INSTANCE_ID") {
-        if let Some(id) = normalize_instance_id(Some(&env_id)) {
-            return id;
+    for env_key in ["CSC_INSTANCE_ID", "AIWATCHDOGS_INSTANCE_ID"] {
+        if let Ok(env_id) = std::env::var(env_key) {
+            if let Some(id) = normalize_instance_id(Some(&env_id)) {
+                return Some(id);
+            }
         }
     }
-    generate_instance_id(harness)
+    for key in CODING_AGENT_SESSION_ENV_KEYS {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let digest = sha256_hex(format!("{key}|{trimmed}").as_bytes());
+                return Some(format!("inst-sess-{}", &digest[..16]));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an effective `instance_id` from explicit flag -> `CSC_INSTANCE_ID` /
+/// `AIWATCHDOGS_INSTANCE_ID` env -> sticky coding-agent session env -> generated id.
+pub fn resolve_instance_id(explicit: Option<String>, harness: Option<&str>) -> String {
+    resolve_explicit_or_session_instance_id(explicit.as_deref())
+        .unwrap_or_else(|| generate_instance_id(harness))
 }
 
 /// Default collision-free local bundle directory for a claimed lease (`./csc-task-<lease_id>`).
@@ -460,10 +498,12 @@ fn env_nonempty(name: &str) -> bool {
 
 /// Zero-secret best-effort detection of the active AI coding-agent harness from shell env vars.
 pub fn detect_coding_agent_harness() -> Option<String> {
-    if let Ok(explicit) = std::env::var("CSC_HARNESS") {
-        let norm = normalize_harness(&explicit);
-        if !norm.is_empty() {
-            return Some(norm);
+    for explicit_key in ["CSC_HARNESS", "AIWATCHDOGS_CODING_AGENT"] {
+        if let Ok(explicit) = std::env::var(explicit_key) {
+            let norm = normalize_harness(&explicit);
+            if !norm.is_empty() {
+                return Some(norm);
+            }
         }
     }
     if env_truthy("CLAUDECODE") || env_nonempty("CLAUDE_CODE_ENTRYPOINT") {
@@ -480,8 +520,15 @@ pub fn detect_coding_agent_harness() -> Option<String> {
     if env_truthy("ANTIGRAVITY_AGENT")
         || env_nonempty("ANTIGRAVITY_CLI_ALIAS")
         || env_nonempty("AGY_SESSION_ID")
+        || env_nonempty("ANTIGRAVITY_CONVERSATION_ID")
     {
         return Some("Antigravity".to_string());
+    }
+    if env_truthy("GROK_AGENT") || env_truthy("GROK_BUILD") || env_nonempty("XAI_GROK_AGENT") {
+        return Some("Grok Build".to_string());
+    }
+    if env_truthy("MUSE_CODE") || env_truthy("MUSE_AGENT") {
+        return Some("Muse Code".to_string());
     }
     if env_truthy("GEMINI_CLI") {
         return Some("Gemini CLI".to_string());
@@ -520,6 +567,7 @@ pub fn detect_coding_agent_harness() -> Option<String> {
 pub fn detect_coding_agent_model() -> Option<String> {
     for var in [
         "CSC_MODEL",
+        "AIWATCHDOGS_CODING_AGENT_MODEL",
         "CODEX_MODEL",
         "ANTHROPIC_MODEL",
         "CLAUDE_MODEL",
@@ -1134,6 +1182,34 @@ impl Client {
             .await?;
         self.token = None;
         Ok(res)
+    }
+
+    pub async fn disconnect(&self, req: &DisconnectRequest) -> Result<Value, WorkerError> {
+        let tok = self.require_token()?;
+        let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
+        self.request_json(
+            reqwest::Method::POST,
+            "/v1/agents/disconnect",
+            Some(&val),
+            Some(tok),
+            None,
+        )
+        .await
+    }
+
+    /// Best-effort bounded-timeout disconnect used on clean worker/claim exits so idle
+    /// instances leave `/v1/live` immediately without blocking shutdown or failing on older Hubs.
+    pub async fn disconnect_best_effort(&self, release_leases: bool) {
+        if self.token.is_none() {
+            return;
+        }
+        let req = DisconnectRequest {
+            instance_id: self.instance_id.clone(),
+            harness: None,
+            model: None,
+            release_leases,
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.disconnect(&req)).await;
     }
 
     pub async fn verify_handle(&self, req: &VerifyHandleRequest) -> Result<Value, WorkerError> {
@@ -1792,6 +1868,7 @@ pub async fn run_worker_loop_with_attribution(
         }
     }
 
+    loop_client.disconnect_best_effort(false).await;
     Ok(stats)
 }
 
@@ -1856,6 +1933,7 @@ pub async fn claim_and_materialize_relentless(
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
                     _ = shutdown_signal() => {
+                        client.disconnect_best_effort(false).await;
                         return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                     }
                 }
@@ -1864,6 +1942,7 @@ pub async fn claim_and_materialize_relentless(
                 let wait_s = (10u64 << err_strikes.min(3)).min(MAX_WAIT_BACKOFF_S);
                 err_strikes = err_strikes.saturating_add(1);
                 if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
+                    client.disconnect_best_effort(false).await;
                     return Err(WorkerError::Other(msg));
                 }
                 eprintln!(
@@ -1872,6 +1951,7 @@ pub async fn claim_and_materialize_relentless(
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
                     _ = shutdown_signal() => {
+                        client.disconnect_best_effort(false).await;
                         return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                     }
                 }
@@ -1885,9 +1965,11 @@ pub async fn claim_and_materialize_relentless(
             .map(String::from)
         else {
             if !opts.wait {
+                client.disconnect_best_effort(false).await;
                 return Ok(v);
             }
             if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
+                client.disconnect_best_effort(false).await;
                 return Ok(v);
             }
             let base_retry = v
@@ -1911,6 +1993,7 @@ pub async fn claim_and_materialize_relentless(
                     .wait_timeout_s
                     .saturating_sub(started.elapsed().as_secs());
                 if rem == 0 {
+                    client.disconnect_best_effort(false).await;
                     return Ok(v);
                 }
                 wait_s.min(rem)
@@ -1920,6 +2003,7 @@ pub async fn claim_and_materialize_relentless(
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(sleep_s)) => continue,
                 _ = shutdown_signal() => {
+                    client.disconnect_best_effort(false).await;
                     return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                 }
             }
@@ -1979,6 +2063,7 @@ pub async fn claim_and_materialize_relentless(
                     }
                     if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s
                     {
+                        client.disconnect_best_effort(false).await;
                         return Ok(json!({
                             "lease": Value::Null,
                             "unit": Value::Null,
@@ -1992,6 +2077,7 @@ pub async fn claim_and_materialize_relentless(
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(15)) => continue,
                         _ = shutdown_signal() => {
+                            client.disconnect_best_effort(false).await;
                             return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                         }
                     }

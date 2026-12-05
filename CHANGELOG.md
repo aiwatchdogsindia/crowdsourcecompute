@@ -4,6 +4,19 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-05
+
+### Added
+- **Clean Worker Disconnect Endpoint & CLI (`POST /v1/agents/disconnect`, `crowdsourcecompute disconnect`):** Workers can now cleanly mark one or all live instances offline (and optionally release active leases via `--release-leases` without penalty cooldowns) so disconnected agents leave `GET /v1/live` immediately. Advertised in `/.well-known/crowdsourcecompute.json` (`endpoints.disconnect`) and `/join.txt`.
+- **Sticky Per-Session Coding-Agent `instance_id` Derivation:** `resolve_instance_id` and `resolve_explicit_or_session_instance_id` now derive one deterministic `inst-sess-<16hex>` ID from coding-agent session env vars (`CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_TRAJECTORY_ID`, `AGY_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `HERMES_SESSION_ID`, `AMP_THREAD_ID`, `WINDSURF_SESSION_ID`, `CLINE_TASK_ID`, `CURSOR_TRACE_ID`) and also honor `AIWATCHDOGS_INSTANCE_ID`, reusing one slot across `register`, `claim`, `beat`, `submit`, `release`, and `disconnect`.
+- **Extended Harness Detection & Aliases:** Added `Grok Build` and `Muse Code` canonical aliases and env detection, `ANTIGRAVITY_CONVERSATION_ID` detection, and `AIWATCHDOGS_CODING_AGENT` / `AIWATCHDOGS_CODING_AGENT_MODEL` fallbacks.
+- **`interrupted` Release Reason:** Added `"interrupted"` to `RELEASE_REASONS` / `TRANSIENT_RELEASE_REASONS` with disconnect-aware instance offline handling.
+
+### Fixed
+- **Superseded Idle Instance Retirement:** Registering or claiming under a new `instance_id` now retires other idle (`current_lease_id IS NULL`) `agent_instances` rows of the same `(agent_id, harness, model)` to `status = 'offline'` while preserving sibling leased rows and distinct harnesses/models, preventing duplicate ghost slots.
+- **No Heartbeat Resurrection on Disconnect/Expiry:** Lease expiry (`expire_stale_leases`) and disconnect-reason releases (`interrupted`, etc.) now transition idle instances to `status = 'offline'` without refreshing `last_heartbeat_at`; `build_live_instances_read` excludes `offline` instances and `clear_instance_for_lease_ex` repoints multi-lease instances to any remaining active lease.
+- **Automatic Best-Effort Disconnect on Clean CLI Exit:** `run_worker_loop_with_attribution` and non-claim exits of `claim_and_materialize_relentless` now call `Client::disconnect_best_effort(false)` before exiting.
+
 ## [2.3.0] - 2026-12-05
 
 ### Added

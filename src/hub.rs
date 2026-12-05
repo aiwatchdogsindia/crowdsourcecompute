@@ -13,9 +13,9 @@ use crate::cache::ReadCache;
 use crate::crypto::{constant_time_eq_bytes, CSC_CRYPTO};
 use crate::manifest::validate_manifest;
 use crate::models::{
-    normalize_instance_id, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
-    RecoverChallengeRequest, RecoverConfirmRequest, RegisterRequest, ReleaseRequest, SubmitRequest,
-    UsageReportRequest, VerifyHandleRequest,
+    normalize_instance_id, BeatRequest, ClaimRequest, DisconnectRequest, EnqueueUnitsRequest,
+    ProjectManifest, RecoverChallengeRequest, RecoverConfirmRequest, RegisterRequest,
+    ReleaseRequest, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::net::{
     apply_security_headers, build_cors_layer, collapse_client_ip_for_sse, extract_client_ip,
@@ -493,6 +493,7 @@ pub fn build_router_with_extensions(state: HubState, extensions: Option<Router>)
         .route("/v1/agents/verify", post(h_verify_handle))
         .route("/v1/agents/rotate-token", post(h_rotate_token))
         .route("/v1/agents/revoke", post(h_revoke_token))
+        .route("/v1/agents/disconnect", post(h_disconnect))
         .route("/v1/agents/recover/challenge", post(h_recover_challenge))
         .route("/v1/agents/recover/confirm", post(h_recover_confirm))
         // Desk Verbs
@@ -897,6 +898,26 @@ async fn h_revoke_token(State(state): State<HubState>, headers: HeaderMap) -> Re
         Err(e) => return desk_error_response(e),
     };
     match state.store.revoke_agent_token(&agent).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => desk_error_response(e),
+    }
+}
+
+async fn h_disconnect(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    body: Option<Json<DisconnectRequest>>,
+) -> Response {
+    let tok = extract_token(&headers);
+    let agent = match state.store.authenticate(tok.as_deref()).await {
+        Ok(a) => a,
+        Err(e) => return desk_error_response(e),
+    };
+    let mut req = body.map(|b| b.0).unwrap_or_default();
+    if req.harness.is_none() && req.model.is_none() {
+        req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
+    }
+    match state.store.disconnect_agent_instances(&agent, req).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => desk_error_response(e),
     }

@@ -57,6 +57,7 @@ pub const RELEASE_REASONS: &[&str] = &[
     "statement_seems_false",
     "exhausted",
     "reduced",
+    "interrupted",
     "other",
 ];
 
@@ -75,7 +76,27 @@ pub const PERMANENT_SKIP_RELEASE_REASONS: &[&str] = &[
 /// Transient release reasons: apply a short per-agent cooldown (`transient_cooldown_s`,
 /// default 5m) rather than a long exclusion so temporary upstream/network glitches never
 /// permanently starve active contributors.
-pub const TRANSIENT_RELEASE_REASONS: &[&str] = &["source_unavailable", "out_of_time", "other"];
+pub const TRANSIENT_RELEASE_REASONS: &[&str] =
+    &["source_unavailable", "out_of_time", "interrupted", "other"];
+
+/// Release reasons indicating the worker is disconnecting/stopping rather than claiming another unit.
+pub fn is_disconnect_release_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "interrupted"
+            | "shutdown"
+            | "stopped"
+            | "user_stopped"
+            | "disconnected"
+            | "disconnect"
+            | "cancelled"
+            | "canceled"
+            | "sigint"
+            | "sigterm"
+            | "exiting"
+            | "exit"
+    )
+}
 
 /// Deterministic unworkable-unit reasons that count toward multi-agent poison-pill
 /// auto-quarantine (once `poison_pill_distinct_agents` distinct agents confirm failure).
@@ -924,6 +945,26 @@ pub struct ReleaseRequest {
     pub forecast: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DisconnectRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(
+        default,
+        alias = "coding_agent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub harness: Option<String>,
+    #[serde(
+        default,
+        alias = "coding_agent_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub release_leases: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
