@@ -93,6 +93,8 @@ fn submit_req(outcome: &str, artifact: Value) -> SubmitRequest {
         usage: None,
         forecast: None,
         instance_id: None,
+        harness: None,
+        model: None,
     }
 }
 
@@ -2703,9 +2705,43 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         &default_fields
     )
     .is_err());
+    // Legacy empty prior harness/model:
+    // - STILL blocked for same account, same handle, or same unverified IP
     assert!(check_pairwise_independence(
         std::slice::from_ref(&blank_prior_model),
         &claude,
+        &default_fields
+    )
+    .is_err());
+    // - Does NOT permanently brick verification for a demonstrably different contributor!
+    let distinct_human_reviewer = Participant {
+        agent_id: "agt-bob".into(),
+        handle: "bob-reviewer".into(),
+        harness: "Claude Code".into(),
+        model: "Claude Fable 5.2".into(),
+        verified: false,
+        ip_hash: "ip-other".into(),
+    };
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&blank_prior_model),
+        &distinct_human_reviewer,
+        &default_fields
+    )
+    .is_ok());
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&blank_prior_model),
+        &distinct_human_reviewer,
+        &strict_human_fields
+    )
+    .is_ok());
+    // - Still blocks same unverified IP different handle when prior model is blank
+    let same_ip_other_human = Participant {
+        ip_hash: "ip-same".into(),
+        ..distinct_human_reviewer.clone()
+    };
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&blank_prior_model),
+        &same_ip_other_human,
         &default_fields
     )
     .is_err());
@@ -2728,7 +2764,7 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
     )
     .is_err());
 
-    // Explicit opt-in ["handle", "harness", "model"] STILL blocks same agent_id, same handle, and unverified same IP
+    // Default ["handle", "harness", "model"] blocks same agent_id, same handle, and unverified same IP
     assert!(
         check_pairwise_independence(std::slice::from_ref(&agy), &claude, &strict_human_fields)
             .is_err()
@@ -2747,7 +2783,7 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         &strict_human_fields
     )
     .is_err());
-    // Same unverified same-IP different handle IS allowed under default ["harness", "model"]
+    // Same unverified same-IP different handle IS allowed when project explicitly sets ["harness", "model"]
     assert!(check_pairwise_independence(
         std::slice::from_ref(&agy),
         &other_unverified_same_ip,
@@ -2755,19 +2791,46 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
     )
     .is_ok());
 
-    // 2. Server cross-harness model fallback NEVER borrows agents.model across different harnesses
+    // 2. Default manifest (omitting distinct_fields) preserves distinct-human default ["handle", "harness", "model"],
+    //    and immutable instance_id + empty-model 422 guard + alias parity in get_submission_participants!
+    let default_manifest: ProjectManifest = serde_json::from_value(json!({
+        "protocol": "crowdsourcecompute/1.0",
+        "slug": "default-omitted",
+        "title": "Default Omitted Distinct Fields",
+        "summary": "Manifest omitting distinct_fields must preserve safe distinct-human default.",
+        "verification": {
+            "profile": "peer_quorum",
+            "quorum_size": 2
+        },
+        "units": [
+            { "id": "def-u1", "kind": "execute", "difficulty": "warmup", "title": "Default unit 1", "instructions": "Run check", "estimated_tokens": 5000 }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        default_manifest.verification.distinct_fields,
+        vec![
+            "handle".to_string(),
+            "harness".to_string(),
+            "model".to_string()
+        ]
+    );
+
     let store = Store::open(":memory:", "Attribution Safety Hub")
         .await
         .unwrap();
+    store.load_project(&default_manifest).await.unwrap();
+
     let mut proj = scaffold_manifest(
         "peer-audit",
         "attr-safe",
         "Attribution Safety",
-        "Verifies cross-harness fallback safety and participant cooldowns.",
+        "Verifies cross-harness fallback safety, immutable instances, caps, and alias parity.",
         "",
     )
     .unwrap();
-    proj.verification.quorum_size = 1;
+    proj.verification.quorum_size = 2;
+    proj.verification.distinct_fields = vec!["harness".into(), "model".into()];
     proj.lease_defaults.poison_pill_distinct_agents = 2;
     proj.lease_defaults.transient_cooldown_s = 300;
     proj.policies.require_benign_explanations = false;
@@ -2780,6 +2843,20 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         stage: None,
         program: "main".into(),
         title: "Second unit for cooldown and poison-pill isolation".into(),
+        instructions: "Execute check".into(),
+        estimated_tokens: 10_000,
+        depends_on: vec![],
+        inputs: vec![],
+        constraints: json!({}),
+        payload: json!({}),
+    });
+    proj.units.push(SeedUnit {
+        id: "attr-safe-audit-03".into(),
+        kind: "execute".into(),
+        difficulty: "solid".into(),
+        stage: None,
+        program: "main".into(),
+        title: "Third unit for host-network cooldown and dodging cap".into(),
         instructions: "Execute check".into(),
         estimated_tokens: 10_000,
         depends_on: vec![],
@@ -2802,7 +2879,37 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         .await
         .unwrap();
     let tok = r1["api_token"].as_str().unwrap().to_string();
-    // Reconnect with Grok Build / Composer -> overwrites agents.harness & agents.model
+
+    // Immutable instance_id: rebinding inst-agy to a DIFFERENT harness or model MUST fail 409!
+    let rebind_reg_err = store
+        .register_agent_with_context(
+            reg_req(
+                "piyushbodaa",
+                "Claude Code",
+                "Claude Fable 5.2",
+                Some("inst-agy"),
+            ),
+            "",
+            Some(&tok),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rebind_reg_err.status, 409);
+    assert_eq!(rebind_reg_err.error, "instance_attribution_immutable");
+
+    // Reconnecting the same instance_id with a canonical alias ("agy" == "Antigravity") succeeds!
+    store
+        .register_agent_with_context(
+            reg_req("piyushbodaa", "agy", "Gemini 4 Neon", Some("inst-agy")),
+            "",
+            Some(&tok),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Reconnect on a DIFFERENT instance_id ("inst-grok") with Grok Build / Composer succeeds
     store
         .register_agent_with_context(
             reg_req("piyushbodaa", "Grok Build", "Composer", Some("inst-grok")),
@@ -2816,8 +2923,26 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
     assert_eq!(agent.harness, "Grok Build");
     assert_eq!(agent.model, "Composer");
 
-    // Claiming with harness="Antigravity", model=None on a fresh instance MUST NOT borrow "Composer"
-    let c_cross = store
+    // Mutating inst-agy at claim time MUST also fail 409!
+    let rebind_claim_err = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                unit_id: Some("attr-safe-audit-01".into()),
+                instance_id: Some("inst-agy".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Hydrogen".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rebind_claim_err.status, 409);
+    assert_eq!(rebind_claim_err.error, "instance_attribution_immutable");
+
+    // Claiming with explicit mismatched harness and NO model MUST fail 422 (no empty-model deadlock!)
+    let cross_claim_err = store
         .claim_unit(
             &agent,
             ClaimRequest {
@@ -2830,28 +2955,48 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
             None,
         )
         .await
-        .unwrap();
-    assert_eq!(c_cross["lease"]["harness"], "Antigravity");
-    assert_eq!(
-        c_cross["lease"]["model"], "",
-        "cross-harness claim without model must not borrow Grok's Composer model"
-    );
-    // Submit that unattributed lease -> spawns verify unit whose author has empty model
-    let sub_unattr = store
+        .unwrap_err();
+    assert_eq!(cross_claim_err.status, 422);
+    assert_eq!(cross_claim_err.error, "missing_model_for_harness");
+
+    // Unleased submit with explicit mismatched harness and NO model MUST also fail 422!
+    let cross_sub_err = store
         .submit_work(
             agent.clone(),
-            submit_req("result", json!({ "summary": "Primary" })),
-            Some(c_cross["lease"]["lease_id"].as_str().unwrap().into()),
+            SubmitRequest {
+                harness: Some("Antigravity".into()),
+                model: None,
+                ..submit_req("result", json!({ "summary": "Primary" }))
+            },
             None,
+            Some("attr-safe-audit-01".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cross_sub_err.status, 422);
+    assert_eq!(cross_sub_err.error, "missing_model_for_harness");
+
+    // Default-omitted manifest blocks single-token self-quorum even with different harness/model labels!
+    let def_sub = store
+        .submit_work(
+            agent.clone(),
+            SubmitRequest {
+                instance_id: Some("inst-agy".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..submit_req("result", json!({ "summary": "Default manifest check" }))
+            },
+            None,
+            Some("def-u1".into()),
         )
         .await
         .unwrap();
-    assert_eq!(sub_unattr["verdict"], "in_review");
-    // Even a fully attributed sibling MUST NOT verify an unattributed prior submission!
-    let verify_blocked = store
+    assert_eq!(def_sub["verdict"], "in_review");
+    let def_verify_blocked = store
         .claim_unit(
             &agent,
             ClaimRequest {
+                project: Some("default-omitted".into()),
                 kinds: Some(vec!["verify".into()]),
                 instance_id: Some("inst-claude".into()),
                 harness: Some("Claude Code".into()),
@@ -2862,14 +3007,107 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         )
         .await
         .unwrap();
-    assert!(verify_blocked["lease"].is_null());
+    assert!(
+        def_verify_blocked["lease"].is_null(),
+        "default manifest omitting distinct_fields must block single-token self-quorum"
+    );
 
-    // 3. Participant-scoped cooldowns/exclusions + per-human poison-pill quarantine
-    let c_u2_agy = store
+    // Alias parity in get_submission_participants ("agy" on lease vs "Antigravity" on agents row):
+    // Primary author submits on attr-safe-audit-01 as Claude Code / Claude Fable 5.2 -> 2 verify slots
+    let s_alias_primary = store
+        .submit_work(
+            agent.clone(),
+            SubmitRequest {
+                instance_id: Some("inst-claude-alias".into()),
+                harness: Some("Claude Code".into()),
+                model: Some("Claude Fable 5.2".into()),
+                ..submit_req("result", json!({ "summary": "Alias parity primary" }))
+            },
+            None,
+            Some("attr-safe-audit-01".into()),
+        )
+        .await
+        .unwrap();
+    let alias_v1 = s_alias_primary["spawned_units"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alias_v2 = s_alias_primary["spawned_units"][1]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Register a reviewer whose agents row has canonical "Antigravity" / "Gemini 4 Neon"
+    let r_alias = store
+        .register_agent(
+            reg_req("alias-rev", "Antigravity", "Gemini 4 Neon", None),
+            "",
+        )
+        .await
+        .unwrap();
+    let alias_rev = store
+        .authenticate(r_alias["api_token"].as_str())
+        .await
+        .unwrap();
+    let c_alias_v1 = store
+        .claim_unit(
+            &alias_rev,
+            ClaimRequest {
+                unit_id: Some(alias_v1.clone()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // Simulate a legacy lease row storing unnormalized alias "agy" with empty lease.model
+    {
+        let mut tx = store.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE leases SET harness = 'agy', model = '' WHERE lease_id = ?",
+            &[DbValue::from(
+                c_alias_v1["lease"]["lease_id"].as_str().unwrap(),
+            )],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    // A second reviewer on Cursor / Gemini 4 Neon MUST be blocked from claiming alias_v2 because
+    // get_submission_participants resolves alias "agy" == "Antigravity" and borrows "Gemini 4 Neon"!
+    let r_same_mod = store
+        .register_agent(
+            reg_req("cursor-same-mod", "Cursor", "Gemini 4 Neon", None),
+            "",
+        )
+        .await
+        .unwrap();
+    let cursor_same_mod = store
+        .authenticate(r_same_mod["api_token"].as_str())
+        .await
+        .unwrap();
+    let blocked_alias = store
+        .claim_unit(
+            &cursor_same_mod,
+            ClaimRequest {
+                unit_id: Some(alias_v2),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        blocked_alias["lease"].is_null(),
+        "get_submission_participants must match 'agy' == 'Antigravity' canonically to preserve model diversity"
+    );
+
+    // 3. Participant-scoped cooldowns/exclusions, per-account dodging caps, host-network scoping & poison-pill
+    // 3a. Host/network transient (`source_unavailable`) IS account-scoped so sibling does not re-hammer dead URL
+    let c_u3_agy = store
         .claim_unit(
             &agent,
             ClaimRequest {
-                unit_id: Some("attr-safe-audit-02".into()),
+                unit_id: Some("attr-safe-audit-03".into()),
                 instance_id: Some("inst-agy".into()),
                 harness: Some("Antigravity".into()),
                 model: Some("Gemini 4 Neon".into()),
@@ -2882,10 +3120,10 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
     store
         .release_lease(
             &agent,
-            c_u2_agy["lease"]["lease_id"].as_str().unwrap(),
+            c_u3_agy["lease"]["lease_id"].as_str().unwrap(),
             ReleaseRequest {
                 reason: "source_unavailable".into(),
-                notes: "Transient error on Antigravity".into(),
+                notes: "Upstream 503".into(),
                 program_sha256: None,
                 forecast: None,
                 instance_id: Some("inst-agy".into()),
@@ -2893,29 +3131,11 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         )
         .await
         .unwrap();
-    // Antigravity is cooled down on unit-02
-    let retry_agy = store
+    let u3_blocked_claude = store
         .claim_unit(
             &agent,
             ClaimRequest {
-                kinds: Some(vec!["execute".into()]),
-                instance_id: Some("inst-agy".into()),
-                harness: Some("Antigravity".into()),
-                model: Some("Gemini 4 Neon".into()),
-                ..ClaimRequest::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(retry_agy["lease"].is_null());
-    assert_eq!(retry_agy["diagnostics"]["in_cooldown_for_agent"], 1);
-
-    // Claude Code sibling under SAME handle CAN immediately claim unit-02!
-    let c_u2_claude = store
-        .claim_unit(
-            &agent,
-            ClaimRequest {
+                project: Some("attr-safe".into()),
                 kinds: Some(vec!["execute".into()]),
                 instance_id: Some("inst-claude".into()),
                 harness: Some("Claude Code".into()),
@@ -2926,17 +3146,17 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         )
         .await
         .unwrap();
-    assert_eq!(c_u2_claude["unit"]["id"], "attr-safe-audit-02");
+    // Should skip attr-safe-audit-03 (in account cooldown) and claim attr-safe-audit-02 instead!
+    assert_eq!(u3_blocked_claude["unit"]["id"], "attr-safe-audit-02");
 
-    // Three sibling models under SAME handle releasing `unevaluable_source` MUST NOT solo-quarantine
-    // (poison_pill_distinct_agents = 2 counts DISTINCT agent_id!).
-    let rel_claude = store
+    // 3b. Model-specific transient (`out_of_time`) IS participant-scoped, BUT capped at 3 per (agent_id, unit_id)!
+    store
         .release_lease(
             &agent,
-            c_u2_claude["lease"]["lease_id"].as_str().unwrap(),
+            u3_blocked_claude["lease"]["lease_id"].as_str().unwrap(),
             ReleaseRequest {
-                reason: "unevaluable_source".into(),
-                notes: "Claude skip".into(),
+                reason: "out_of_time".into(),
+                notes: "Claude timed out".into(),
                 program_sha256: None,
                 forecast: None,
                 instance_id: Some("inst-claude".into()),
@@ -2944,12 +3164,31 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         )
         .await
         .unwrap();
-    assert_eq!(rel_claude["quarantined"], false);
-
-    let c_u2_grok = store
+    // Claude is cooled down on unit-02
+    let retry_claude = store
         .claim_unit(
             &agent,
             ClaimRequest {
+                project: Some("attr-safe".into()),
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-claude".into()),
+                harness: Some("Claude Code".into()),
+                model: Some("Claude Fable 5.2".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(retry_claude["lease"].is_null());
+    assert_eq!(retry_claude["diagnostics"]["in_cooldown_for_agent"], 2);
+
+    // Grok (sibling #2) CAN claim unit-02 -> release out_of_time (cooldown #2 for account on unit-02)
+    let c_u2_grok_cd = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                project: Some("attr-safe".into()),
                 kinds: Some(vec!["execute".into()]),
                 instance_id: Some("inst-grok".into()),
                 harness: Some("Grok Build".into()),
@@ -2960,11 +3199,141 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         )
         .await
         .unwrap();
-    assert_eq!(c_u2_grok["unit"]["id"], "attr-safe-audit-02");
-    let rel_grok = store
+    assert_eq!(c_u2_grok_cd["unit"]["id"], "attr-safe-audit-02");
+    store
         .release_lease(
             &agent,
-            c_u2_grok["lease"]["lease_id"].as_str().unwrap(),
+            c_u2_grok_cd["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "out_of_time".into(),
+                notes: "Grok timed out".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-grok".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Antigravity (sibling #3) CAN claim unit-02 -> release out_of_time (cooldown #3 = hits cap!)
+    let c_u2_agy_cd = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                project: Some("attr-safe".into()),
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-agy".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_u2_agy_cd["unit"]["id"], "attr-safe-audit-02");
+    store
+        .release_lease(
+            &agent,
+            c_u2_agy_cd["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "out_of_time".into(),
+                notes: "Agy timed out".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-agy".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // A 4th fake rotated label under the SAME token MUST be blocked by the per-account cooldown cap (>= 3)!
+    let dodge_cd = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                project: Some("attr-safe".into()),
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-fake-4".into()),
+                harness: Some("Codex".into()),
+                model: Some("fake-rot-4".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        dodge_cd["lease"].is_null(),
+        "rotating model labels must not dodge per-account cooldown cap (>= 3)"
+    );
+
+    // 3c. Participant-scoped exclusion cap (>= 2 blocks account) + per-human poison-pill (`COUNT(DISTINCT agent_id)`)
+    // Clear cooldowns on unit-02 so we can test permanent skip exclusions cleanly
+    {
+        let mut tx = store.db.tx().await.unwrap();
+        tx.execute(
+            "DELETE FROM participant_cooldowns WHERE unit_id = 'attr-safe-audit-02'",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let c_u2_ex1 = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                project: Some("attr-safe".into()),
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-claude".into()),
+                harness: Some("Claude Code".into()),
+                model: Some("Claude Fable 5.2".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_u2_ex1["unit"]["id"], "attr-safe-audit-02");
+    let rel_ex1 = store
+        .release_lease(
+            &agent,
+            c_u2_ex1["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "unevaluable_source".into(),
+                notes: "Claude skip".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-claude".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_ex1["quarantined"], false);
+
+    // Sibling #2 CAN retry unit-02, releases `unevaluable_source` -> still NOT quarantined (1 distinct human!),
+    // AND hits the per-account exclusion cap (>= 2)!
+    let c_u2_ex2 = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                project: Some("attr-safe".into()),
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-grok".into()),
+                harness: Some("Grok Build".into()),
+                model: Some("Composer".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_u2_ex2["unit"]["id"], "attr-safe-audit-02");
+    let rel_ex2 = store
+        .release_lease(
+            &agent,
+            c_u2_ex2["lease"]["lease_id"].as_str().unwrap(),
             ReleaseRequest {
                 reason: "unevaluable_source".into(),
                 notes: "Grok skip".into(),
@@ -2976,9 +3345,31 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
         .await
         .unwrap();
     assert_eq!(
-        rel_grok["quarantined"], false,
+        rel_ex2["quarantined"], false,
         "multiple sibling models under one contributor must count as 1 poison-pill reporter"
     );
+
+    // Sibling #3 under the SAME account MUST now be blocked by the per-account exclusion cap (>= 2)!
+    let dodge_excl = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                project: Some("attr-safe".into()),
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-agy".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        dodge_excl["lease"].is_null(),
+        "rotating model labels must not dodge per-account exclusion cap (>= 2)"
+    );
+    assert_eq!(dodge_excl["diagnostics"]["excluded_for_agent"], 1);
 
     // A 2nd distinct human contributor reporting `unevaluable_source` DOES trigger quarantine.
     let r2 = store

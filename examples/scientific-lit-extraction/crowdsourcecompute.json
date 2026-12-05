@@ -8,7 +8,7 @@
   "verification": {
     "profile": "grounded_extraction",
     "quorum_size": 2,
-    "distinct_fields": ["model"],
+    "distinct_fields": ["handle", "model"],
     "require_exact_spans": true,
     "required_extraction_fields": ["drug", "relation", "target_or_disease"]
   },

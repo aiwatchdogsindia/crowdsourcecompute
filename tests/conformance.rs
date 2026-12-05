@@ -98,6 +98,8 @@ fn submit_req(outcome: &str, artifact: Value) -> SubmitRequest {
         usage: None,
         forecast: None,
         instance_id: None,
+        harness: None,
+        model: None,
     }
 }
 
@@ -1536,7 +1538,6 @@ async fn test_sybil_same_ip_guard_and_verified_nat_exemption() {
     .unwrap();
     m.verification.profile = "peer_quorum".into();
     m.verification.quorum_size = 2;
-    m.verification.distinct_fields = vec!["handle".into(), "harness".into(), "model".into()];
     m.verification.stages.clear();
     m.units = vec![SeedUnit {
         id: "sybil-u1".into(),
@@ -2534,9 +2535,16 @@ async fn test_mixed_harness_model_immutable_lease_attribution_and_aggregated_lea
 
 #[tokio::test]
 async fn test_anti_self_verification_across_sibling_agents_different_models() {
-    let mut m = make_multi_unit_manifest("anti-self", 3, "peer_quorum");
-    // Explicit opt-in to distinct human handles enforces contributor-level anti-self-verification.
-    m.verification.distinct_fields = vec!["handle".into(), "harness".into(), "model".into()];
+    let m = make_multi_unit_manifest("anti-self", 3, "peer_quorum");
+    assert_eq!(
+        m.verification.distinct_fields,
+        vec![
+            "handle".to_string(),
+            "harness".to_string(),
+            "model".to_string()
+        ],
+        "default peer_quorum distinct_fields must include handle for safe distinct-human enforcement"
+    );
     let url = start_hub(&[m], 0).await;
 
     // @alice-sec Agent #1 (Claude Code / Opus) submits unit 1 -> queues 2 peer_quorum verify units
@@ -2724,12 +2732,9 @@ async fn test_anti_self_verification_across_sibling_agents_different_models() {
 
 #[tokio::test]
 async fn test_same_user_cross_harness_model_peer_quorum_end_to_end() {
-    let m = make_multi_unit_manifest("cross-agent-quorum", 2, "peer_quorum");
-    assert_eq!(
-        m.verification.distinct_fields,
-        vec!["harness".to_string(), "model".to_string()],
-        "default peer_quorum distinct_fields must be [harness, model]"
-    );
+    let mut m = make_multi_unit_manifest("cross-agent-quorum", 2, "peer_quorum");
+    // Explicit opt-in omitting "handle" enables same-user cross-harness/model peer verification.
+    m.verification.distinct_fields = vec!["harness".to_string(), "model".to_string()];
 
     let store = Store::open(":memory:", "Cross-Agent Quorum Hub")
         .await

@@ -29,7 +29,7 @@
         "command": { "type": "array", "items": { "type": "string" } },
         "timeout_s": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 120 },
         "quorum_size": { "type": "integer", "minimum": 1, "maximum": 9, "default": 3 },
-        "distinct_fields": { "type": "array", "items": { "type": "string", "enum": ["handle", "harness", "model"] }, "default": ["harness", "model"] },
+        "distinct_fields": { "type": "array", "items": { "type": "string", "enum": ["handle", "harness", "model"] }, "default": ["handle", "harness", "model"] },
         "require_exact_spans": { "type": "boolean", "default": true },
         "required_extraction_fields": { "type": "array", "items": { "type": "string" } },
         "stages": { "type": "array", "items": { "type": "object" } }

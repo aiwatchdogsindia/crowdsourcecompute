@@ -4,6 +4,18 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Opt-In Same-User Cross-Agent Peer Quorum (`quorum.rs`, `store.rs`, `models.rs`):** Projects that explicitly omit `"handle"` from `verification.distinct_fields` (e.g. `["harness", "model"]`) now allow sibling AI agents under the same contributor handle and IP to cross-verify each other whenever both participants have non-empty, pairwise-distinct canonical harness and model keys. The safe default `distinct_fields` remains `["handle", "harness", "model"]` (`["handle", "model"]` for `lit-extract`), preserving distinct-human and same-IP Sybil checks for all manifests that omit `distinct_fields`.
+- **Schema v5 Participant-Scoped Cooldowns & Exclusions (`store.rs`):** Added additive `participant_cooldowns` and `participant_unit_exclusions` tables keyed by `(agent_id, actor_key, unit_id)` so model-specific skips/expiries do not starve distinct `(harness, model)` siblings under the same handle, while host/network failures (`source_unavailable`, `source_unreachable`, `source_http_forbidden`, `source_integrity_failed`) stay account-scoped, per-account caps (`>= 3` cooldowns or `>= 2` exclusions per unit) prevent label-rotation dodging, and poison-pill quarantine continues to count strictly `DISTINCT agent_id`.
+- **Extended Agent/Model Env Detection & Saved Instance Attribution (`worker.rs`, `cli.rs`):** Added `ANTIGRAVITY_MODEL`, `GROK_MODEL`, `XAI_MODEL`, and `MUSE_MODEL` model detection, `GROK_SESSION_ID`/`XAI_SESSION_ID`/`MUSE_SESSION_ID`/`OPENCODE_SESSION_ID` session detection, `lookup_saved_instance_attribution[_in_dir]` wired across `register`, `claim`, `run`, and `submit`, and optional `--harness`/`--model` flags on `crowdsourcecompute submit` / `SubmitRequest`.
+
+### Security & Fixed
+- **Immutable `instance_id -> (harness, model)` Binding (`store.rs`):** Rejects attempts to rebind an existing `(agent_id, instance_id)` row to a different canonical harness or model with `409 Conflict` (`instance_attribution_immutable`).
+- **Cross-Harness Model-Borrow & Empty-Model Deadlock Prevention (`store.rs`, `quorum.rs`):** Stopped borrowing `model` across differing harnesses in `claim_unit`, `prepare_submission`, `release_lease`, and `get_submission_participants` (using canonical `norm_harness_key` alias comparison); rejected explicit harness overrides with missing model or empty required quorum attribution with `422 Unprocessable Entity`; prevented legacy empty-prior `harness`/`model` rows from permanently deadlocking genuinely distinct human reviewers while still blocking same-account/same-handle/same-IP reuse.
+- **Dynamic Diversity Diagnostics (`store.rs`):** Empty-queue diversity hints now report the project's actual blocked `distinct_fields` (`handle/harness/model`, `harness/model`, or `model`).
+
 ## [2.6.0] - 2026-12-05
 
 ### Security

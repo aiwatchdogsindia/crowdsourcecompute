@@ -2791,6 +2791,8 @@ pub async fn run_worker_loop(
     continuous: bool,
     beat_interval_s: u64,
 ) -> Result<WorkerLoopStats, WorkerError> {
+    // Let the Hub resolve attribution from the client's already-registered instance/account
+    // rather than overriding a bound instance_id with ambient IDE shell environment variables.
     run_worker_loop_with_attribution(
         client,
         runner_cmd,
@@ -2798,8 +2800,8 @@ pub async fn run_worker_loop(
         max_tasks,
         continuous,
         beat_interval_s,
-        detect_coding_agent_harness(),
-        detect_coding_agent_model(),
+        None,
+        None,
     )
     .await
 }
@@ -3431,6 +3433,8 @@ pub async fn run_worker_loop_with_attribution(
                     usage,
                     forecast: None,
                     instance_id: Some(loop_instance_id.clone()),
+                    harness: harness.clone(),
+                    model: model.clone(),
                 },
             )
             .await

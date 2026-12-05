@@ -8,7 +8,7 @@
   "verification": {
     "profile": "staged_pipeline",
     "quorum_size": 3,
-    "distinct_fields": ["harness", "model"],
+    "distinct_fields": ["handle", "harness", "model"],
     "stages": [
       {
         "stage": "S1",

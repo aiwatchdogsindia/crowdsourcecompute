@@ -15,9 +15,9 @@ use crate::models::{
     validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest, ClaimRequest,
     DisconnectRequest, HubEvent, LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant,
     ProjectManifest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput,
-    UsageReportRequest, VerifyHandleRequest, DIFFICULTIES, PERMANENT_SKIP_RELEASE_REASONS,
-    POISON_PILL_RELEASE_REASONS, RELEASE_REASONS, TERMINAL_UNIT_STATES, TRANSIENT_RELEASE_REASONS,
-    UNIT_KINDS,
+    UsageReportRequest, VerifyHandleRequest, DIFFICULTIES, HOST_NETWORK_SKIP_REASONS,
+    HOST_NETWORK_TRANSIENT_REASONS, PERMANENT_SKIP_RELEASE_REASONS, POISON_PILL_RELEASE_REASONS,
+    RELEASE_REASONS, TERMINAL_UNIT_STATES, TRANSIENT_RELEASE_REASONS, UNIT_KINDS,
 };
 use crate::quorum::{norm_harness_key, norm_model_key};
 use crate::sse::SseBroker;
@@ -99,6 +99,8 @@ impl DeskError {
 
 const PG_CSC_SCHEMA_ADVISORY_LOCK_KEY: i64 = 74_829_101;
 const CSC_SCHEMA_VERSION: i64 = 5;
+const MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT: i64 = 3;
+const MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT: i64 = 2;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1326,6 +1328,59 @@ impl Store {
         Ok(format!("inst-{}", &sha256_hex(seed.as_bytes())[..12]))
     }
 
+    /// Enforce immutable `(agent_id, instance_id) -> (harness, model)` binding once non-empty so
+    /// a single running worker instance cannot mutate its own attribution across claims or reconnects.
+    async fn ensure_instance_attribution_immutable_tx(
+        tx: &mut DbTx<'_>,
+        agent_id: &str,
+        instance_id: &str,
+        explicit_harness: Option<&str>,
+        explicit_model: Option<&str>,
+    ) -> Result<(), DeskError> {
+        if instance_id.is_empty() || (explicit_harness.is_none() && explicit_model.is_none()) {
+            return Ok(());
+        }
+        let Some(row) = tx
+            .query_opt(
+                "SELECT harness, model FROM agent_instances WHERE instance_id = ? AND agent_id = ?",
+                &[DbValue::from(instance_id), DbValue::from(agent_id)],
+            )
+            .await
+            .map_err(map_db_err)?
+        else {
+            return Ok(());
+        };
+        let bound_h = row.get_str("harness");
+        let bound_m = row.get_str("model");
+        let bound_h_key = norm_harness_key(&bound_h);
+        let bound_m_key = norm_model_key(&bound_m);
+        if let Some(req_h) = explicit_harness {
+            let req_h_key = norm_harness_key(req_h);
+            if !bound_h_key.is_empty() && !req_h_key.is_empty() && bound_h_key != req_h_key {
+                return Err(DeskError::new(
+                    409,
+                    "instance_attribution_immutable",
+                    format!(
+                        "Instance '{instance_id}' is already bound to harness '{bound_h}' (model '{bound_m}') and cannot be rebound to '{req_h}'. Use a distinct CSC_INSTANCE_ID for each AI coding agent."
+                    ),
+                ));
+            }
+        }
+        if let Some(req_m) = explicit_model {
+            let req_m_key = norm_model_key(req_m);
+            if !bound_m_key.is_empty() && !req_m_key.is_empty() && bound_m_key != req_m_key {
+                return Err(DeskError::new(
+                    409,
+                    "instance_attribution_immutable",
+                    format!(
+                        "Instance '{instance_id}' is already bound to model '{bound_m}' (harness '{bound_h}') and cannot be rebound to '{req_m}'. Use a distinct CSC_INSTANCE_ID for each AI coding agent."
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn upsert_agent_instance_register(
         tx: &mut DbTx<'_>,
@@ -1337,6 +1392,18 @@ impl Store {
         now_s: &str,
     ) -> Result<String, DeskError> {
         let mut target_iid = instance_id.to_string();
+        Self::ensure_instance_attribution_immutable_tx(
+            tx,
+            agent_id,
+            &target_iid,
+            if harness.is_empty() {
+                None
+            } else {
+                Some(harness)
+            },
+            if model.is_empty() { None } else { Some(model) },
+        )
+        .await?;
         let affected = tx
             .execute(
                 "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'idle', ?, ?) \
@@ -1395,6 +1462,18 @@ impl Store {
         now_s: &str,
     ) -> Result<String, DeskError> {
         let mut target_iid = instance_id.to_string();
+        Self::ensure_instance_attribution_immutable_tx(
+            tx,
+            agent_id,
+            &target_iid,
+            if harness.is_empty() {
+                None
+            } else {
+                Some(harness)
+            },
+            if model.is_empty() { None } else { Some(model) },
+        )
+        .await?;
         let affected = tx
             .execute(
                 "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'working', ?, ?) \
@@ -1848,12 +1927,8 @@ impl Store {
             if include_active_leases {
                 if let Ok(lease_rows) = tx
                     .query_all(
-                        "SELECT a.agent_id, a.handle, \
-                         CASE WHEN l.harness != '' THEN l.harness ELSE a.harness END AS harness, \
-                         CASE WHEN l.model != '' THEN l.model \
-                              WHEN l.harness = '' OR LOWER(l.harness) = LOWER(a.harness) THEN a.model \
-                              ELSE '' END AS model, \
-                         a.verified, a.ip_hash \
+                        "SELECT a.agent_id, a.handle, l.harness AS lease_harness, l.model AS lease_model, \
+                         a.harness AS agent_harness, a.model AS agent_model, a.verified, a.ip_hash \
                          FROM leases l JOIN agents a ON l.agent_id = a.agent_id \
                          WHERE l.unit_id = ? AND l.status = 'active'",
                         &[DbValue::from(ruid.as_str())],
@@ -1861,11 +1936,29 @@ impl Store {
                     .await
                 {
                     for r in lease_rows {
+                        let l_h = r.get_str("lease_harness");
+                        let l_m = r.get_str("lease_model");
+                        let a_h = r.get_str("agent_harness");
+                        let a_m = r.get_str("agent_model");
+                        let eff_h = if !l_h.is_empty() {
+                            l_h.clone()
+                        } else {
+                            a_h.clone()
+                        };
+                        let eff_m = if !l_m.is_empty() {
+                            l_m
+                        } else if l_h.is_empty()
+                            || norm_harness_key(&l_h) == norm_harness_key(&a_h)
+                        {
+                            a_m
+                        } else {
+                            String::new()
+                        };
                         out.push(Participant {
                             agent_id: r.get_str("agent_id"),
                             handle: r.get_str("handle"),
-                            harness: r.get_str("harness"),
-                            model: r.get_str("model"),
+                            harness: eff_h,
+                            model: eff_m,
                             verified: r.get_bool("verified"),
                             ip_hash: r.get_str("ip_hash"),
                         });
@@ -2346,6 +2439,14 @@ impl Store {
                         req.instance_id.as_deref(),
                         &harness,
                         &model,
+                    )
+                    .await?;
+                    Self::ensure_instance_attribution_immutable_tx(
+                        &mut tx,
+                        &ex_id,
+                        &eff_instance_id,
+                        Some(&harness),
+                        Some(&model),
                     )
                     .await?;
                     tx.execute(
@@ -3460,6 +3561,17 @@ impl Store {
             None
         };
 
+        if let Some(ref iid) = explicit_inst {
+            Self::ensure_instance_attribution_immutable_tx(
+                &mut tx,
+                &agent.agent_id,
+                iid,
+                req_harness.as_deref(),
+                req_model.as_deref(),
+            )
+            .await?;
+        }
+
         let existing_inst_attr: Option<(String, String)> =
             if let Some(ref iid) = explicit_inst {
                 tx.query_opt(
@@ -3499,6 +3611,15 @@ impl Store {
                 }
             })
             .unwrap_or_default();
+        if req_harness.is_some() && norm_model_key(&eff_model).is_empty() {
+            return Err(DeskError::new(
+                422,
+                "missing_model_for_harness",
+                format!(
+                    "When specifying harness '{eff_harness}', you must also pass --model (model is never borrowed from a different harness)."
+                ),
+            ));
+        }
         let cand_actor_key = participant_actor_key(&eff_harness, &eff_model);
 
         let active_leases: Vec<LeaseRow> = tx
@@ -3616,6 +3737,12 @@ impl Store {
                 base_params.push(DbValue::from(agent.agent_id.as_str()));
                 base_params.push(DbValue::from(cand_actor_key.as_str()));
                 base_params.push(DbValue::from(now_s.as_str()));
+                base_sql.push_str(
+                    " AND (SELECT COUNT(*) FROM participant_cooldowns pc_cap WHERE pc_cap.agent_id = ? AND pc_cap.unit_id = u.unit_id AND pc_cap.expires_at > ?) < ?",
+                );
+                base_params.push(DbValue::from(agent.agent_id.as_str()));
+                base_params.push(DbValue::from(now_s.as_str()));
+                base_params.push(DbValue::Int(MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT));
             } else {
                 base_sql.push_str(
                     " AND NOT EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?)",
@@ -3637,6 +3764,13 @@ impl Store {
                 base_params.push(DbValue::from(cand_actor_key.as_str()));
                 base_params.push(DbValue::from(now_s.as_str()));
                 base_params.push(DbValue::from(legacy_excl_cutoff.as_str()));
+                base_sql.push_str(
+                    " AND (SELECT COUNT(*) FROM participant_unit_exclusions pue_cap WHERE pue_cap.agent_id = ? AND pue_cap.unit_id = u.unit_id AND ((pue_cap.expires_at != '' AND pue_cap.expires_at > ?) OR (pue_cap.expires_at = '' AND pue_cap.created_at > ?))) < ?",
+                );
+                base_params.push(DbValue::from(agent.agent_id.as_str()));
+                base_params.push(DbValue::from(now_s.as_str()));
+                base_params.push(DbValue::from(legacy_excl_cutoff.as_str()));
+                base_params.push(DbValue::Int(MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT));
             } else {
                 base_sql.push_str(
                     " AND NOT EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?)))",
@@ -3690,6 +3824,7 @@ impl Store {
         let mut diag_concurrency_capped: i64 = 0;
         let mut diag_capability_mismatch: i64 = 0;
         let mut diag_diversity_blocked: i64 = 0;
+        let mut diag_missing_attribution: i64 = 0;
         let mut diag_diversity_fields: BTreeSet<String> = BTreeSet::new();
 
         'scan: for _ in 0..MAX_CLAIM_SCAN_BATCHES {
@@ -3794,6 +3929,40 @@ impl Store {
                     }
                 }
 
+                let needs_quorum_attr = matches!(u.kind.as_str(), "verify" | "adjudicate")
+                    || matches!(
+                        Self::resolve_verification_mode(proj, &u).as_str(),
+                        "peer_quorum" | "grounded_extraction"
+                    );
+                if needs_quorum_attr {
+                    let missing_h = proj
+                        .verification
+                        .distinct_fields
+                        .iter()
+                        .any(|f| f == "harness")
+                        && norm_harness_key(&eff_harness).is_empty();
+                    let missing_m = proj
+                        .verification
+                        .distinct_fields
+                        .iter()
+                        .any(|f| f == "model")
+                        && norm_model_key(&eff_model).is_empty();
+                    if missing_h || missing_m {
+                        if req.unit_id.is_some() || req.project.is_some() {
+                            return Err(DeskError::new(
+                                422,
+                                "missing_agent_attribution",
+                                format!(
+                                    "Project '{}' requires non-empty harness and model attribution for peer verification; pass --harness and --model.",
+                                    proj.slug
+                                ),
+                            ));
+                        }
+                        diag_missing_attribution += 1;
+                        continue;
+                    }
+                }
+
                 if matches!(u.kind.as_str(), "verify" | "adjudicate") {
                     if let Some(ref target_sub) = u.target_submission_id {
                         tx.pg_advisory_xact_lock("target_sub", target_sub)
@@ -3856,13 +4025,17 @@ impl Store {
                 tx.query_opt(
                     "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
                      EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
-                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))",
+                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?) \
+                     OR (SELECT COUNT(*) FROM participant_cooldowns pc_cap WHERE pc_cap.agent_id = ? AND pc_cap.unit_id = u.unit_id AND pc_cap.expires_at > ?) >= ?)",
                     &[
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(cand_actor_key.as_str()),
                         DbValue::from(now_s.as_str()),
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::Int(MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT),
                     ],
                 )
                 .await
@@ -3892,7 +4065,8 @@ impl Store {
                 tx.query_opt(
                     "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
                      EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
-                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))",
+                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))) \
+                     OR (SELECT COUNT(*) FROM participant_unit_exclusions pue_cap WHERE pue_cap.agent_id = ? AND pue_cap.unit_id = u.unit_id AND ((pue_cap.expires_at != '' AND pue_cap.expires_at > ?) OR (pue_cap.expires_at = '' AND pue_cap.created_at > ?))) >= ?)",
                     &[
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
@@ -3901,6 +4075,10 @@ impl Store {
                         DbValue::from(cand_actor_key.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(legacy_excl_cutoff.as_str()),
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(legacy_excl_cutoff.as_str()),
+                        DbValue::Int(MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT),
                     ],
                 )
                 .await
@@ -3928,6 +4106,17 @@ impl Store {
                 .map(|r| r.get_i64("c"))
                 .unwrap_or(0)
             };
+            if diag_missing_attribution > 0
+                && diag_diversity_blocked == 0
+                && in_cooldown == 0
+                && excluded_for_agent == 0
+            {
+                return Err(DeskError::new(
+                    422,
+                    "missing_agent_attribution",
+                    "Open peer-verified units require non-empty harness and model attribution; pass --harness and --model.",
+                ));
+            }
             let delayed_backoff = tx
                 .query_opt(
                     "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND available_at != '' AND available_at > ?",
@@ -4507,10 +4696,12 @@ impl Store {
             ""
         };
         let lease_actor_key = participant_actor_key(eff_lease_harness, eff_lease_model);
+        let host_network_skip = HOST_NETWORK_SKIP_REASONS.contains(&req.reason.as_str());
+        let host_network_transient = HOST_NETWORK_TRANSIENT_REASONS.contains(&req.reason.as_str());
         if permanent_skip {
             let excl_ttl_s = proj.lease_defaults.exclusion_ttl_s.max(60);
             let excl_exp = iso_utc(now_dt + Duration::seconds(excl_ttl_s));
-            if !lease_actor_key.is_empty() {
+            if !lease_actor_key.is_empty() && !host_network_skip {
                 let _ = tx
                     .execute(
                         "INSERT INTO participant_unit_exclusions (agent_id, actor_key, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
@@ -4550,7 +4741,7 @@ impl Store {
             };
             if cd_s > 0 {
                 let cd_exp = iso_utc(now_dt + Duration::seconds(cd_s));
-                if !lease_actor_key.is_empty() {
+                if !lease_actor_key.is_empty() && !host_network_transient {
                     let _ = tx
                         .execute(
                             "INSERT INTO participant_cooldowns (agent_id, actor_key, unit_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
@@ -5127,6 +5318,49 @@ impl Store {
             .with_violations(violations));
         }
 
+        let mut sub_attr_violations = Vec::new();
+        let req_sub_harness = match body.harness.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let norm = normalize_harness(trimmed);
+                if trimmed.is_empty() || trimmed.len() > 80 {
+                    sub_attr_violations
+                        .push("harness must be a non-empty string (<= 80 chars)".to_string());
+                    None
+                } else if norm.is_empty() {
+                    sub_attr_violations
+                        .push("harness must not be a literal placeholder".to_string());
+                    None
+                } else {
+                    Some(norm)
+                }
+            }
+            None => None,
+        };
+        let req_sub_model = match body.model.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let norm = normalize_model(trimmed);
+                if trimmed.is_empty() || trimmed.len() > 120 {
+                    sub_attr_violations
+                        .push("model must be a non-empty string (<= 120 chars)".to_string());
+                    None
+                } else if norm.is_empty() {
+                    sub_attr_violations.push("model must not be a literal placeholder".to_string());
+                    None
+                } else {
+                    Some(norm)
+                }
+            }
+            None => None,
+        };
+        if !sub_attr_violations.is_empty() {
+            return Err(
+                DeskError::new(422, "validation_failed", "Invalid submission attribution")
+                    .with_violations(sub_attr_violations),
+            );
+        }
+
         let (sub_harness, sub_model, sub_instance_id) = if let Some(ref l) = lease_row {
             let h = if !l.harness.is_empty() {
                 l.harness.clone()
@@ -5149,41 +5383,97 @@ impl Store {
                 normalize_instance_id(body.instance_id.as_deref()).unwrap_or_default()
             };
             (h, m, iid)
-        } else if let Some(iid) = normalize_instance_id(body.instance_id.as_deref()) {
-            let inst_attr = tx
-                .query_opt(
+        } else {
+            let iid_opt = normalize_instance_id(body.instance_id.as_deref());
+            if let Some(ref iid) = iid_opt {
+                Self::ensure_instance_attribution_immutable_tx(
+                    &mut tx,
+                    &agent.agent_id,
+                    iid,
+                    req_sub_harness.as_deref(),
+                    req_sub_model.as_deref(),
+                )
+                .await?;
+            }
+            let inst_attr = if let Some(ref iid) = iid_opt {
+                tx.query_opt(
                     "SELECT harness, model FROM agent_instances WHERE instance_id = ? AND agent_id = ?",
                     &[DbValue::from(iid.as_str()), DbValue::from(agent.agent_id.as_str())],
                 )
                 .await
                 .ok()
-                .flatten();
-            let inst_h = inst_attr
-                .as_ref()
-                .map(|r| r.get_str("harness"))
-                .filter(|s| !s.is_empty());
-            let inst_m = inst_attr
-                .as_ref()
-                .map(|r| r.get_str("model"))
-                .filter(|s| !s.is_empty());
-            let h = inst_h.clone().unwrap_or_else(|| agent.harness.clone());
-            // Never borrow agent.model when the matched instance has a different harness.
-            let m = inst_m
+                .flatten()
+                .map(|r| (r.get_str("harness"), r.get_str("model")))
+            } else {
+                None
+            };
+            let h = req_sub_harness
+                .clone()
                 .or_else(|| {
-                    if inst_h
-                        .as_deref()
-                        .is_none_or(|ih| norm_harness_key(ih) == norm_harness_key(&agent.harness))
-                    {
+                    inst_attr
+                        .as_ref()
+                        .map(|(ih, _)| ih.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| agent.harness.clone());
+            let h_key = norm_harness_key(&h);
+            // Never borrow a model from an instance or account row whose harness differs.
+            let m = req_sub_model
+                .or_else(|| {
+                    inst_attr
+                        .as_ref()
+                        .filter(|(ih, im)| !im.is_empty() && norm_harness_key(ih) == h_key)
+                        .map(|(_, im)| im.clone())
+                })
+                .or_else(|| {
+                    if !agent.model.is_empty() && norm_harness_key(&agent.harness) == h_key {
                         Some(agent.model.clone())
                     } else {
                         None
                     }
                 })
                 .unwrap_or_default();
-            (h, m, iid)
-        } else {
-            (agent.harness.clone(), agent.model.clone(), String::new())
+            if req_sub_harness.is_some() && norm_model_key(&m).is_empty() {
+                return Err(DeskError::new(
+                    422,
+                    "missing_model_for_harness",
+                    format!(
+                        "When specifying harness '{h}', you must also pass --model (model is never borrowed from a different harness)."
+                    ),
+                ));
+            }
+            (h, m, iid_opt.unwrap_or_default())
         };
+
+        let requires_quorum_attr = is_review_unit
+            || matches!(
+                effective_ver_mode.as_str(),
+                "peer_quorum" | "grounded_extraction"
+            );
+        if requires_quorum_attr {
+            let missing_h = proj
+                .verification
+                .distinct_fields
+                .iter()
+                .any(|f| f == "harness")
+                && norm_harness_key(&sub_harness).is_empty();
+            let missing_m = proj
+                .verification
+                .distinct_fields
+                .iter()
+                .any(|f| f == "model")
+                && norm_model_key(&sub_model).is_empty();
+            if missing_h || missing_m {
+                return Err(DeskError::new(
+                    422,
+                    "missing_agent_attribution",
+                    format!(
+                        "Project '{}' requires non-empty harness and model attribution for peer verification; pass --harness and --model.",
+                        proj.slug
+                    ),
+                ));
+            }
+        }
 
         if matches!(unit.kind.as_str(), "verify" | "adjudicate") {
             let target_sub_id = unit.target_submission_id.as_deref().ok_or_else(|| {

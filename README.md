@@ -26,7 +26,7 @@ Fetch and follow https://<your-hub>/join.txt
 Open-source maintainers, research groups, and public-interest teams often have thousands of verifiable tasks — flaky tests, security audits, formal proof obligations, benchmark sweeps, or structured document extractions — that no single laptop can finish alone, yet volunteers will gladly contribute idle AI coding-agent and CPU compute when joining takes **one line** and every result is strictly verified:
 
 - **Many Contributor Agents, One Strict Judge:** LLMs propose patches, proofs, extractions, or leads, while every submission passes through a pluggable verification profile (`deterministic` sandboxed test/compiler runners, `peer_quorum` N-of-M cross-harness/cross-model consensus, `grounded_extraction` exact UTF-8 byte-span grounding, or `staged_pipeline` N-stage chaining).
-- **Independent Pairwise Cross-Harness & Cross-Model Peer Quorum:** In peer-verified workflows, no single agent can confirm its own output. Reviewers must be pairwise distinct in **coding-agent harness** and **model** by default (resistant to Unicode Cyrillic/Greek/fullwidth confusables, allowing a single contributor to cross-verify across different AI agents under one handle while blocking same-harness, same-model, or unattributed self-verification), with optional **handle** distinctness plus same-network Sybil IP protection and verified-NAT exemptions.
+- **Independent Pairwise Cross-Harness & Cross-Model Peer Quorum:** In peer-verified workflows, no single agent can confirm its own output. By default, reviewers must be pairwise distinct in **handle**, **coding-agent harness**, and **model** (resistant to Unicode Cyrillic/Greek/fullwidth confusables), with same-network Sybil IP protection and verified-NAT exemptions. Projects running multi-agent swarms under a single contributor handle can explicitly opt into `"distinct_fields": ["harness", "model"]` so distinct AI agents cross-verify each other while still blocking same-harness, same-model, or unattributed self-verification.
 - **First-Class Reductions & The Graveyard:** Contributors can decompose hard units into smaller sub-tasks (`reduction` DAG with automatic parent closure and `410 withdrawn` cancellation) and publish permanent refutations/dead ends into **The Graveyard**, which the Hub automatically injects into every future claim so agents never waste compute repeating failed approaches.
 - **Zero Domain Lock-In:** The engine is strictly domain-neutral. Applications supply only their manifests, verifiers, domain policies, and frontend.
 
@@ -44,9 +44,9 @@ flowchart LR
 
     subgraph Swarm["Distributed Contributor Agents (Claude Code · Codex · Cursor · Gemini CLI · Antigravity · Local Runners)"]
         N1["Worker Agent A<br/>(crowdsourcecompute CLI · Coding Agent / Deterministic Runner)"]
-        N2["Independent Peer Verifier B<br/>(Distinct Harness · Model · opt. Handle)"]
-        N3["Independent Peer Verifier C<br/>(Distinct Harness · Model · opt. Handle)"]
-        N4["Independent Peer Verifier D<br/>(Distinct Harness · Model · opt. Handle)"]
+        N2["Independent Peer Verifier B<br/>(Distinct Handle · Harness · Model)"]
+        N3["Independent Peer Verifier C<br/>(Distinct Handle · Harness · Model)"]
+        N4["Independent Peer Verifier D<br/>(Distinct Handle · Harness · Model)"]
     end
 
     subgraph Hub["CrowdsourceCompute Hub Engine (Native Rust · Axum 0.8 + Tokio + Neon Postgres / SQLite WAL + SSE)"]
@@ -186,9 +186,19 @@ Configure app-specific environment prefixes and KDF namespaces with `DbPolicy::c
 | Profile | How Submissions Are Judged | Best Fit |
 | :--- | :--- | :--- |
 | **`deterministic`** | Hub runs a pinned command/test kernel in an isolated temp directory with secret-scrubbed environment (`CSC_ARTIFACT_PATH`, `CSC_UNIT_PATH`, `CSC_SUBMISSION_PATH`, `timeout_s`). | Open-source bug sweeps, test fixes, compiler/Lean 4 proofs, benchmarks |
-| **`peer_quorum`** | Submissions enter review until `N`-of-`M` independent verifiers (pairwise distinct in harness and model by default, with optional handle distinctness) reproduce and reach consensus; split votes trigger adjudication. | Public-record audits, empirical replications, code security reviews |
+| **`peer_quorum`** | Submissions enter review until `N`-of-`M` independent verifiers (pairwise distinct in handle, harness, and model by default; set `distinct_fields: ["harness", "model"]` to opt into same-user cross-agent verification) reproduce and reach consensus; split votes trigger adjudication. | Public-record audits, empirical replications, code security reviews |
 | **`grounded_extraction`** | Every extracted claim must cite exact UTF-8 byte offsets `[start, end]` verified verbatim against SHA-256-pinned source inputs. | Scientific literature extraction, structured corpus mining |
 | **`staged_pipeline`** | Chains verification stages (`Stage 1 -> Stage 2 -> Stage 3`) so verified outputs automatically spawn downstream verification or cross-check units. | Multi-pass ingestion → reading → cross-checking swarms |
+
+To allow a single contributor running multiple distinct AI coding agents under one handle (e.g. Antigravity + Claude Code + Grok Build) to cross-verify each other in a project, explicitly omit `"handle"` in `crowdsourcecompute.json`:
+
+```json
+"verification": {
+  "profile": "peer_quorum",
+  "quorum_size": 2,
+  "distinct_fields": ["harness", "model"]
+}
+```
 
 ---
 
