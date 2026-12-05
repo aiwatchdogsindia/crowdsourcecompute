@@ -49,7 +49,10 @@ pub const RELEASE_REASONS: &[&str] = &[
     "out_of_time",
     "missing_prerequisite",
     "invalid_unit",
+    "unevaluable_source",
     "source_unavailable",
+    "source_unreachable",
+    "source_http_forbidden",
     "source_integrity_failed",
     "content_not_found",
     "policy_blocked",
@@ -65,6 +68,8 @@ pub const RELEASE_REASONS: &[&str] = &[
 /// agent for `exclusion_ttl_s` (default 24h) while keeping the unit open for peers.
 pub const PERMANENT_SKIP_RELEASE_REASONS: &[&str] = &[
     "source_integrity_failed",
+    "source_http_forbidden",
+    "unevaluable_source",
     "content_not_found",
     "invalid_unit",
     "policy_blocked",
@@ -76,8 +81,13 @@ pub const PERMANENT_SKIP_RELEASE_REASONS: &[&str] = &[
 /// Transient release reasons: apply a short per-agent cooldown (`transient_cooldown_s`,
 /// default 5m) rather than a long exclusion so temporary upstream/network glitches never
 /// permanently starve active contributors.
-pub const TRANSIENT_RELEASE_REASONS: &[&str] =
-    &["source_unavailable", "out_of_time", "interrupted", "other"];
+pub const TRANSIENT_RELEASE_REASONS: &[&str] = &[
+    "source_unavailable",
+    "source_unreachable",
+    "out_of_time",
+    "interrupted",
+    "other",
+];
 
 /// Release reasons indicating the worker is disconnecting/stopping rather than claiming another unit.
 pub fn is_disconnect_release_reason(reason: &str) -> bool {
@@ -100,10 +110,11 @@ pub fn is_disconnect_release_reason(reason: &str) -> bool {
 
 /// Deterministic unworkable-unit reasons that count toward multi-agent poison-pill
 /// auto-quarantine (once `poison_pill_distinct_agents` distinct agents confirm failure).
-/// Client-specific policy blocks (`policy_blocked`) are excluded so local runner rules
-/// never quarantine valid units for other contributors.
+/// Client-specific policy/geo-block reasons (`policy_blocked`, `source_http_forbidden`) are
+/// excluded so local runner rules or regional IP blocks never quarantine valid units for peers.
 pub const POISON_PILL_RELEASE_REASONS: &[&str] = &[
     "source_integrity_failed",
+    "unevaluable_source",
     "content_not_found",
     "invalid_unit",
 ];

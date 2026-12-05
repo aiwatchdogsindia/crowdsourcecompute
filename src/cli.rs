@@ -1031,14 +1031,24 @@ pub async fn run() -> Result<u8, String> {
         }
         Commands::Fingerprint { target } => {
             if crate::models::is_safe_fetch_url(&target) {
-                let bytes = reqwest::Client::new()
-                    .get(&target)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .bytes()
-                    .await
+                let http = reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(20))
+                    .timeout(std::time::Duration::from_secs(60))
+                    .user_agent(format!(
+                        "crowdsourcecompute-cli/{}",
+                        crate::PROTOCOL_VERSION
+                    ))
+                    .build()
                     .map_err(|e| e.to_string())?;
+                let resp = http.get(&target).send().await.map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!(
+                        "Failed to fetch '{}' for fingerprinting: HTTP {}",
+                        target,
+                        resp.status()
+                    ));
+                }
+                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
                 jprint(
                     &json!({ "url": target, "bytes": bytes.len(), "sha256": sha256_hex(&bytes) }),
                 );
