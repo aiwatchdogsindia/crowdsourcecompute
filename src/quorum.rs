@@ -40,13 +40,23 @@ pub fn fold_confusable_char(ch: char) -> char {
     }
 }
 
-/// Produce a canonical hyphen-normalized independence key after NFKC normalization and
-/// homoglyph folding so trivial punctuation/wrapper/homoglyph tricks collapse to the same key.
+/// Strip Unicode control (`Cc`), invisible format (`Cf`, e.g. ZWSP/WJ/SHY/bidi), and
+/// nonspacing combining marks (`Mn`) after NFKD decomposition.
+pub fn strip_invisible_and_marks(raw: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}\p{Mn}]").expect("valid Cc/Cf/Mn regex"));
+    let nfkd: String = raw.trim().nfkd().collect();
+    re.replace_all(&nfkd, "").into_owned()
+}
+
+/// Produce a canonical hyphen-normalized independence key after NFKD normalization, stripping
+/// invisible/format/combining chars, and homoglyph folding so trivial punctuation/wrapper/
+/// zero-width/homoglyph tricks collapse to the same key.
 pub fn canonical_independence_key(raw: &str) -> String {
-    let nfkc: String = raw.trim().nfkc().collect();
-    let mut out = String::with_capacity(nfkc.len());
+    let cleaned = strip_invisible_and_marks(raw);
+    let mut out = String::with_capacity(cleaned.len());
     let mut prev_sep = false;
-    for ch in nfkc.chars() {
+    for ch in cleaned.chars() {
         let lower = fold_confusable_char(ch);
         if lower.is_ascii_alphanumeric() {
             out.push(lower);
@@ -89,21 +99,18 @@ pub fn canonical_coding_agent_alias(normalized_space_key: &str) -> Option<&'stat
     }
 }
 
-/// Normalize a raw harness/model string into an independence comparison key (confusable-safe).
+/// Normalize a raw harness string into an independence comparison key (confusable-safe,
+/// zero-width-safe, and punctuation-safe: folds homoglyphs and separators BEFORE alias lookup).
 pub fn norm_harness_key(raw: &str) -> String {
-    let space_key = space_collapse_re()
-        .replace_all(
-            &raw.trim()
-                .nfkc()
-                .collect::<String>()
-                .to_lowercase()
-                .replace(['-', '_'], " "),
-            " ",
-        )
-        .trim()
-        .to_string();
-    let canonical = canonical_coding_agent_alias(&space_key).unwrap_or(raw);
-    canonical_independence_key(canonical)
+    let folded = canonical_independence_key(raw);
+    if folded.is_empty() {
+        return String::new();
+    }
+    let space_key = folded.replace('-', " ");
+    match canonical_coding_agent_alias(&space_key) {
+        Some(alias) => canonical_independence_key(alias),
+        None => folded,
+    }
 }
 
 pub fn norm_model_key(raw: &str) -> String {
@@ -114,11 +121,6 @@ pub fn norm_handle_key(raw: &str) -> String {
     canonical_independence_key(raw)
 }
 
-fn space_collapse_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+").expect("valid ws regex"))
-}
-
 /// Enforce pairwise diversity across `distinct_fields` (`handle`, `harness`, `model`) using
 /// homoglyph-safe canonical independence keys, plus the same-network Sybil IP guard
 /// (with verified-NAT exemption for two independently verified contributors).
@@ -127,6 +129,19 @@ pub fn check_pairwise_independence(
     candidate: &Participant,
     distinct_fields: &[String],
 ) -> Result<(), String> {
+    for field in distinct_fields {
+        let c_val = match field.as_str() {
+            "handle" => norm_handle_key(&candidate.handle),
+            "harness" => norm_harness_key(&candidate.harness),
+            "model" => norm_model_key(&candidate.model),
+            _ => continue,
+        };
+        if c_val.is_empty() {
+            return Err(format!(
+                "pairwise diversity violation on '{field}': candidate '{field}' has an empty canonical independence key"
+            ));
+        }
+    }
     for prior in existing {
         if !candidate.agent_id.is_empty() && prior.agent_id == candidate.agent_id {
             return Err("agent cannot verify or re-verify the same submission".to_string());
@@ -157,7 +172,12 @@ pub fn check_pairwise_independence(
                 ),
                 _ => continue,
             };
-            if !p_val.is_empty() && !c_val.is_empty() && p_val == c_val {
+            if c_val.is_empty() {
+                return Err(format!(
+                    "pairwise diversity violation on '{field}': candidate '{field}' has an empty canonical independence key"
+                ));
+            }
+            if !p_val.is_empty() && p_val == c_val {
                 return Err(format!(
                     "pairwise diversity violation on '{field}': '{c_val}' already participated in this submission"
                 ));

@@ -3,7 +3,7 @@
   "$id": "https://crowdsourcecompute.com/schemas/project-manifest.schema.json",
   "title": "CrowdsourceCompute Project Manifest (crowdsourcecompute.json)",
   "type": "object",
-  "required": ["protocol", "slug", "title", "summary", "verification", "units"],
+  "required": ["protocol", "slug", "title", "summary", "verification"],
   "properties": {
     "protocol": { "type": "string", "const": "crowdsourcecompute/1.0" },
     "slug": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$" },

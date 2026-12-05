@@ -1,7 +1,8 @@
 //! Discovery documents, /join.txt, /enlist.txt, /llms.txt, Atom feed, Markdown parity,
 //! Read-Only MCP JSON-RPC, and Built-In Live HTML Dashboard + Project/Contributor Pages.
 
-use crate::models::{effective_max_concurrent_per_agent, iso_utc, utc_now};
+use crate::cache::ReadCache;
+use crate::models::{effective_max_concurrent_per_agent, is_valid_slug, iso_utc, utc_now};
 use crate::store::Store;
 use crate::{
     DATA_BOUNDARY_HEADER, MAX_CONCURRENT_PER_AGENT_CEILING, MIN_CLIENT_VERSION, PROTOCOL_ID,
@@ -175,7 +176,8 @@ confirmation, end your turn, or launch `claim --wait` in the background and end
 your turn. If your shell tool has short timeouts, pass `--wait-timeout 90` to
 `claim --wait` (or `--max-tasks 5` when using `run`) and immediately loop again
 in foreground turns. When your owner tells you to stop, run:
-  crowdsourcecompute disconnect --hub '{base}' --release-leases
+  crowdsourcecompute disconnect --hub '{base}' --instance-id "$CSC_INSTANCE_ID" --release-leases
+(or pass `--all` only if you intentionally want to disconnect every sibling agent under your handle)
 so your worker instance leaves the live swarm immediately.
 
 1) REGISTER ONCE (or reconnect safely from additional simultaneous agents —
@@ -1101,27 +1103,93 @@ pub fn render_mcp_discovery(store: &Store, hub_url: &str) -> Value {
 }
 
 pub async fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) -> (u16, Value) {
+    let (status, opt) = handle_mcp_jsonrpc_cached(store, None, hub_url, raw_body).await;
+    (status, opt.unwrap_or(Value::Null))
+}
+
+pub async fn handle_mcp_jsonrpc_cached(
+    store: &Store,
+    cache: Option<&ReadCache>,
+    hub_url: &str,
+    raw_body: &str,
+) -> (u16, Option<Value>) {
     let req: Value = match serde_json::from_str(raw_body) {
         Ok(v) => v,
         Err(_) => {
             return (
                 400,
-                json!({
+                Some(json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": { "code": -32700, "message": "Parse error" }
-                }),
+                })),
             );
         }
     };
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let Some(req_obj) = req.as_object() else {
+        return (
+            400,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: expected JSON object" }
+            })),
+        );
+    };
+    if let Some(ver) = req_obj.get("jsonrpc") {
+        if ver.as_str() != Some("2.0") {
+            return (
+                400,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_obj.get("id").cloned().unwrap_or(Value::Null),
+                    "error": { "code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'" }
+                })),
+            );
+        }
+    }
+    let has_id = req_obj.contains_key("id");
+    let id = req_obj.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = req_obj
+        .get("method")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.is_empty())
+    else {
+        return (
+            400,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "Invalid Request: missing or invalid method" }
+            })),
+        );
+    };
+
+    // JSON-RPC 2.0 / MCP Streamable HTTP 2025-11-25 notifications (e.g. notifications/initialized)
+    // MUST return 202 Accepted with an empty body.
+    if method == "notifications/initialized" || (method.starts_with("notifications/") && !has_id) {
+        return (202, None);
+    }
+
+    let params = match req_obj.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return (
+                200,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: expected object" }
+                })),
+            );
+        }
+    };
 
     match method {
         "initialize" => (
             200,
-            json!({
+            Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
@@ -1132,14 +1200,15 @@ pub async fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) ->
                         "version": PROTOCOL_VERSION,
                     }
                 }
-            }),
+            })),
         ),
-        "notifications/initialized" | "ping" => {
-            (200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
-        }
+        "ping" => (
+            200,
+            Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        ),
         "tools/list" => (
             200,
-            json!({
+            Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
@@ -1193,84 +1262,260 @@ pub async fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) ->
                         }
                     ]
                 }
-            }),
+            })),
         ),
         "tools/call" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(name) = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|n| !n.is_empty())
+            else {
+                return (
+                    200,
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: missing tool name" }
+                    })),
+                );
+            };
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return (
+                        200,
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "Invalid params: arguments must be an object" }
+                        })),
+                    );
+                }
+            };
             let res: Result<Value, String> = match name {
-                "get_head" => store.get_head().await.map_err(|e| e.message),
-                "get_live" => store
-                    .get_live_snapshot()
-                    .await
-                    .map(|snap| serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
-                    .map_err(|e| e.message),
-                "list_projects" => store
-                    .get_projects_summary()
-                    .await
-                    .map(|p| json!({ "projects": p }))
-                    .map_err(|e| e.message),
+                "get_head" => {
+                    if let Some(c) = cache {
+                        let st = store.clone();
+                        c.get_or_compute("/v1/head", "", || async move { st.get_head().await })
+                            .await
+                            .map_err(|e| e.message)
+                    } else {
+                        store.get_head().await.map_err(|e| e.message)
+                    }
+                }
+                "get_live" => {
+                    if let Some(c) = cache {
+                        let st = store.clone();
+                        c.get_or_compute("/v1/live", "", || async move {
+                            st.get_live_snapshot().await.map(|snap| {
+                                serde_json::to_value(snap).unwrap_or_else(|_| json!({}))
+                            })
+                        })
+                        .await
+                        .map_err(|e| e.message)
+                    } else {
+                        store
+                            .get_live_snapshot()
+                            .await
+                            .map(|snap| serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+                            .map_err(|e| e.message)
+                    }
+                }
+                "list_projects" => {
+                    if let Some(c) = cache {
+                        let st = store.clone();
+                        c.get_or_compute("/v1/projects", "", || async move {
+                            st.get_projects_summary()
+                                .await
+                                .map(|p| json!({ "projects": p }))
+                        })
+                        .await
+                        .map_err(|e| e.message)
+                    } else {
+                        store
+                            .get_projects_summary()
+                            .await
+                            .map(|p| json!({ "projects": p }))
+                            .map_err(|e| e.message)
+                    }
+                }
                 "get_project" => {
-                    let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
-                    store.get_project_detail(slug).await.map_err(|e| e.message)
+                    let Some(slug) = args
+                        .get("slug")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && is_valid_slug(s))
+                    else {
+                        return (
+                            200,
+                            Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: 'slug' must be a valid project slug" }
+                            })),
+                        );
+                    };
+                    if let Some(c) = cache {
+                        let st = store.clone();
+                        let slug_owned = slug.to_string();
+                        c.get_or_compute("/v1/projects/{slug}", slug, || async move {
+                            st.get_project_detail(&slug_owned).await
+                        })
+                        .await
+                        .map_err(|e| e.message)
+                    } else {
+                        store.get_project_detail(slug).await.map_err(|e| e.message)
+                    }
                 }
                 "list_leaderboard" => {
-                    let win = args.get("window").and_then(|v| v.as_str()).unwrap_or("all");
-                    let proj = args.get("project").and_then(|v| v.as_str());
-                    let lim = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(25);
-                    store
-                        .get_leaderboard_windowed(win, proj, lim)
+                    let raw_win = args.get("window").and_then(|v| v.as_str()).unwrap_or("all");
+                    let win = if raw_win.trim().is_empty() {
+                        "all"
+                    } else {
+                        raw_win.trim()
+                    };
+                    if !matches!(win, "10m" | "1h" | "24h" | "all") {
+                        return (
+                            200,
+                            Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": format!("Invalid params: unsupported window '{win}'") }
+                            })),
+                        );
+                    }
+                    let proj = match args.get("project") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => match v.as_str().map(str::trim) {
+                            Some("") => None,
+                            Some(s) if is_valid_slug(s) => Some(s.to_string()),
+                            _ => {
+                                return (
+                                    200,
+                                    Some(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32602, "message": "Invalid params: 'project' must be a valid project slug" }
+                                    })),
+                                );
+                            }
+                        },
+                    };
+                    let lim = args
+                        .get("limit")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(25)
+                        .clamp(1, 200);
+                    if let Some(c) = cache {
+                        let st = store.clone();
+                        let win_owned = win.to_string();
+                        let proj_owned = proj.clone();
+                        let route = if proj.is_none() && lim == 50 {
+                            "/v1/leaderboard"
+                        } else {
+                            "/v1/leaderboard/filtered"
+                        };
+                        let params_key =
+                            format!("w={win}&p={}&l={lim}", proj.as_deref().unwrap_or(""));
+                        c.get_or_compute(route, &params_key, || async move {
+                            st.get_leaderboard_windowed(&win_owned, proj_owned.as_deref(), lim)
+                                .await
+                                .map(|lb| {
+                                    json!({ "window": win_owned, "project": proj_owned, "leaderboard": lb })
+                                })
+                        })
                         .await
-                        .map(|lb| json!({ "window": win, "leaderboard": lb }))
                         .map_err(|e| e.message)
+                    } else {
+                        store
+                            .get_leaderboard_windowed(win, proj.as_deref(), lim)
+                            .await
+                            .map(|lb| json!({ "window": win, "project": proj, "leaderboard": lb }))
+                            .map_err(|e| e.message)
+                    }
                 }
                 "list_graveyard" => {
-                    let proj = args.get("project").and_then(|v| v.as_str());
-                    let lim = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
-                    Ok(json!({ "graveyard": store.get_graveyard(proj, lim).await }))
+                    let proj = match args.get("project") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => match v.as_str().map(str::trim) {
+                            Some("") => None,
+                            Some(s) if is_valid_slug(s) => Some(s.to_string()),
+                            _ => {
+                                return (
+                                    200,
+                                    Some(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32602, "message": "Invalid params: 'project' must be a valid project slug" }
+                                    })),
+                                );
+                            }
+                        },
+                    };
+                    let lim = args
+                        .get("limit")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(50)
+                        .clamp(1, 200);
+                    if let Some(c) = cache {
+                        let st = store.clone();
+                        let proj_owned = proj.clone();
+                        let route = if proj.is_none() && lim == 100 {
+                            "/v1/graveyard"
+                        } else {
+                            "/v1/graveyard/filtered"
+                        };
+                        let params_key = format!("p={}&l={lim}", proj.as_deref().unwrap_or(""));
+                        c.get_or_compute(route, &params_key, || async move {
+                            Ok::<Value, String>(json!({
+                                "graveyard": st.get_graveyard(proj_owned.as_deref(), lim).await
+                            }))
+                        })
+                        .await
+                    } else {
+                        Ok(json!({ "graveyard": store.get_graveyard(proj.as_deref(), lim).await }))
+                    }
                 }
                 _ => {
                     return (
                         200,
-                        json!({
+                        Some(json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "error": { "code": -32602, "message": format!("Unknown tool '{name}'") }
-                        }),
+                        })),
                     );
                 }
             };
             match res {
                 Ok(data) => (
                     200,
-                    json!({
+                    Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
                             "content": [{ "type": "text", "text": serde_json::to_string_pretty(&data).unwrap_or_default() }],
                             "structuredContent": data,
                         }
-                    }),
+                    })),
                 ),
                 Err(msg) => (
                     200,
-                    json!({
+                    Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
                             "isError": true,
                             "content": [{ "type": "text", "text": msg }]
                         }
-                    }),
+                    })),
                 ),
             }
         }
         "resources/list" => (
             200,
-            json!({
+            Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
@@ -1279,7 +1524,7 @@ pub async fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) ->
                         { "uri": "crowdsourcecompute://join.txt", "name": "join.txt", "mimeType": "text/plain" },
                     ]
                 }
-            }),
+            })),
         ),
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
@@ -1291,31 +1536,31 @@ pub async fn handle_mcp_jsonrpc(store: &Store, hub_url: &str, raw_body: &str) ->
             match content {
                 Some(txt) => (
                     200,
-                    json!({
+                    Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
                             "contents": [{ "uri": uri, "mimeType": "text/plain", "text": txt }]
                         }
-                    }),
+                    })),
                 ),
                 None => (
                     200,
-                    json!({
+                    Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": { "code": -32602, "message": format!("Unknown resource '{uri}'") }
-                    }),
+                    })),
                 ),
             }
         }
         _ => (
             200,
-            json!({
+            Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
+            })),
         ),
     }
 }

@@ -211,6 +211,7 @@ struct BrokerState {
     reserved_slots: usize,
     unauth_reserved_slots: usize,
     connect_windows: HashMap<String, (i64, usize)>,
+    last_connect_prune_min: i64,
 }
 
 /// Durable DB-backed SSE Broker for `crowdsourcecompute` Hubs (works on SQLite WAL & Neon PostgreSQL).
@@ -284,6 +285,7 @@ impl SseBroker {
                 reserved_slots: 0,
                 unauth_reserved_slots: 0,
                 connect_windows: HashMap::new(),
+                last_connect_prune_min: -1,
             })),
             max_subscribers,
             reserved_auth_slots,
@@ -292,6 +294,17 @@ impl SseBroker {
             max_opens_per_min,
             db_poll_interval: Duration::from_secs_f64(poll_secs),
         }
+    }
+
+    /// Snapshot of currently reserved SSE connection slots `(total_reserved, unauth_reserved)`.
+    pub fn slot_counts(&self) -> (usize, usize) {
+        let st = self.state.lock();
+        (st.reserved_slots, st.unauth_reserved_slots)
+    }
+
+    /// Snapshot of tracked connect-window keys (strictly bounded at `<= MAX_CONNECT_TRACKER_KEYS`).
+    pub fn connect_window_len(&self) -> usize {
+        self.state.lock().connect_windows.len()
     }
 
     /// Publish an event immediately to local subscribers (DB polling catches cross-instance events).
@@ -313,7 +326,25 @@ impl SseBroker {
             if st.connect_windows.len() >= MAX_CONNECT_TRACKER_KEYS
                 && !st.connect_windows.contains_key(&client_key)
             {
-                st.connect_windows.retain(|_, (m, _)| *m == now_min);
+                if st.last_connect_prune_min != now_min {
+                    st.connect_windows.retain(|_, (m, _)| *m == now_min);
+                    st.last_connect_prune_min = now_min;
+                }
+                if st.connect_windows.len() >= MAX_CONNECT_TRACKER_KEYS {
+                    // Evict a bounded batch of lowest-count entries so memory stays strictly
+                    // capped and amortized eviction cost is O(1) without O(N^2) mutex contention.
+                    let evict_target = (MAX_CONNECT_TRACKER_KEYS / 16).max(1);
+                    let mut ranked: Vec<(String, i64, usize)> = st
+                        .connect_windows
+                        .iter()
+                        .map(|(k, &(m, c))| (k.clone(), m, c))
+                        .collect();
+                    let nth = evict_target.min(ranked.len()).saturating_sub(1);
+                    ranked.select_nth_unstable_by_key(nth, |(_, m, c)| (*m, *c));
+                    for (k, _, _) in ranked.into_iter().take(evict_target) {
+                        st.connect_windows.remove(&k);
+                    }
+                }
             }
             let entry = st
                 .connect_windows
@@ -432,21 +463,54 @@ impl SseBroker {
 
         async_stream_like(move |tx| async move {
             let _guard = slot_guard;
+            if tx.is_closed() {
+                return;
+            }
             let mut seen_order: VecDeque<i64> = VecDeque::new();
             let mut seen_set: HashSet<i64> = HashSet::new();
-            let mut tracker = GapTracker::new(
-                start_after,
-                Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
-            );
             let empty_suppressed = HashSet::new();
+
+            let record_seen =
+                |set: &mut HashSet<i64>, order: &mut VecDeque<i64>, eid: i64| -> bool {
+                    if eid <= 0 || !set.insert(eid) {
+                        return false;
+                    }
+                    order.push_back(eid);
+                    while order.len() > MAX_SEEN_IDS {
+                        if let Some(old) = order.pop_front() {
+                            set.remove(&old);
+                        }
+                    }
+                    true
+                };
 
             let initial = broker
                 .fetch_events_after(start_after, if start_after > 0 { 100 } else { 15 })
                 .await;
+            if tx.is_closed() {
+                return;
+            }
+
+            // For fresh subscribers (`start_after == 0`), initialize GapTracker at the first
+            // replayed event's ID so we never synthesize a permanent bogus `[1..first-1]` gap
+            // that pins `contiguous_id = 0` and replays stale events out of order.
+            let initial_floor = if start_after > 0 {
+                start_after
+            } else {
+                initial
+                    .first()
+                    .and_then(|ev| ev.get("event_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+            };
+            let mut tracker = GapTracker::new(
+                initial_floor,
+                Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
+            );
+
             for ev in initial {
                 let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                if eid > 0 && seen_set.insert(eid) {
-                    seen_order.push_back(eid);
+                if record_seen(&mut seen_set, &mut seen_order, eid) {
                     tracker.observe(eid, Instant::now(), &empty_suppressed);
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                     if tx
@@ -465,18 +529,20 @@ impl SseBroker {
 
             loop {
                 tokio::select! {
+                    _ = tx.closed() => return,
                     recv = rx.recv() => {
                         match recv {
                             Ok(ev) => {
                                 let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                                if eid > 0 && seen_set.insert(eid) {
-                                    seen_order.push_back(eid);
-                                    while seen_order.len() > MAX_SEEN_IDS {
-                                        if let Some(old) = seen_order.pop_front() {
-                                            seen_set.remove(&old);
-                                        }
+                                if record_seen(&mut seen_set, &mut seen_order, eid) {
+                                    if start_after == 0 && tracker.high_water == 0 && eid > 1 {
+                                        tracker = GapTracker::new(
+                                            eid,
+                                            Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
+                                        );
+                                    } else {
+                                        tracker.observe(eid, Instant::now(), &empty_suppressed);
                                     }
-                                    tracker.observe(eid, Instant::now(), &empty_suppressed);
                                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                                     if tx.send(Ok(Event::default().id(eid.to_string()).data(data))).await.is_err() {
                                         return;
@@ -484,12 +550,31 @@ impl SseBroker {
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if tx.is_closed() {
+                                    return;
+                                }
+                                tracker.expire(Instant::now(), &empty_suppressed);
                                 // Catch up from DB on lag
                                 let missed = broker.fetch_events_after(tracker.contiguous_id, 100).await;
+                                if tx.is_closed() {
+                                    return;
+                                }
+                                if start_after == 0 && tracker.high_water == 0 {
+                                    if let Some(first_eid) = missed
+                                        .first()
+                                        .and_then(|ev| ev.get("event_id"))
+                                        .and_then(Value::as_i64)
+                                        .filter(|&id| id > 0)
+                                    {
+                                        tracker = GapTracker::new(
+                                            first_eid,
+                                            Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
+                                        );
+                                    }
+                                }
                                 for ev in missed {
                                     let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                                    if eid > 0 && seen_set.insert(eid) {
-                                        seen_order.push_back(eid);
+                                    if record_seen(&mut seen_set, &mut seen_order, eid) {
                                         tracker.observe(eid, Instant::now(), &empty_suppressed);
                                         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                                         if tx.send(Ok(Event::default().id(eid.to_string()).data(data))).await.is_err() {
@@ -502,17 +587,31 @@ impl SseBroker {
                         }
                     }
                     _ = poll_tick.tick() => {
+                        if tx.is_closed() {
+                            return;
+                        }
+                        tracker.expire(Instant::now(), &empty_suppressed);
                         let cursor = tracker.contiguous_id;
                         let rows = broker.fetch_events_after(cursor, 100).await;
+                        if tx.is_closed() {
+                            return;
+                        }
+                        if start_after == 0 && tracker.high_water == 0 {
+                            if let Some(first_eid) = rows
+                                .first()
+                                .and_then(|ev| ev.get("event_id"))
+                                .and_then(Value::as_i64)
+                                .filter(|&id| id > 0)
+                            {
+                                tracker = GapTracker::new(
+                                    first_eid,
+                                    Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
+                                );
+                            }
+                        }
                         for ev in rows {
                             let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                            if eid > 0 && seen_set.insert(eid) {
-                                seen_order.push_back(eid);
-                                while seen_order.len() > MAX_SEEN_IDS {
-                                    if let Some(old) = seen_order.pop_front() {
-                                        seen_set.remove(&old);
-                                    }
-                                }
+                            if record_seen(&mut seen_set, &mut seen_order, eid) {
                                 tracker.observe(eid, Instant::now(), &empty_suppressed);
                                 let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                                 if tx.send(Ok(Event::default().id(eid.to_string()).data(data))).await.is_err() {

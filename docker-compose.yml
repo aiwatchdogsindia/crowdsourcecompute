@@ -41,7 +41,9 @@ services:
       CSC_PREVIOUS_TOKEN_PEPPERS: "${CSC_PREVIOUS_TOKEN_PEPPERS:-}"
       CSC_IP_HASH_SECRET: ${CSC_IP_HASH_SECRET:-}
       CSC_ADMIN_TOKEN: ${CSC_ADMIN_TOKEN:-}
-      # Trust X-Real-IP ONLY from the pinned Caddy container (172.28.0.250):
+      # Trust X-Real-IP ONLY from the pinned Caddy container (172.28.0.250).
+      # Caddy strips CF-Connecting-IP by default; enable CSC_TRUST_CLOUDFLARE=1 ONLY when the Hub
+      # directly receives traffic from Cloudflare edge IPs (verified against cloudflare_proxy_nets).
       CSC_TRUST_PROXY: ${CSC_TRUST_PROXY:-1}
       CSC_TRUSTED_PROXY_IPS: ${CSC_TRUSTED_PROXY_IPS:-172.28.0.250}
       CSC_TRUST_CLOUDFLARE: ${CSC_TRUST_CLOUDFLARE:-0}

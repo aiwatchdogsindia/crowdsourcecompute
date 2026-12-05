@@ -1,5 +1,10 @@
 # Automatic HTTPS reverse proxy for CrowdsourceCompute Hub.
 # Set CSC_DOMAIN=hub.yourproject.org in .env before running `docker compose --profile tls up -d`.
+#
+# Security: strips spoofable forwarded IP headers (including CF-Connecting-IP) from untrusted
+# direct clients and overwrites X-Real-IP with Caddy's verified socket peer ({remote_host}).
+# If you intentionally front Caddy with Cloudflare, restrict ingress to Cloudflare IP ranges
+# via a Caddy `remote_ip` matcher before preserving CF-Connecting-IP.
 
 {$CSC_DOMAIN:localhost} {
     encode gzip zstd
@@ -7,6 +12,7 @@
     reverse_proxy hub:8787 {
         header_up -X-Forwarded-For
         header_up -X-Real-IP
+        header_up -CF-Connecting-IP
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-Proto {scheme}
         flush_interval -1

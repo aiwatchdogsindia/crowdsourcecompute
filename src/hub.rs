@@ -13,9 +13,9 @@ use crate::cache::ReadCache;
 use crate::crypto::{constant_time_eq_bytes, CSC_CRYPTO};
 use crate::manifest::validate_manifest;
 use crate::models::{
-    normalize_instance_id, BeatRequest, ClaimRequest, DisconnectRequest, EnqueueUnitsRequest,
-    ProjectManifest, RecoverChallengeRequest, RecoverConfirmRequest, RegisterRequest,
-    ReleaseRequest, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
+    is_valid_slug, normalize_instance_id, BeatRequest, ClaimRequest, DisconnectRequest,
+    EnqueueUnitsRequest, ProjectManifest, RecoverChallengeRequest, RecoverConfirmRequest,
+    RegisterRequest, ReleaseRequest, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::net::{
     apply_security_headers, build_cors_layer, collapse_client_ip_for_sse, extract_client_ip,
@@ -24,7 +24,7 @@ use crate::net::{
 };
 use crate::store::{DeskError, Store};
 use crate::templates::{
-    estimate_markdown_tokens, handle_mcp_jsonrpc, render_api_catalog, render_atom_feed,
+    estimate_markdown_tokens, handle_mcp_jsonrpc_cached, render_api_catalog, render_atom_feed,
     render_contributor_html, render_dashboard_html, render_enlist_txt, render_graveyard_markdown,
     render_home_markdown, render_join_txt, render_leaderboard_markdown, render_llms_txt,
     render_mcp_discovery, render_project_detail_html, render_project_detail_markdown,
@@ -173,14 +173,28 @@ impl HubState {
         rate_limit_rpm: usize,
     ) -> Self {
         let mut cfg = HubConfig::from_env();
-        if public_url.is_some() {
-            cfg.public_url = public_url;
+        if let Some(pu) = public_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            cfg.public_url = Some(pu);
         }
         cfg.rate_limit_rpm = rate_limit_rpm;
         Self::with_config(store, default_url, cfg)
     }
 
-    pub fn with_config(store: Store, default_url: String, config: HubConfig) -> Self {
+    pub fn with_config(store: Store, default_url: String, mut config: HubConfig) -> Self {
+        config.public_url = config
+            .public_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        config.admin_token = config
+            .admin_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        config.web_dist = config
+            .web_dist
+            .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
         let cache = ReadCache::new(store.db.write_generation_arc(), None);
         Self {
             store,
@@ -193,27 +207,45 @@ impl HubState {
     }
 
     pub fn with_admin_token(mut self, token: Option<String>) -> Self {
-        self.config.admin_token = token.filter(|t| !t.trim().is_empty());
+        self.config.admin_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         self
     }
 
     pub fn with_web_dist(mut self, dir: Option<PathBuf>) -> Self {
-        self.config.web_dist = dir;
+        self.config.web_dist = dir.filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
         self
     }
 
     fn hub_url(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-        if let Some(ref pub_u) = self.config.public_url {
+        if let Some(pub_u) = self
+            .config
+            .public_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return normalize_public_url(pub_u, &self.default_url);
         }
-        if let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-            if let Some(safe_host) = validate_host_header(raw_host, &self.config.allowed_hosts) {
-                let scheme = if is_https_request(headers, peer, &self.config.proxy_config) {
-                    "https"
-                } else {
-                    "http"
-                };
-                return normalize_public_url(&format!("{scheme}://{safe_host}"), &self.default_url);
+        // In production, refuse arbitrary unallowlisted Host headers so attackers cannot
+        // poison discovery/onboarding URLs or shared CDN caches.
+        let allow_host_reflection =
+            !self.config.allowed_hosts.is_empty() || !self.store.crypto.is_production_env();
+        if allow_host_reflection {
+            if let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+                if let Some(safe_host) = validate_host_header(raw_host, &self.config.allowed_hosts)
+                {
+                    let scheme = if is_https_request(headers, peer, &self.config.proxy_config) {
+                        "https"
+                    } else {
+                        "http"
+                    };
+                    return normalize_public_url(
+                        &format!("{scheme}://{safe_host}"),
+                        &self.default_url,
+                    );
+                }
             }
         }
         normalize_public_url(&self.default_url, &self.default_url)
@@ -224,14 +256,20 @@ impl HubState {
     }
 
     fn verify_admin(&self, headers: &HeaderMap) -> Result<(), DeskError> {
-        let Some(ref expected) = self.config.admin_token else {
+        let Some(expected) = self
+            .config
+            .admin_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Err(DeskError::new(
                 503,
                 "admin_api_disabled",
                 "Dynamic Admin/Producer API is disabled (configure --admin-token or CSC_ADMIN_TOKEN)",
             ));
         };
-        let provided = extract_token(headers).unwrap_or_default();
+        let provided = extract_bearer_token(headers).unwrap_or_default();
         if provided.is_empty() || !constant_time_eq_bytes(provided.as_bytes(), expected.as_bytes())
         {
             return Err(DeskError::new(
@@ -289,24 +327,79 @@ fn version_lt(raw: &str, min_ver: &str) -> Result<bool, ()> {
     Ok(a < b)
 }
 
-fn extract_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth) = headers
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let auth = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth.trim();
-        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let tok = trimmed[7..].trim();
-            if !tok.is_empty() {
-                return Some(tok.to_string());
-            }
+        .and_then(|v| v.to_str().ok())?;
+    let trimmed = auth.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = trimmed[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
         }
+    }
+    None
+}
+
+fn extract_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(tok) = extract_bearer_token(headers) {
+        return Some(tok);
     }
     headers
         .get("x-agent-token")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn append_vary(headers: &mut HeaderMap, token: &str) {
+    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        if existing
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+        {
+            return;
+        }
+        let merged = format!("{existing}, {token}");
+        if let Ok(hv) = HeaderValue::from_str(&merged) {
+            headers.insert(header::VARY, hv);
+        }
+    } else if let Ok(hv) = HeaderValue::from_str(token) {
+        headers.insert(header::VARY, hv);
+    }
+}
+
+fn with_vary_accept(mut resp: Response) -> Response {
+    append_vary(resp.headers_mut(), "Accept");
+    resp
+}
+
+fn is_ip_only_rate_limit_path(path: &str) -> bool {
+    path == "/v1/agents/register"
+        || path == "/mcp"
+        || path.starts_with("/v1/agents/recover/")
+        || path.starts_with("/v1/admin/")
+}
+
+fn reflects_hub_url(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html"
+            | "/index.md"
+            | "/join.txt"
+            | "/enlist.txt"
+            | "/llms.txt"
+            | "/.well-known/crowdsourcecompute.json"
+            | "/.well-known/api-catalog"
+            | "/.well-known/mcp.json"
+            | "/mcp"
+            | "/robots.txt"
+            | "/sitemap.xml"
+            | "/feed.atom"
+            | "/projects.md"
+            | "/leaderboard.md"
+            | "/graveyard.md"
+    ) || path.starts_with("/projects/")
 }
 
 fn extract_instance_id(headers: &HeaderMap, body_val: Option<&str>) -> Option<String> {
@@ -374,13 +467,23 @@ async fn protocol_middleware(
         }
     }
 
+    let req_path = req.uri().path().to_string();
+
     if req.method() == axum::http::Method::POST && state.config.rate_limit_rpm > 0 {
-        // Key by hashed Bearer token when authenticated, OR by per-client IP `/64` when anonymous
-        // (eliminating the global "anon" bucket DoS vulnerability).
+        // Always rate-limit unauthenticated/admin/recovery/MCP routes strictly by per-client IP `/64`.
+        // On authenticated agent routes, only switch to a `tok:` bucket AFTER verifying the token
+        // against `store.authenticate`, charging the per-IP bucket whenever auth is absent or fails.
+        // This prevents fake-token rate-limit bypass, admin brute-forcing, and bucket-map exhaustion.
         let (client_ip_key, _) = state.client_ip_and_hash(req.headers(), peer);
-        let rl_key = match extract_token(req.headers()) {
-            Some(tok) => format!("tok:{}", crate::crypto::compute_sha256(tok.as_bytes())),
-            None => format!("ip:{client_ip_key}"),
+        let rl_key = if is_ip_only_rate_limit_path(&req_path) {
+            format!("ip:{client_ip_key}")
+        } else if let Some(tok) = extract_token(req.headers()) {
+            match state.store.authenticate(Some(&tok)).await {
+                Ok(agent) => format!("tok:{}", agent.agent_id),
+                Err(_) => format!("ip:{client_ip_key}"),
+            }
+        } else {
+            format!("ip:{client_ip_key}")
         };
         let limit = state.config.rate_limit_rpm as i64;
         let rl_res = if state.store.db.is_postgres() {
@@ -401,17 +504,35 @@ async fn protocol_middleware(
         }
     }
 
-    let req_path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
     attach_protocol_headers(&mut resp, is_https, &state.config.csp);
+    if state.config.public_url.is_none() && reflects_hub_url(&req_path) {
+        append_vary(resp.headers_mut(), "Host");
+    }
     if req_path.starts_with("/v1/desk/")
         || req_path.starts_with("/v1/agents/")
+        || req_path.starts_with("/v1/admin/")
         || matches!(req_path.as_str(), "/join.txt" | "/enlist.txt")
     {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     resp
+}
+
+async fn admin_auth_middleware(
+    State(state): State<HubState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Err(err) = state.verify_admin(req.headers()) {
+        return desk_error_response(err);
+    }
+    next.run(req).await
+}
+
+async fn h_api_not_found() -> Response {
+    desk_error_response(DeskError::new(404, "not_found", "API endpoint not found"))
 }
 
 fn attach_protocol_headers(resp: &mut Response, is_https: bool, csp: &str) {
@@ -468,6 +589,18 @@ pub fn build_router_with_extensions(state: HubState, extensions: Option<Router>)
     let max_body = state.config.max_body_bytes;
     let web_dist = state.config.web_dist.clone();
 
+    let admin_router = Router::new()
+        .route("/v1/admin/projects", post(h_admin_load_project))
+        .route(
+            "/v1/admin/projects/{slug}/units",
+            post(h_admin_enqueue_units),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_auth_middleware,
+        ))
+        .with_state(state.clone());
+
     let mut router = Router::new()
         // Discovery, Crawlers, MCP & Human/Agent Parity
         .route("/health", get(h_health))
@@ -505,12 +638,6 @@ pub fn build_router_with_extensions(state: HubState, extensions: Option<Router>)
         .route("/v1/desk/leases/{lease_id}/release", post(h_release))
         .route("/v1/desk/units/{unit_id}/status", get(h_unit_status))
         .route("/v1/desk/units/{unit_id}/submit", post(h_submit_unit))
-        // Dynamic Admin / Producer API
-        .route("/v1/admin/projects", post(h_admin_load_project))
-        .route(
-            "/v1/admin/projects/{slug}/units",
-            post(h_admin_enqueue_units),
-        )
         // Public Read Plane & DB-backed SSE
         .route("/v1/head", get(h_head))
         .route("/v1/live", get(h_live))
@@ -522,11 +649,18 @@ pub fn build_router_with_extensions(state: HubState, extensions: Option<Router>)
         .route("/v1/graveyard", get(h_graveyard))
         .route("/v1/events", get(h_events))
         .route("/v1/events/stream", get(h_events_stream))
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .merge(admin_router);
 
     if let Some(ext) = extensions {
         router = router.merge(ext);
     }
+
+    // Explicit JSON 404 guards for unmatched API / discovery paths so optional SPA fallbacks
+    // never mask unknown `/v1/*` or `/.well-known/*` endpoints with 200 OK `index.html`.
+    router = router
+        .route("/v1/{*path}", axum::routing::any(h_api_not_found))
+        .route("/.well-known/{*path}", axum::routing::any(h_api_not_found));
 
     // Optional pluggable static SPA frontend (--web-dist / CSC_WEB_DIST)
     if let Some(dist_dir) = web_dist {
@@ -686,10 +820,18 @@ async fn h_mcp_post(
             "MCP endpoint is disabled on this Hub.",
         ));
     }
-    let (status_u16, val) =
-        handle_mcp_jsonrpc(&state.store, &state.hub_url(&headers, peer), &body).await;
+    let (status_u16, val_opt) = handle_mcp_jsonrpc_cached(
+        &state.store,
+        Some(&state.cache),
+        &state.hub_url(&headers, peer),
+        &body,
+    )
+    .await;
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
-    let mut resp = (status, Json(val)).into_response();
+    let mut resp = match val_opt {
+        Some(val) => (status, Json(val)).into_response(),
+        None => status.into_response(),
+    };
     resp.headers_mut().insert(
         HeaderName::from_static("mcp-protocol-version"),
         HeaderValue::from_static("2025-11-25"),
@@ -741,20 +883,24 @@ async fn h_home(
     if let Some(ref dist) = state.config.web_dist {
         let index_path = dist.join("index.html");
         if let Ok(html) = tokio::fs::read_to_string(&index_path).await {
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                html,
-            )
-                .into_response();
+            return with_vary_accept(
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html,
+                )
+                    .into_response(),
+            );
         }
     }
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_dashboard_html(&state.store, &url).await,
+    with_vary_accept(
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            render_dashboard_html(&state.store, &url).await,
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 async fn h_home_md(
@@ -798,35 +944,39 @@ async fn h_project_page_or_md(
     if wants_md {
         return match render_project_detail_markdown(&state.store, &base_url, &slug_or_md).await {
             Some(md) => markdown_response(md),
-            None => desk_error_response(DeskError::new(
+            None => with_vary_accept(desk_error_response(DeskError::new(
                 404,
                 "project_not_found",
                 format!("Project '{slug_or_md}' not found"),
-            )),
+            ))),
         };
     }
     if let Some(ref dist) = state.config.web_dist {
         if let Ok(html) = tokio::fs::read_to_string(dist.join("index.html")).await {
-            return (
+            return with_vary_accept(
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html,
+                )
+                    .into_response(),
+            );
+        }
+    }
+    match render_project_detail_html(&state.store, &base_url, &slug_or_md).await {
+        Some(html) => with_vary_accept(
+            (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
                 html,
             )
-                .into_response();
-        }
-    }
-    match render_project_detail_html(&state.store, &base_url, &slug_or_md).await {
-        Some(html) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            html,
-        )
-            .into_response(),
-        None => desk_error_response(DeskError::new(
+                .into_response(),
+        ),
+        None => with_vary_accept(desk_error_response(DeskError::new(
             404,
             "project_not_found",
             format!("Project '{slug_or_md}' not found"),
-        )),
+        ))),
     }
 }
 
@@ -914,8 +1064,40 @@ async fn h_disconnect(
         Err(e) => return desk_error_response(e),
     };
     let mut req = body.map(|b| b.0).unwrap_or_default();
-    if req.harness.is_none() && req.model.is_none() {
-        req.instance_id = extract_instance_id(&headers, req.instance_id.as_deref());
+    if let Some(ref raw_iid) = req.instance_id {
+        if !raw_iid.trim().is_empty() {
+            match normalize_instance_id(Some(raw_iid)) {
+                Some(norm) => req.instance_id = Some(norm),
+                None => {
+                    return desk_error_response(DeskError::new(
+                        422,
+                        "invalid_instance_id",
+                        "Invalid instance_id: must contain safe ASCII characters ([A-Za-z0-9._:-]).",
+                    ));
+                }
+            }
+        } else {
+            req.instance_id = None;
+        }
+    }
+    if req.instance_id.is_none() && req.harness.is_none() && req.model.is_none() {
+        if let Some(raw_hdr) = headers
+            .get(AGENT_INSTANCE_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match normalize_instance_id(Some(raw_hdr)) {
+                Some(norm) => req.instance_id = Some(norm),
+                None => {
+                    return desk_error_response(DeskError::new(
+                        422,
+                        "invalid_instance_id",
+                        "Invalid X-Agent-Instance-Id header.",
+                    ));
+                }
+            }
+        }
     }
     match state.store.disconnect_agent_instances(&agent, req).await {
         Ok(v) => Json(v).into_response(),
@@ -939,7 +1121,11 @@ async fn h_recover_confirm(
 ) -> Response {
     match state
         .store
-        .confirm_recovery_via_gist(&req.handle, &req.gist_url)
+        .confirm_recovery_via_gist_with_secret(
+            &req.handle,
+            &req.gist_url,
+            req.recovery_secret.as_deref(),
+        )
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1127,11 +1313,13 @@ async fn h_release(
 async fn h_admin_load_project(
     State(state): State<HubState>,
     headers: HeaderMap,
-    Json(manifest): Json<ProjectManifest>,
+    Json(mut manifest): Json<ProjectManifest>,
 ) -> Response {
     if let Err(e) = state.verify_admin(&headers) {
         return desk_error_response(e);
     }
+    // Never accept caller-supplied filesystem working directories over HTTP Admin API.
+    manifest.base_dir.clear();
     if manifest
         .verification
         .command
@@ -1259,19 +1447,44 @@ async fn h_leaderboard(
     State(state): State<HubState>,
     Query(q): Query<LeaderboardQuery>,
 ) -> Response {
-    let params_key = format!(
-        "w={}&p={}&l={}",
-        q.window,
-        q.project.as_deref().unwrap_or(""),
-        q.limit
-    );
+    let raw_win = q.window.trim();
+    let win = if raw_win.is_empty() {
+        "all".to_string()
+    } else {
+        raw_win.to_string()
+    };
+    if !matches!(win.as_str(), "10m" | "1h" | "24h" | "all") {
+        return desk_error_response(DeskError::new(
+            422,
+            "invalid_window",
+            format!("Unsupported leaderboard window '{win}'; expected 10m, 1h, 24h, or all"),
+        ));
+    }
+    let proj = match q.project.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(slug) if is_valid_slug(slug) => Some(slug.to_string()),
+        Some(bad) => {
+            return desk_error_response(DeskError::new(
+                422,
+                "invalid_project",
+                format!("Invalid project slug '{bad}'"),
+            ));
+        }
+    };
+    let lim = q.limit.clamp(1, 200);
+    let params_key = format!("w={win}&p={}&l={lim}", proj.as_deref().unwrap_or(""));
+    // Only unfiltered default-limit queries occupy the protected `core_entries` partition;
+    // filtered/custom-limit queries go into the dynamic partition so arbitrary query params
+    // can never evict `/v1/head` or `/v1/projects`.
+    let cache_route = if proj.is_none() && lim == 50 {
+        "/v1/leaderboard"
+    } else {
+        "/v1/leaderboard/filtered"
+    };
     let store = state.store.clone();
-    let win = q.window.clone();
-    let proj = q.project.clone();
-    let lim = q.limit;
     match state
         .cache
-        .get_or_compute("/v1/leaderboard", &params_key, || async move {
+        .get_or_compute(cache_route, &params_key, || async move {
             store
                 .get_leaderboard_windowed(&win, proj.as_deref(), lim)
                 .await
@@ -1304,15 +1517,17 @@ async fn h_contributor_page(
     if wants_html {
         if let Some(ref dist) = state.config.web_dist {
             if let Ok(html) = tokio::fs::read_to_string(dist.join("index.html")).await {
-                return (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    html,
-                )
-                    .into_response();
+                return with_vary_accept(
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        html,
+                    )
+                        .into_response(),
+                );
             }
         }
-        return match render_contributor_html(&state.store, &handle).await {
+        return with_vary_accept(match render_contributor_html(&state.store, &handle).await {
             Some(html) => (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -1324,9 +1539,9 @@ async fn h_contributor_page(
                 "contributor_not_found",
                 format!("Contributor '{handle}' not found"),
             )),
-        };
+        });
     }
-    h_contributor_json(State(state), Path(handle)).await
+    with_vary_accept(h_contributor_json(State(state), Path(handle)).await)
 }
 
 #[derive(Deserialize)]
@@ -1463,12 +1678,18 @@ pub async fn serve(
     admin_token: Option<String>,
 ) -> Result<(), String> {
     let mut cfg = HubConfig::from_env();
-    if public_url.is_some() {
-        cfg.public_url = public_url;
+    if let Some(pu) = public_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.public_url = Some(pu);
     }
     cfg.rate_limit_rpm = rate_limit_rpm;
-    if admin_token.is_some() {
-        cfg.admin_token = admin_token;
+    if let Some(at) = admin_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.admin_token = Some(at);
     }
     serve_with_config(addr, store, cfg).await
 }
@@ -1479,10 +1700,13 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => {
+                std::future::pending::<()>().await;
+            }
         }
     };
     #[cfg(not(unix))]

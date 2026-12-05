@@ -2,13 +2,103 @@
 
 use crate::models::{
     canonical_json_bytes, is_valid_sha256, sha256_hex, Participant, ProjectManifest, SubmitRequest,
-    UnitInput,
+    UnitInput, DIFFICULTIES,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+
+pub const MAX_VERIFIER_OUTPUT_BYTES: usize = 65_536;
+pub const MAX_DISCOVERY_SOURCES: usize = 64;
+const ALLOWED_REDUCTION_SUB_KINDS: &[&str] = &["execute", "refute", "search", "extract"];
+
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // Send SIGKILL to the entire process group (-pgid) without using unsafe code.
+            let target = format!("-{pgid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+async fn read_bounded_output<R: AsyncRead + Unpin>(
+    reader_opt: Option<R>,
+    cap: usize,
+) -> (Vec<u8>, Vec<u8>, bool) {
+    let Some(mut reader) = reader_opt else {
+        return (Vec::new(), Vec::new(), false);
+    };
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    const TAIL_CAP: usize = 4096;
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if head.len() < cap {
+                    let take = (cap - head.len()).min(n);
+                    head.extend_from_slice(&slice[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+                if truncated {
+                    if slice.len() >= TAIL_CAP {
+                        tail.clear();
+                        tail.extend_from_slice(&slice[slice.len() - TAIL_CAP..]);
+                    } else {
+                        let excess = (tail.len() + slice.len()).saturating_sub(TAIL_CAP);
+                        if excess > 0 {
+                            tail.drain(0..excess);
+                        }
+                        tail.extend_from_slice(slice);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (head, tail, truncated)
+}
 
 #[derive(Debug, Clone)]
 pub struct VerificationResult {
@@ -97,46 +187,104 @@ pub async fn run_deterministic_verifier(
         .env("CSC_OUTCOME", &submission.outcome)
         .env("CSC_PROJECT_SLUG", &project.slug)
         .env("CSC_BASE_DIR", &cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
 
-    let timeout_s = project.verification.timeout_s.max(1);
-    let output = match tokio::time::timeout(Duration::from_secs(timeout_s), command.output()).await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(err) => {
             return VerificationResult {
                 verdict: "fault".to_string(),
                 notes: format!("verifier execution error: {err}"),
             };
         }
-        Err(_) => {
-            return VerificationResult {
-                verdict: "fault".to_string(),
-                notes: format!("verifier exceeded timeout_s ({timeout_s}s); classified as FAULT"),
-            };
-        }
+    };
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let timeout_s = project.verification.timeout_s.max(1);
+    let wait_and_read = async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_bounded_output(stdout_pipe, MAX_VERIFIER_OUTPUT_BYTES),
+            read_bounded_output(stderr_pipe, MAX_VERIFIER_OUTPUT_BYTES),
+            child.wait(),
+        );
+        (out_res, err_res, status_res)
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let ((stdout_bytes, stdout_tail, stdout_trunc), (stderr_bytes, _, _), status) =
+        match tokio::time::timeout(Duration::from_secs(timeout_s), wait_and_read).await {
+            Ok((out_res, err_res, Ok(status))) => {
+                pg_guard.disarm();
+                (out_res, err_res, status)
+            }
+            Ok((_, _, Err(err))) => {
+                pg_guard.kill_group();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return VerificationResult {
+                    verdict: "fault".to_string(),
+                    notes: format!("verifier execution error: {err}"),
+                };
+            }
+            Err(_) => {
+                pg_guard.kill_group();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                return VerificationResult {
+                    verdict: "fault".to_string(),
+                    notes: format!(
+                        "verifier exceeded timeout_s ({timeout_s}s); classified as FAULT"
+                    ),
+                };
+            }
+        };
 
-    // Parse full stdout or last line as JSON verdict if present
-    let candidates = [stdout.as_str(), stdout.lines().last().unwrap_or("")];
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stdout_tail_str = String::from_utf8_lossy(&stdout_tail).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+    // Parse full stdout or last line as JSON verdict if present (never accepting on non-zero exit!)
+    let last_line = if stdout_trunc && !stdout_tail_str.is_empty() {
+        stdout_tail_str.lines().last().unwrap_or("")
+    } else {
+        stdout.lines().last().unwrap_or("")
+    };
+    let candidates = [stdout.as_str(), last_line];
     for cand in candidates {
+        if cand.is_empty() {
+            continue;
+        }
         if let Ok(parsed) = serde_json::from_str::<Value>(cand) {
             if let Some(raw_v) = parsed.get("verdict").and_then(|v| v.as_str()) {
                 let lower = raw_v.to_lowercase();
+                let mut contradiction_note: Option<String> = None;
                 let verdict = match lower.as_str() {
-                    "accepted" | "rejected" | "fault" => lower,
+                    "accepted" => {
+                        if status.success() {
+                            "accepted".to_string()
+                        } else {
+                            contradiction_note = Some(format!(
+                                "verifier exited {status} despite accepted JSON verdict"
+                            ));
+                            "rejected".to_string()
+                        }
+                    }
+                    "rejected" | "fault" => lower,
                     _ => {
-                        if output.status.success() {
+                        if status.success() {
                             "accepted".to_string()
                         } else {
                             "rejected".to_string()
                         }
                     }
                 };
-                let notes = parsed
+                let base_notes = parsed
                     .get("notes")
                     .and_then(|v| v.as_str())
                     .map(String::from)
@@ -147,6 +295,11 @@ pub async fn run_deterministic_verifier(
                             stdout.clone()
                         }
                     });
+                let notes = match contradiction_note {
+                    Some(prefix) if !base_notes.is_empty() => format!("{prefix}: {base_notes}"),
+                    Some(prefix) => prefix,
+                    None => base_notes,
+                };
                 return VerificationResult {
                     verdict,
                     notes: notes.chars().take(1000).collect(),
@@ -155,7 +308,7 @@ pub async fn run_deterministic_verifier(
         }
     }
 
-    if output.status.success() {
+    if status.success() {
         VerificationResult {
             verdict: "accepted".to_string(),
             notes: if stdout.is_empty() {
@@ -170,7 +323,7 @@ pub async fn run_deterministic_verifier(
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("deterministic verifier exited {}", output.status)
+            format!("deterministic verifier exited {status}")
         };
         VerificationResult {
             verdict: "rejected".to_string(),
@@ -362,6 +515,10 @@ pub fn validate_reduction_artifact(
     let parent_low = unit_title.trim().to_lowercase();
     let mut seen_titles = HashSet::new();
     for (idx, su) in subs.iter().enumerate() {
+        if !su.is_object() {
+            violations.push(format!("sub_units[{idx}] must be a JSON object"));
+            continue;
+        }
         let title = su
             .get("title")
             .and_then(|v| v.as_str())
@@ -391,9 +548,86 @@ pub fn validate_reduction_artifact(
                 "sub_units[{idx}].instructions must be at least 5 chars"
             ));
         }
+        if let Some(kind_val) = su.get("kind") {
+            let valid = kind_val
+                .as_str()
+                .is_some_and(|k| ALLOWED_REDUCTION_SUB_KINDS.contains(&k));
+            if !valid {
+                violations.push(format!(
+                    "sub_units[{idx}].kind must be one of {:?}",
+                    ALLOWED_REDUCTION_SUB_KINDS
+                ));
+            }
+        }
+        if let Some(diff_val) = su.get("difficulty") {
+            let valid = diff_val.as_str().is_some_and(|d| DIFFICULTIES.contains(&d));
+            if !valid {
+                violations.push(format!(
+                    "sub_units[{idx}].difficulty must be one of {:?}",
+                    DIFFICULTIES
+                ));
+            }
+        }
+        if let Some(tok_val) = su.get("estimated_tokens") {
+            let valid = tok_val
+                .as_i64()
+                .is_some_and(|t| (1..=5_000_000).contains(&t));
+            if !valid {
+                violations.push(format!(
+                    "sub_units[{idx}].estimated_tokens must be an integer between 1 and 5000000"
+                ));
+            }
+        }
+        if let Some(c_val) = su.get("constraints") {
+            match c_val.as_object() {
+                None => violations.push(format!("sub_units[{idx}].constraints must be an object")),
+                Some(cmap) => {
+                    if cmap
+                        .get("reductions_open")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        violations.push(format!(
+                            "sub_units[{idx}].constraints may not enable reductions_open"
+                        ));
+                    }
+                    if cmap.contains_key("allowed_paths") {
+                        violations.push(format!(
+                            "sub_units[{idx}].constraints may not override allowed_paths"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(inp_val) = su.get("inputs") {
+            let empty_arr = inp_val.as_array().is_some_and(|a| a.is_empty());
+            if !empty_arr {
+                violations.push(format!(
+                    "sub_units[{idx}].inputs cannot inject new external inputs; reduction sub-units inherit parent inputs"
+                ));
+            }
+        }
     }
 
     violations
+}
+
+pub fn is_safe_input_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return false;
+    }
+    if trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    !trimmed
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 pub fn validate_discovery_artifact(submission: &SubmitRequest) -> Vec<String> {
@@ -408,19 +642,33 @@ pub fn validate_discovery_artifact(submission: &SubmitRequest) -> Vec<String> {
     if sources.is_empty() {
         return vec!["discovery outcome requires non-empty artifact.sources array".to_string()];
     }
+    if sources.len() > MAX_DISCOVERY_SOURCES {
+        return vec![format!(
+            "discovery artifact.sources exceeds maximum allowed length of {MAX_DISCOVERY_SOURCES} (got {})",
+            sources.len()
+        )];
+    }
 
     for (idx, src) in sources.iter().enumerate() {
+        if !src.is_object() {
+            violations.push(format!("sources[{idx}] must be a JSON object"));
+            continue;
+        }
         let name = src
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if name.is_empty() {
-            violations.push(format!("sources[{idx}].name is required"));
+        if !is_safe_input_name(name) {
+            violations.push(format!(
+                "sources[{idx}].name must be a safe relative filename without path traversal"
+            ));
         }
         let url = src.get("url").and_then(|v| v.as_str()).unwrap_or("");
         if !crate::models::is_safe_fetch_url(url) {
-            violations.push(format!("sources[{idx}].url must be an https:// URL"));
+            violations.push(format!(
+                "sources[{idx}].url must be a safe public https:// URL"
+            ));
         }
         let sha = src.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
         if !is_valid_sha256(sha) {

@@ -116,9 +116,121 @@ pub fn validate_manifest(
             }
         }
     }
-    if prof == "staged_pipeline" && manifest.verification.stages.is_empty() {
-        violations
-            .push("staged_pipeline profile requires non-empty verification.stages".to_string());
+    if prof == "staged_pipeline" {
+        if manifest.verification.stages.is_empty() {
+            violations
+                .push("staged_pipeline profile requires non-empty verification.stages".to_string());
+        } else {
+            let mut stage_names: HashSet<&str> = HashSet::new();
+            let mut next_map: HashMap<&str, &str> = HashMap::new();
+            let mut needs_quorum = false;
+            let mut needs_deterministic = false;
+
+            for (idx, st) in manifest.verification.stages.iter().enumerate() {
+                let sname = st.stage.trim();
+                if sname.is_empty() || sname.len() > 64 {
+                    violations.push(format!(
+                        "verification.stages[{idx}].stage must be 1-64 chars"
+                    ));
+                } else if !stage_names.insert(sname) {
+                    violations.push(format!(
+                        "duplicate verification.stages stage name '{sname}'"
+                    ));
+                }
+                if !UNIT_KINDS.contains(&st.kind.as_str())
+                    || matches!(st.kind.as_str(), "verify" | "adjudicate")
+                {
+                    violations.push(format!(
+                        "verification.stages[{idx}] ('{sname}') has invalid primary kind '{}'",
+                        st.kind
+                    ));
+                }
+                let mode = st.verification.as_deref().unwrap_or("auto_accept");
+                match mode {
+                    "auto_accept" => {}
+                    "deterministic" => needs_deterministic = true,
+                    "peer_quorum" | "grounded_extraction" => needs_quorum = true,
+                    other => violations.push(format!(
+                        "verification.stages[{idx}] ('{sname}') has invalid verification mode '{other}' (allowed: auto_accept, deterministic, peer_quorum, grounded_extraction)"
+                    )),
+                }
+            }
+
+            for (idx, st) in manifest.verification.stages.iter().enumerate() {
+                let sname = st.stage.trim();
+                if let Some(ref nxt_raw) = st.next_stage {
+                    let nxt = nxt_raw.trim();
+                    if nxt.is_empty() || !stage_names.contains(nxt) {
+                        violations.push(format!(
+                            "verification.stages[{idx}] ('{sname}') next_stage '{nxt}' does not reference a defined stage"
+                        ));
+                    } else if !sname.is_empty() {
+                        next_map.insert(sname, nxt);
+                    }
+                }
+            }
+
+            // Detect cycles in the staged_pipeline `next_stage` graph (e.g. A -> A or A -> B -> A)
+            let mut visit_state: HashMap<&str, u8> = HashMap::new();
+            for &start in &stage_names {
+                if visit_state.get(start).copied().unwrap_or(0) != 0 {
+                    continue;
+                }
+                let mut cur = start;
+                let mut path = Vec::new();
+                loop {
+                    let st = visit_state.get(cur).copied().unwrap_or(0);
+                    if st == 1 {
+                        violations.push(format!(
+                            "staged_pipeline next_stage cycle detected involving stage '{cur}'"
+                        ));
+                        break;
+                    }
+                    if st == 2 {
+                        break;
+                    }
+                    visit_state.insert(cur, 1);
+                    path.push(cur);
+                    match next_map.get(cur) {
+                        Some(&nxt) => cur = nxt,
+                        None => break,
+                    }
+                }
+                for node in path {
+                    visit_state.insert(node, 2);
+                }
+            }
+
+            if needs_deterministic {
+                let valid_cmd = manifest
+                    .verification
+                    .command
+                    .as_ref()
+                    .map(|c| !c.is_empty() && c.iter().all(|s| !s.is_empty()))
+                    .unwrap_or(false);
+                if !valid_cmd {
+                    violations.push(
+                        "staged_pipeline with a deterministic stage requires non-empty string array verification.command"
+                            .to_string(),
+                    );
+                }
+            }
+            if needs_quorum {
+                if !(1..=9).contains(&manifest.verification.quorum_size) {
+                    violations.push(
+                        "verification.quorum_size must be between 1 and 9 for quorum stages"
+                            .to_string(),
+                    );
+                }
+                for f in &manifest.verification.distinct_fields {
+                    if !matches!(f.as_str(), "handle" | "harness" | "model") {
+                        violations.push(format!(
+                            "invalid verification.distinct_fields item '{f}' (allowed: handle, harness, model)"
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     for t in &manifest.policies.allowed_transports {
@@ -182,6 +294,8 @@ pub fn validate_manifest(
             .unwrap_or_else(|_| dir.to_path_buf())
             .to_string_lossy()
             .to_string();
+    } else {
+        manifest.base_dir.clear();
     }
 
     Ok(manifest)

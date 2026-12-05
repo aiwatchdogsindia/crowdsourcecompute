@@ -1,24 +1,389 @@
 //! Async Worker Client, sandbox-safe 0600 Token Store, GitHub handle auto-detect,
 //! AI-agent bundle materializer, Git Trust-Anchor STOP Checker & cross-platform Runner.
 
+use crate::crypto::{is_public_ip, validate_safe_http_url_opts, CSC_CRYPTO};
 use crate::models::{
-    is_safe_fetch_url, normalize_harness, normalize_instance_id, normalize_model,
-    sanitize_terminal_text, sha256_hex, validate_handle, BeatRequest, ClaimRequest,
-    DisconnectRequest, EnqueueUnitsRequest, ProjectManifest, RegisterRequest, ReleaseRequest,
-    SubmitRequest, TrustAnchor, UnitInput, UsageReportRequest, VerifyHandleRequest,
+    normalize_harness, normalize_instance_id, normalize_model, sanitize_terminal_text, sha256_hex,
+    validate_handle, BeatRequest, ClaimRequest, DisconnectRequest, EnqueueUnitsRequest,
+    ProjectManifest, RegisterRequest, ReleaseRequest, SubmitRequest, TrustAnchor, UnitInput,
+    UsageReportRequest, VerifyHandleRequest,
 };
 use crate::{AGENT_INSTANCE_ID_HEADER, PROTOCOL_VERSION};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::io::Write;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::process::Command;
 use uuid::Uuid;
+
+/// Maximum byte size fetched for a single input or fingerprint URL (default 64 MiB).
+pub const DEFAULT_MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FETCH_BYTES_CEILING: usize = 256 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
+
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn encode_path_segment(seg: &str) -> String {
+    if seg == "." {
+        return "%2E".to_string();
+    }
+    if seg == ".." {
+        return "%2E%2E".to_string();
+    }
+    utf8_percent_encode(seg, PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+/// Strictly validate Hub-supplied `lease_id` / `unit_id` before exporting to shell environments
+/// or interpolating into paths (prevents Windows `cmd /C` injection and Unix word-splitting).
+pub fn is_safe_protocol_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('-')
+        && raw != "."
+        && raw != ".."
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn max_fetch_bytes_from_env() -> usize {
+    std::env::var("CSC_MAX_FETCH_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1024, MAX_FETCH_BYTES_CEILING))
+        .unwrap_or(DEFAULT_MAX_FETCH_BYTES)
+}
+
+#[cfg(unix)]
+fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn unix_o_nonblock_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(target_os = "linux")]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+/// Determine the current effective UID without `unsafe` code.
+#[cfg(unix)]
+fn current_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+        if let Ok(f) = tempfile::tempfile() {
+            if let Ok(meta) = f.metadata() {
+                return Some(meta.uid());
+            }
+        }
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
+    })
+}
+
+/// Verify an existing directory is NOT a symlink, is owned by the current user,
+/// and has no group/other permission bits set (`mode & 0o077 == 0`).
+fn verify_private_dir_existing(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("Token dir {} inaccessible: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "Refusing unsafe token directory {} (symlink or non-directory)",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = current_effective_uid()
+            .ok_or_else(|| "Unable to determine current UID for private token store".to_string())?;
+        if meta.uid() != uid {
+            return Err(format!(
+                "Refusing token directory {} owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                uid
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "Refusing overly permissive token directory {} (mode {:o})",
+                dir.display(),
+                mode
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Create (if missing) and verify a private `0700` token directory fail-closed.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing unsafe token directory {} (symlink or non-directory)",
+                dir.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let uid = current_effective_uid().ok_or_else(|| {
+                "Unable to determine current UID for private token store".to_string()
+            })?;
+            if meta.uid() != uid {
+                return Err(format!(
+                    "Refusing token directory {} owned by uid {} (expected {})",
+                    dir.display(),
+                    meta.uid(),
+                    uid
+                ));
+            }
+        }
+    } else {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed setting 0700 permissions on {}: {e}", dir.display()))?;
+    }
+    verify_private_dir_existing(dir)
+}
+
+/// Verify an already-opened file descriptor is a regular file owned by current user with `0600`-compatible mode.
+fn verify_private_open_file(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing non-regular token file {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = current_effective_uid()
+            .ok_or_else(|| "Unable to determine current UID for private token file".to_string())?;
+        if meta.uid() != uid {
+            return Err(format!(
+                "Refusing token file {} owned by uid {} (expected {})",
+                path.display(),
+                meta.uid(),
+                uid
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "Refusing overly permissive token file {} (mode {:o})",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read and parse a private JSON credential file without following symlinks or blocking on FIFOs.
+fn read_private_json_file(path: &Path) -> Option<Value> {
+    let smeta = std::fs::symlink_metadata(path).ok()?;
+    if smeta.file_type().is_symlink() || !smeta.file_type().is_file() {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow_flag() | unix_o_nonblock_flag());
+    }
+    let mut file = opts.open(path).ok()?;
+    verify_private_open_file(&file, path).ok()?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+/// Write a file without ever following a pre-existing symlink at `path`.
+fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), WorkerError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(WorkerError::Other(format!(
+                "Refusing to overwrite symlink at {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(WorkerError::Other(format!(
+                "Refusing to overwrite directory at {}",
+                path.display()
+            )));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bundle-file");
+    let tmp_path = parent.join(format!(
+        ".{fname}.{}.{}.tmp",
+        std::process::id(),
+        &Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow_flag());
+    }
+    let res = (|| -> Result<(), std::io::Error> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::other("target became a symlink"));
+            }
+        }
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(_) => {
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp_path, path)
+            }
+            #[cfg(not(windows))]
+            Err(err) => Err(err),
+        }
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res.map_err(|e| WorkerError::Other(format!("Failed writing {}: {e}", path.display())))
+}
 
 #[derive(Debug, Error)]
 #[error("HTTP {status}: {message}")]
@@ -95,6 +460,21 @@ pub fn token_store_dir() -> PathBuf {
 }
 
 fn fallback_token_store_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Ok(xdg_rt) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = xdg_rt.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_absolute() && verify_private_dir_existing(&p).is_ok() {
+                    return p.join("crowdsourcecompute-tokens");
+                }
+            }
+        }
+        if let Some(uid) = current_effective_uid() {
+            return std::env::temp_dir().join(format!("crowdsourcecompute-tokens-{uid}"));
+        }
+    }
     std::env::temp_dir().join("crowdsourcecompute-tokens")
 }
 
@@ -216,18 +596,54 @@ pub fn default_bundle_dir_for_claim(claimed: &Value) -> PathBuf {
 }
 
 fn open_private_lock_file(lock_path: &Path) -> Result<std::fs::File, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing unsafe token lock path {} (symlink or non-regular file)",
+                lock_path.display()
+            ));
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(unix_o_nofollow_flag() | unix_o_nonblock_flag());
     }
-    opts.open(lock_path)
-        .map_err(|e| format!("Failed opening token lock {}: {e}", lock_path.display()))
+    let file = opts
+        .open(lock_path)
+        .map_err(|e| format!("Failed opening token lock {}: {e}", lock_path.display()))?;
+    verify_private_open_file(&file, lock_path)?;
+    Ok(file)
 }
 
 fn atomic_write_private_file(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing unsafe token target {} (symlink or non-regular file)",
+                target.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let uid = current_effective_uid().ok_or_else(|| {
+                "Unable to determine current UID for private token target".to_string()
+            })?;
+            if meta.uid() != uid {
+                return Err(format!(
+                    "Refusing token target {} owned by uid {} (expected {})",
+                    target.display(),
+                    meta.uid(),
+                    uid
+                ));
+            }
+        }
+    }
+
     let fname = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -243,6 +659,7 @@ fn atomic_write_private_file(dir: &Path, target: &Path, bytes: &[u8]) -> Result<
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            opts.custom_flags(unix_o_nofollow_flag());
         }
         let mut f = opts
             .open(&tmp_path)
@@ -256,23 +673,20 @@ fn atomic_write_private_file(dir: &Path, target: &Path, bytes: &[u8]) -> Result<
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed setting 0600 on {}: {e}", tmp_path.display()))?;
         }
 
         match std::fs::rename(&tmp_path, target) {
             Ok(()) => Ok(()),
-            Err(err) => {
-                #[cfg(windows)]
-                {
-                    let _ = std::fs::remove_file(target);
-                    std::fs::rename(&tmp_path, target)
-                        .map_err(|e| format!("Failed replacing {}: {e}", target.display()))
-                }
-                #[cfg(not(windows))]
-                {
-                    Err(format!("Failed replacing {}: {err}", target.display()))
-                }
+            #[cfg(windows)]
+            Err(_) => {
+                let _ = std::fs::remove_file(target);
+                std::fs::rename(&tmp_path, target)
+                    .map_err(|e| format!("Failed replacing {}: {e}", target.display()))
             }
+            #[cfg(not(windows))]
+            Err(err) => Err(format!("Failed replacing {}: {err}", target.display())),
         }
     })();
 
@@ -416,12 +830,7 @@ fn try_write_tokens(dir: &Path, hub_url: &str, creds: &Value) -> Result<PathBuf,
         .get_or_init(|| parking_lot::Mutex::new(()))
         .lock();
 
-    std::fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
+    ensure_private_dir(dir)?;
 
     let normalized_hub = crate::models::normalize_hub_origin(hub_url);
     let hub_key_src = if normalized_hub.is_empty() {
@@ -448,17 +857,13 @@ fn try_write_tokens(dir: &Path, hub_url: &str, creds: &Value) -> Result<PathBuf,
     let primary = token_file_path_in(dir, hub_url, handle);
     let fallback = token_file_path_in(dir, hub_url, None);
 
-    let existing_primary = std::fs::read_to_string(&primary)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let existing_primary = read_private_json_file(&primary);
     let merged_primary = merge_credentials_preserving_siblings(existing_primary, &creds_with_hub);
     let primary_bytes = serde_json::to_vec_pretty(&merged_primary).map_err(|e| e.to_string())?;
     atomic_write_private_file(dir, &primary, &primary_bytes)?;
 
     if fallback != primary {
-        let existing_fallback = std::fs::read_to_string(&fallback)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let existing_fallback = read_private_json_file(&fallback);
         let merged_fallback =
             merge_credentials_preserving_siblings(existing_fallback, &merged_primary);
         let fallback_bytes =
@@ -470,13 +875,27 @@ fn try_write_tokens(dir: &Path, hub_url: &str, creds: &Value) -> Result<PathBuf,
     Ok(primary)
 }
 
-/// Saves scoped credentials at 0600, automatically falling back to a private temp dir
+/// Saves scoped credentials at 0600, automatically falling back to a private per-UID temp dir
 /// when ~/.config is read-only (e.g. locked cloud agent sandboxes).
 pub fn save_credentials(hub_url: &str, creds: &Value) -> Result<PathBuf, String> {
     match try_write_tokens(&token_store_dir(), hub_url, creds) {
         Ok(p) => Ok(p),
         Err(_) => try_write_tokens(&fallback_token_store_dir(), hub_url, creds),
     }
+}
+
+pub fn load_credentials_in_dir(dir: &Path, hub_url: &str, handle: Option<&str>) -> Option<Value> {
+    if verify_private_dir_existing(dir).is_err() {
+        return None;
+    }
+    let primary = token_file_path_in(dir, hub_url, handle);
+    let legacy = legacy_token_file_path_in(dir, hub_url, handle);
+    for path in [primary, legacy] {
+        if let Some(v) = read_private_json_file(&path) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
@@ -491,17 +910,100 @@ pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
         }
     }
     for dir in [token_store_dir(), fallback_token_store_dir()] {
-        let primary = token_file_path_in(&dir, hub_url, handle);
-        let legacy = legacy_token_file_path_in(&dir, hub_url, handle);
-        for path in [primary, legacy] {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(v) = serde_json::from_str(&raw) {
-                    return Some(v);
+        if let Some(v) = load_credentials_in_dir(&dir, hub_url, handle) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Remove persisted credential files matching `hub_url` (and optional `handle` / `revoked_token`)
+/// inside `dir`, verifying directory/file ownership fail-closed before unlinking.
+pub fn delete_credentials_in_dir(
+    dir: &Path,
+    hub_url: &str,
+    handle: Option<&str>,
+    revoked_token: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    if verify_private_dir_existing(dir).is_err() {
+        return removed;
+    }
+    let mut candidates = Vec::new();
+    if let Some(h) = handle.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(token_file_path_in(dir, hub_url, Some(h)));
+        candidates.push(legacy_token_file_path_in(dir, hub_url, Some(h)));
+    }
+    let def_primary = token_file_path_in(dir, hub_url, None);
+    let def_legacy = legacy_token_file_path_in(dir, hub_url, None);
+    for def_path in [&def_primary, &def_legacy] {
+        if let Some(doc) = read_private_json_file(def_path) {
+            let tok_matches = revoked_token.is_none_or(|rt| {
+                doc.get("api_token").and_then(|v| v.as_str()).map(str::trim) == Some(rt.trim())
+            });
+            if tok_matches {
+                if let Some(dh) = doc
+                    .get("handle")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidates.push(token_file_path_in(dir, hub_url, Some(dh)));
+                    candidates.push(legacy_token_file_path_in(dir, hub_url, Some(dh)));
                 }
             }
         }
     }
-    None
+    candidates.push(def_primary);
+    candidates.push(def_legacy);
+
+    let mut seen = HashSet::new();
+    for path in candidates {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if let Some(rt) = revoked_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(doc) = read_private_json_file(&path) else {
+                continue;
+            };
+            let stored_tok = doc
+                .get("api_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !stored_tok.is_empty() && stored_tok != rt {
+                continue;
+            }
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// Remove revoked credential files from both the primary and fallback token stores.
+pub fn delete_credentials(
+    hub_url: &str,
+    handle: Option<&str>,
+    revoked_token: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for dir in [token_store_dir(), fallback_token_store_dir()] {
+        removed.extend(delete_credentials_in_dir(
+            &dir,
+            hub_url,
+            handle,
+            revoked_token,
+        ));
+    }
+    removed
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -688,42 +1190,104 @@ pub fn detect_public_github_handle() -> Option<String> {
     None
 }
 
+/// Parse `unit.inputs` fail-closed: `None` or `Value::Null` yields an empty list,
+/// while any non-null malformed value returns an error instead of silently skipping verification.
+fn parse_unit_inputs_strict(unit: &Value) -> Result<Vec<UnitInput>, WorkerError> {
+    match unit.get("inputs") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => serde_json::from_value::<Vec<UnitInput>>(v.clone()).map_err(|e| {
+            WorkerError::Integrity(InputIntegrityError(format!(
+                "Malformed unit.inputs payload: {e}"
+            )))
+        }),
+    }
+}
+
+/// Returns true iff `hub_url` points to a literal loopback host (`127.0.0.1`, `localhost`, `[::1]`).
+pub(crate) fn is_loopback_hub_url(hub_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(hub_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    matches!(
+        host.trim_matches(['[', ']']).to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn default_allow_loopback_fetch() -> bool {
+    if env_truthy("CSC_ALLOW_LOOPBACK_FETCH") {
+        return true;
+    }
+    !CSC_CRYPTO.is_strict_production_env() && !env_truthy("CSC_DENY_LOOPBACK_FETCH")
+}
+
 /// Write a clean local workspace bundle for AI coding agents (`unit.json`, `graveyard.json`,
 /// verified `inputs/*`, and a tailored `submission_template.json`).
 pub async fn materialize_claim_bundle(
     claimed: &Value,
     bundle_dir: &Path,
 ) -> Result<Value, WorkerError> {
-    std::fs::create_dir_all(bundle_dir).map_err(|e| WorkerError::Other(e.to_string()))?;
+    materialize_claim_bundle_with_options(
+        claimed,
+        bundle_dir,
+        default_allow_loopback_fetch(),
+        max_fetch_bytes_from_env(),
+    )
+    .await
+}
+
+pub async fn materialize_claim_bundle_with_options(
+    claimed: &Value,
+    bundle_dir: &Path,
+    allow_loopback: bool,
+    max_fetch_bytes: usize,
+) -> Result<Value, WorkerError> {
+    if let Ok(meta) = std::fs::symlink_metadata(bundle_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(WorkerError::Other(format!(
+                "Refusing unsafe bundle directory {} (symlink or non-directory)",
+                bundle_dir.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(bundle_dir).map_err(|e| WorkerError::Other(e.to_string()))?;
+    }
     let unit = claimed.get("unit").cloned().unwrap_or(json!({}));
     let inputs_dir = bundle_dir.join("inputs");
-    let unit_inputs: Vec<UnitInput> = unit
-        .get("inputs")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let unit_inputs = parse_unit_inputs_strict(&unit)?;
 
-    let fetched = fetch_and_verify_inputs(&unit_inputs, &inputs_dir).await?;
+    let fetched = fetch_and_verify_inputs_with_options(
+        &unit_inputs,
+        &inputs_dir,
+        allow_loopback,
+        max_fetch_bytes,
+    )
+    .await?;
 
     let unit_path = bundle_dir.join("unit.json");
     let gy_path = bundle_dir.join("graveyard.json");
     let tpl_path = bundle_dir.join("submission_template.json");
 
-    std::fs::write(
+    write_file_no_symlink(
         &unit_path,
-        serde_json::to_vec_pretty(claimed).unwrap_or_default(),
-    )
-    .map_err(|e| WorkerError::Other(e.to_string()))?;
-    std::fs::write(
+        &serde_json::to_vec_pretty(claimed).unwrap_or_default(),
+    )?;
+    write_file_no_symlink(
         &gy_path,
-        serde_json::to_vec_pretty(
+        &serde_json::to_vec_pretty(
             &claimed
                 .get("graveyard_context")
                 .cloned()
                 .unwrap_or(json!([])),
         )
         .unwrap_or_default(),
-    )
-    .map_err(|e| WorkerError::Other(e.to_string()))?;
+    )?;
 
     let kind = unit
         .get("kind")
@@ -786,11 +1350,10 @@ pub async fn materialize_claim_bundle(
         .filter(|v| v.is_object())
         .cloned()
         .unwrap_or(default_template);
-    std::fs::write(
+    write_file_no_symlink(
         &tpl_path,
-        serde_json::to_vec_pretty(&template).unwrap_or_default(),
-    )
-    .map_err(|e| WorkerError::Other(e.to_string()))?;
+        &serde_json::to_vec_pretty(&template).unwrap_or_default(),
+    )?;
 
     let no_records_tpl_file = if let Some(no_rec_tpl) = unit
         .get("no_qualifying_records_template")
@@ -798,11 +1361,10 @@ pub async fn materialize_claim_bundle(
         .filter(|v| v.is_object())
     {
         let p = bundle_dir.join("no_qualifying_records_template.json");
-        std::fs::write(
+        write_file_no_symlink(
             &p,
-            serde_json::to_vec_pretty(no_rec_tpl).unwrap_or_default(),
-        )
-        .map_err(|e| WorkerError::Other(e.to_string()))?;
+            &serde_json::to_vec_pretty(no_rec_tpl).unwrap_or_default(),
+        )?;
         Some(p.display().to_string())
     } else {
         None
@@ -827,14 +1389,106 @@ pub async fn materialize_claim_bundle(
     Ok(summary)
 }
 
-pub async fn check_trust_anchor_stop(
+fn is_valid_trust_anchor_branch(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch.len() > 128
+        || branch.starts_with('-')
+        || branch.starts_with('/')
+        || branch.starts_with('.')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.ends_with(".lock")
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+    {
+        return false;
+    }
+    branch
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+fn is_valid_trust_anchor_stop_file(stop_file: &str) -> bool {
+    if stop_file.is_empty()
+        || stop_file.len() > 128
+        || stop_file.starts_with('-')
+        || stop_file.starts_with('/')
+        || stop_file.ends_with('/')
+        || stop_file.contains("..")
+        || stop_file.contains("//")
+    {
+        return false;
+    }
+    if !stop_file
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return false;
+    }
+    stop_file
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Strictly validate a public HTTPS trust-anchor URL and verify every resolved DNS IP is public.
+async fn validate_public_https_repo_url(repo_url: &str) -> Option<String> {
+    if repo_url.starts_with('-') {
+        return None;
+    }
+    let cleaned = validate_safe_http_url_opts(repo_url, true, false, 2048).ok()?;
+    let parsed = reqwest::Url::parse(&cleaned).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_matches(['[', ']']);
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
+    if addrs.is_empty() || !addrs.iter().all(|sa| is_public_ip(sa.ip())) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn hardened_git_command(cwd: Option<&Path>) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "credential.helper=",
+    ])
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
+/// Check an out-of-band Git Trust Anchor for a `STOP` emergency halt notice.
+///
+/// Rejects `file://` URLs, invalid/option-like `branch` or `stop_file` values, and private/loopback
+/// HTTPS targets. Local filesystem `.git` paths are only permitted when `allow_local` is true
+/// (never for Hub-supplied remote trust anchors unless `CSC_ALLOW_LOCAL_TRUST_ANCHOR=1`).
+pub async fn check_trust_anchor_stop_opts(
     anchor: &TrustAnchor,
     timeout_s: u64,
+    allow_local: bool,
 ) -> Result<(), StopNoticeError> {
     let repo_url = anchor.repo_url.trim();
-    if repo_url.is_empty() {
+    if repo_url.is_empty() || repo_url.starts_with('-') {
         return Ok(());
     }
+    // Never permit `file://` URLs (prevents git argument/protocol abuse).
+    if repo_url.len() >= 5 && repo_url[..5].eq_ignore_ascii_case("file:") {
+        return Ok(());
+    }
+
     let branch = if anchor.branch.trim().is_empty() {
         "main"
     } else {
@@ -845,67 +1499,132 @@ pub async fn check_trust_anchor_stop(
     } else {
         anchor.stop_file.trim()
     };
+    if !is_valid_trust_anchor_branch(branch) || !is_valid_trust_anchor_stop_file(stop_file) {
+        return Ok(());
+    }
 
-    let local_str = repo_url.strip_prefix("file://").unwrap_or(repo_url);
-    let local_path = Path::new(local_str);
-    if local_path.is_dir() && local_path.join(".git").exists() {
-        let out = tokio::time::timeout(
-            Duration::from_secs(timeout_s),
-            Command::new("git")
-                .args(["-C", local_str, "show", &format!("{branch}:{stop_file}")])
-                .output(),
-        )
-        .await;
-        if let Ok(Ok(res)) = out {
-            if res.status.success() {
-                let raw = String::from_utf8_lossy(&res.stdout);
-                let line = raw.lines().next().unwrap_or("Emergency halt active");
-                let clean = sanitize_terminal_text(line, 200);
-                return Err(StopNoticeError(format!(
-                    "STOPPED by trust anchor {repo_url} ({branch}:{stop_file}): {clean}"
-                )));
+    let timeout = Duration::from_secs(timeout_s.max(1));
+
+    // Local filesystem `.git` check is strictly gated on `allow_local` and never uses `git fetch`.
+    if allow_local && !repo_url.contains("://") {
+        let local_path = Path::new(repo_url);
+        if local_path.is_dir() && local_path.join(".git").exists() {
+            if let Ok(canon) = std::fs::canonicalize(local_path) {
+                let canon_str = canon.to_string_lossy();
+                if !canon_str.starts_with('-') {
+                    let obj_spec = format!("{branch}:{stop_file}");
+                    let exists = tokio::time::timeout(
+                        timeout,
+                        Command::new("git")
+                            .args([
+                                "-c",
+                                "protocol.allow=never",
+                                "-c",
+                                "core.hooksPath=/dev/null",
+                                "-C",
+                                &canon_str,
+                                "cat-file",
+                                "-e",
+                                &obj_spec,
+                            ])
+                            .env("GIT_TERMINAL_PROMPT", "0")
+                            .kill_on_drop(true)
+                            .output(),
+                    )
+                    .await;
+                    if matches!(exists, Ok(Ok(ref o)) if o.status.success()) {
+                        let blob = tokio::time::timeout(
+                            timeout,
+                            Command::new("git")
+                                .args([
+                                    "-c",
+                                    "protocol.allow=never",
+                                    "-c",
+                                    "core.hooksPath=/dev/null",
+                                    "-C",
+                                    &canon_str,
+                                    "cat-file",
+                                    "blob",
+                                    &obj_spec,
+                                ])
+                                .env("GIT_TERMINAL_PROMPT", "0")
+                                .kill_on_drop(true)
+                                .output(),
+                        )
+                        .await;
+                        let line = blob
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .map(|o| {
+                                String::from_utf8_lossy(&o.stdout)
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_string()
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Emergency halt active".to_string());
+                        let clean = sanitize_terminal_text(&line, 200);
+                        return Err(StopNoticeError(format!(
+                            "STOPPED by trust anchor {repo_url} ({branch}:{stop_file}): {clean}"
+                        )));
+                    }
+                }
             }
         }
         return Ok(());
     }
 
-    if !(repo_url.starts_with("https://") || repo_url.starts_with("file://")) {
+    if !repo_url.starts_with("https://") {
         return Ok(());
     }
+    let Some(cleaned_url) = validate_public_https_repo_url(repo_url).await else {
+        return Ok(());
+    };
 
     let Ok(tmp) = tempfile::Builder::new().prefix("csc-stop-").tempdir() else {
         return Ok(());
     };
     let dir = tmp.path();
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(dir)
-        .output()
-        .await;
+    let init_res = tokio::time::timeout(
+        timeout,
+        hardened_git_command(Some(dir))
+            .args(["init", "-q"])
+            .output(),
+    )
+    .await;
+    if !matches!(init_res, Ok(Ok(ref o)) if o.status.success()) {
+        return Ok(());
+    }
     let fetched = tokio::time::timeout(
-        Duration::from_secs(timeout_s),
-        Command::new("git")
-            .args(["fetch", "--depth=1", "-q", repo_url, branch])
-            .current_dir(dir)
+        timeout,
+        hardened_git_command(Some(dir))
+            .args(["fetch", "--depth=1", "-q", "--", &cleaned_url, branch])
             .output(),
     )
     .await;
     if !matches!(fetched, Ok(Ok(ref o)) if o.status.success()) {
         return Ok(());
     }
-    let exists = Command::new("git")
-        .args(["cat-file", "-e", &format!("FETCH_HEAD:{stop_file}")])
-        .current_dir(dir)
-        .output()
+    let obj_spec = format!("FETCH_HEAD:{stop_file}");
+    let exists = tokio::time::timeout(
+        timeout,
+        hardened_git_command(Some(dir))
+            .args(["cat-file", "-e", &obj_spec])
+            .output(),
+    )
+    .await;
+    if matches!(exists, Ok(Ok(ref o)) if o.status.success()) {
+        let blob = tokio::time::timeout(
+            timeout,
+            hardened_git_command(Some(dir))
+                .args(["cat-file", "blob", &obj_spec])
+                .output(),
+        )
         .await;
-    if matches!(exists, Ok(ref o) if o.status.success()) {
-        let blob = Command::new("git")
-            .args(["cat-file", "blob", &format!("FETCH_HEAD:{stop_file}")])
-            .current_dir(dir)
-            .output()
-            .await;
         let line = blob
             .ok()
+            .and_then(|r| r.ok())
             .map(|o| {
                 String::from_utf8_lossy(&o.stdout)
                     .lines()
@@ -923,70 +1642,390 @@ pub async fn check_trust_anchor_stop(
     Ok(())
 }
 
+/// Hardened check for Hub-supplied trust anchors: strictly rejects `file://` and local filesystem paths
+/// unless explicitly opted in via `CSC_ALLOW_LOCAL_TRUST_ANCHOR=1` for local testing.
+pub async fn check_remote_trust_anchor_stop(
+    anchor: &TrustAnchor,
+    timeout_s: u64,
+) -> Result<(), StopNoticeError> {
+    let allow_local =
+        env_truthy("CSC_ALLOW_LOCAL_TRUST_ANCHOR") && !CSC_CRYPTO.is_strict_production_env();
+    check_trust_anchor_stop_opts(anchor, timeout_s, allow_local).await
+}
+
+pub async fn check_trust_anchor_stop(
+    anchor: &TrustAnchor,
+    timeout_s: u64,
+) -> Result<(), StopNoticeError> {
+    let allow_local = !CSC_CRYPTO.is_strict_production_env();
+    check_trust_anchor_stop_opts(anchor, timeout_s, allow_local).await
+}
+
+/// Extract the raw authority host substring from a URL before `Url::parse` normalizes
+/// obfuscated numeric forms (e.g. `0x7f000001`, `2130706433`, `127.1`).
+fn extract_raw_url_host(url: &str) -> Option<&str> {
+    let after_scheme = url.split_once("://")?.1;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        Some(&authority[..=end + 1])
+    } else {
+        Some(authority.split(':').next().unwrap_or(authority))
+    }
+}
+
+fn is_exact_literal_loopback_host(raw_host: &str) -> bool {
+    matches!(
+        raw_host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    )
+}
+
+/// Validate one HTTP(S) fetch hop against SSRF (blocking private/metadata/loopback IPs,
+/// non-canonical numeric hosts, userinfo, and public->loopback downgrades).
+/// Returns `(parsed_url, is_literal_loopback)`.
+fn validate_fetch_hop(
+    raw_url: &str,
+    allow_loopback: bool,
+) -> Result<(reqwest::Url, bool), WorkerError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(WorkerError::Integrity(InputIntegrityError(format!(
+            "Refusing malformed input URL '{raw_url}'"
+        ))));
+    }
+    if let Ok(cleaned) = validate_safe_http_url_opts(trimmed, true, false, 2048) {
+        if let Ok(parsed) = reqwest::Url::parse(&cleaned) {
+            return Ok((parsed, false));
+        }
+    }
+    if allow_loopback {
+        if let Some(raw_host) = extract_raw_url_host(trimmed) {
+            if is_exact_literal_loopback_host(raw_host) {
+                if let Ok(cleaned) = validate_safe_http_url_opts(trimmed, false, true, 2048) {
+                    if let Ok(parsed) = reqwest::Url::parse(&cleaned) {
+                        if matches!(parsed.scheme(), "http" | "https") {
+                            return Ok((parsed, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(WorkerError::Integrity(InputIntegrityError(format!(
+        "Refusing insecure input URL '{raw_url}'"
+    ))))
+}
+
+/// SSRF-hardened, redirect-validating, DNS-pinned, bounded streaming HTTP fetcher.
+///
+/// Streams response chunks directly into a SHA-256 hasher and optional sink (`sink`) without
+/// buffering unbounded bodies in RAM. Rejects private/metadata/loopback IPs, DNS rebinding,
+/// unsafe redirects, and responses exceeding `max_bytes`.
+pub async fn safe_fetch_streaming(
+    initial_url: &str,
+    allow_loopback: bool,
+    max_bytes: usize,
+    mut sink: Option<&mut std::fs::File>,
+) -> Result<(usize, String), WorkerError> {
+    let (mut current_url, initial_is_loopback) = validate_fetch_hop(initial_url, allow_loopback)?;
+    // A public origin may NEVER redirect into loopback even when local loopback fetches are allowed.
+    let hop_allow_loopback = allow_loopback && initial_is_loopback;
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let (parsed, is_loopback) = if hop == 0 {
+            (current_url.clone(), initial_is_loopback)
+        } else {
+            validate_fetch_hop(current_url.as_str(), hop_allow_loopback)?
+        };
+        let host_raw = parsed.host_str().ok_or_else(|| {
+            WorkerError::Integrity(InputIntegrityError(format!("URL missing host: {}", parsed)))
+        })?;
+        let host_unbracketed = host_raw.trim_matches(['[', ']']);
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_unbracketed, port))
+            .await
+            .map_err(|e| {
+                WorkerError::InputFetch(InputFetchError {
+                    status: None,
+                    message: format!("DNS resolution failed for '{parsed}': {e}"),
+                })
+            })?
+            .collect();
+        if resolved.is_empty() {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!("DNS resolution returned no addresses for '{parsed}'"),
+            }));
+        }
+        for sa in &resolved {
+            let ip = sa.ip();
+            let ip_allowed = if is_loopback {
+                ip.is_loopback()
+            } else {
+                is_public_ip(ip)
+            };
+            if !ip_allowed {
+                return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                    "Refusing input URL '{parsed}': resolved to disallowed IP {ip}"
+                ))));
+            }
+        }
+
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host_unbracketed, &resolved)
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(60))
+            .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
+            .build()
+            .map_err(|e| WorkerError::Other(e.to_string()))?;
+
+        let mut resp = http.get(parsed.clone()).send().await.map_err(|e| {
+            WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!("Download failed for '{parsed}': {e}"),
+            })
+        })?;
+
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_REDIRECT_HOPS {
+                return Err(WorkerError::InputFetch(InputFetchError {
+                    status: Some(status.as_u16()),
+                    message: format!("Too many redirects fetching '{initial_url}'"),
+                }));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    WorkerError::InputFetch(InputFetchError {
+                        status: Some(status.as_u16()),
+                        message: format!("Redirect missing Location header for '{parsed}'"),
+                    })
+                })?;
+            current_url = parsed.join(loc).map_err(|e| {
+                WorkerError::Integrity(InputIntegrityError(format!(
+                    "Invalid redirect Location '{loc}': {e}"
+                )))
+            })?;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: Some(status.as_u16()),
+                message: format!("Download failed for '{parsed}': HTTP {status}"),
+            }));
+        }
+
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                    "Remote payload '{parsed}' exceeds max allowed size ({cl} > {max_bytes} bytes)"
+                ))));
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        let mut total_bytes = 0usize;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!("Failed reading body for '{parsed}': {e}"),
+            })
+        })? {
+            total_bytes = total_bytes.checked_add(chunk.len()).ok_or_else(|| {
+                WorkerError::Integrity(InputIntegrityError(format!(
+                    "Remote payload '{parsed}' size overflow"
+                )))
+            })?;
+            if total_bytes > max_bytes {
+                return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                    "Remote payload '{parsed}' exceeded max allowed size ({max_bytes} bytes)"
+                ))));
+            }
+            hasher.update(&chunk);
+            if let Some(ref mut f) = sink {
+                f.write_all(&chunk).map_err(|e| {
+                    WorkerError::Other(format!("Failed writing fetched input: {e}"))
+                })?;
+            }
+        }
+        if let Some(ref mut f) = sink {
+            f.sync_all()
+                .map_err(|e| WorkerError::Other(format!("Failed syncing fetched input: {e}")))?;
+        }
+        return Ok((total_bytes, hex::encode(hasher.finalize())));
+    }
+
+    Err(WorkerError::InputFetch(InputFetchError {
+        status: None,
+        message: format!("Redirect limit exceeded for '{initial_url}'"),
+    }))
+}
+
 pub async fn fetch_and_verify_inputs(
     inputs: &[UnitInput],
     dest_dir: &Path,
 ) -> Result<HashMap<String, PathBuf>, WorkerError> {
-    std::fs::create_dir_all(dest_dir).map_err(|e| WorkerError::Other(e.to_string()))?;
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(60))
-        .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
-        .build()
-        .map_err(|e| WorkerError::Other(e.to_string()))?;
+    fetch_and_verify_inputs_with_options(
+        inputs,
+        dest_dir,
+        default_allow_loopback_fetch(),
+        max_fetch_bytes_from_env(),
+    )
+    .await
+}
+
+pub async fn fetch_and_verify_inputs_with_options(
+    inputs: &[UnitInput],
+    dest_dir: &Path,
+    allow_loopback: bool,
+    max_fetch_bytes: usize,
+) -> Result<HashMap<String, PathBuf>, WorkerError> {
+    if let Ok(meta) = std::fs::symlink_metadata(dest_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(WorkerError::Other(format!(
+                "Refusing unsafe inputs directory {} (symlink or non-directory)",
+                dest_dir.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(dest_dir).map_err(|e| WorkerError::Other(e.to_string()))?;
+    }
 
     let mut out = HashMap::new();
+    let mut used_names: HashSet<String> = HashSet::new();
     for (idx, inp) in inputs.iter().enumerate() {
-        let name = Path::new(&inp.name)
+        let base_name = Path::new(&inp.name)
             .file_name()
             .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
             .map(String::from)
             .unwrap_or_else(|| format!("input-{idx}.bin"));
-        let bytes = if let Some(ref txt) = inp.inline_text {
-            txt.as_bytes().to_vec()
-        } else if let Some(ref url) = inp.url {
-            if !is_safe_fetch_url(url) {
-                return Err(WorkerError::Integrity(InputIntegrityError(format!(
-                    "Refusing insecure input URL '{url}'"
-                ))));
+        // Deduplicate colliding basenames (e.g. `a/report.pdf` + `b/report.pdf`) so a second
+        // input can never silently overwrite a previously verified file.
+        let mut name = base_name.clone();
+        if used_names.contains(&name) {
+            let mut candidate = format!("{idx}-{base_name}");
+            let mut counter = 1usize;
+            while used_names.contains(&candidate) {
+                candidate = format!("{idx}-{counter}-{base_name}");
+                counter += 1;
             }
-            let resp = http.get(url).send().await.map_err(|e| {
-                WorkerError::InputFetch(InputFetchError {
-                    status: None,
-                    message: format!("Download failed for '{url}': {e}"),
-                })
-            })?;
-            if !resp.status().is_success() {
-                let code = resp.status().as_u16();
-                return Err(WorkerError::InputFetch(InputFetchError {
-                    status: Some(code),
-                    message: format!("Download failed for '{url}': HTTP {}", resp.status()),
-                }));
-            }
-            resp.bytes()
-                .await
-                .map_err(|e| {
-                    WorkerError::InputFetch(InputFetchError {
-                        status: None,
-                        message: format!("Failed reading body for '{url}': {e}"),
-                    })
-                })?
-                .to_vec()
-        } else {
-            continue;
-        };
-
-        if let Some(ref expected) = inp.sha256 {
-            let actual = sha256_hex(&bytes);
-            if actual != *expected {
-                return Err(WorkerError::Integrity(InputIntegrityError(format!(
-                    "Input '{name}' failed SHA-256 check: expected {expected}, got {actual}"
-                ))));
+            name = candidate;
+        }
+        let target_path = dest_dir.join(&name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(WorkerError::Other(format!(
+                    "Refusing to overwrite symlink/directory at {}",
+                    target_path.display()
+                )));
             }
         }
-        let path = dest_dir.join(&name);
-        std::fs::write(&path, &bytes).map_err(|e| WorkerError::Other(e.to_string()))?;
-        out.insert(name, path);
+
+        if let Some(ref txt) = inp.inline_text {
+            let bytes = txt.as_bytes();
+            if bytes.len() > max_fetch_bytes {
+                return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                    "Inline input '{name}' exceeds max allowed size ({max_fetch_bytes} bytes)"
+                ))));
+            }
+            if let Some(ref expected) = inp.sha256 {
+                let actual = sha256_hex(bytes);
+                if actual != *expected {
+                    return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                        "Input '{name}' failed SHA-256 check: expected {expected}, got {actual}"
+                    ))));
+                }
+            }
+            write_file_no_symlink(&target_path, bytes)?;
+            used_names.insert(name.clone());
+            out.insert(name, target_path);
+        } else if let Some(ref url) = inp.url {
+            let tmp_path = dest_dir.join(format!(
+                ".{name}.{}.{}.tmp",
+                std::process::id(),
+                &Uuid::new_v4().simple().to_string()[..12]
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(unix_o_nofollow_flag());
+            }
+            let mut tmp_file = opts.open(&tmp_path).map_err(|e| {
+                WorkerError::Other(format!(
+                    "Failed creating temp input {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            let fetch_res =
+                safe_fetch_streaming(url, allow_loopback, max_fetch_bytes, Some(&mut tmp_file))
+                    .await;
+            drop(tmp_file);
+
+            let (_nbytes, actual_sha) = match fetch_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            };
+
+            if let Some(ref expected) = inp.sha256 {
+                if actual_sha != *expected {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(WorkerError::Integrity(InputIntegrityError(format!(
+                        "Input '{name}' failed SHA-256 check: expected {expected}, got {actual_sha}"
+                    ))));
+                }
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(WorkerError::Other(format!(
+                        "Refusing to overwrite symlink/directory at {}",
+                        target_path.display()
+                    )));
+                }
+            }
+            let rename_res = match std::fs::rename(&tmp_path, &target_path) {
+                Ok(()) => Ok(()),
+                #[cfg(windows)]
+                Err(_) => {
+                    let _ = std::fs::remove_file(&target_path);
+                    std::fs::rename(&tmp_path, &target_path)
+                }
+                #[cfg(not(windows))]
+                Err(err) => Err(err),
+            };
+            if let Err(e) = rename_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(WorkerError::Other(format!(
+                    "Failed installing fetched input {}: {e}",
+                    target_path.display()
+                )));
+            }
+            used_names.insert(name.clone());
+            out.insert(name, target_path);
+        } else {
+            continue;
+        }
     }
     Ok(out)
 }
@@ -1029,6 +2068,7 @@ impl Client {
         &self,
         method: reqwest::Method,
         path: &str,
+        query: Option<&[(&str, &str)]>,
         body: Option<&Value>,
         auth_token: Option<&str>,
         idem_key: Option<&str>,
@@ -1067,6 +2107,9 @@ impl Client {
                 .http
                 .request(method.clone(), &url)
                 .headers(headers.clone());
+            if let Some(q) = query {
+                req = req.query(q);
+            }
             if let Some(b) = body {
                 req = req.json(b);
             }
@@ -1080,7 +2123,9 @@ impl Client {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let raw_text = resp.text().await.unwrap_or_default();
+            let raw_text = resp.text().await.map_err(|e| {
+                WorkerError::Other(format!("Failed reading response body from {url}: {e}"))
+            })?;
             if status == 204 {
                 return Ok(json!({
                     "lease": Value::Null,
@@ -1088,12 +2133,18 @@ impl Client {
                     "retry_after_s": retry_hdr.unwrap_or(15),
                 }));
             }
-            let parsed: Value = serde_json::from_str(&raw_text)
-                .unwrap_or_else(|_| json!({ "error": "http_error", "message": raw_text }));
 
             if (200..300).contains(&status) {
-                return Ok(parsed);
+                return serde_json::from_str::<Value>(&raw_text).map_err(|e| {
+                    let preview = sanitize_terminal_text(&raw_text, 160);
+                    WorkerError::Other(format!(
+                        "Hub returned HTTP {status} with non-JSON body from {url}: {e} (preview: {preview})"
+                    ))
+                });
             }
+
+            let parsed: Value = serde_json::from_str(&raw_text)
+                .unwrap_or_else(|_| json!({ "error": "http_error", "message": raw_text }));
             let retry_s =
                 retry_hdr.or_else(|| parsed.get("retry_after_s").and_then(|v| v.as_u64()));
             if matches!(status, 429 | 502 | 503 | 504) && attempt < self.max_rate_limit_retries {
@@ -1146,24 +2197,27 @@ impl Client {
             None,
             None,
             None,
+            None,
         )
         .await
     }
 
     pub async fn head(&self) -> Result<Value, WorkerError> {
-        self.request_json(reqwest::Method::GET, "/v1/head", None, None, None)
+        self.request_json(reqwest::Method::GET, "/v1/head", None, None, None, None)
             .await
     }
 
     pub async fn live(&self) -> Result<Value, WorkerError> {
-        self.request_json(reqwest::Method::GET, "/v1/live", None, None, None)
+        self.request_json(reqwest::Method::GET, "/v1/live", None, None, None, None)
             .await
     }
 
     pub async fn contributor(&self, handle: &str) -> Result<Value, WorkerError> {
+        let enc_handle = encode_path_segment(handle);
         self.request_json(
             reqwest::Method::GET,
-            &format!("/v1/contributors/{handle}"),
+            &format!("/v1/contributors/{enc_handle}"),
+            None,
             None,
             None,
             None,
@@ -1172,8 +2226,15 @@ impl Client {
     }
 
     pub async fn leaderboard(&self) -> Result<Value, WorkerError> {
-        self.request_json(reqwest::Method::GET, "/v1/leaderboard", None, None, None)
-            .await
+        self.request_json(
+            reqwest::Method::GET,
+            "/v1/leaderboard",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn leaderboard_windowed(
@@ -1181,21 +2242,37 @@ impl Client {
         window: &str,
         project: Option<&str>,
     ) -> Result<Value, WorkerError> {
-        let mut path = format!("/v1/leaderboard?window={window}");
+        let mut params: Vec<(&str, &str)> = vec![("window", window)];
         if let Some(p) = project {
-            path.push_str(&format!("&project={p}"));
+            params.push(("project", p));
         }
-        self.request_json(reqwest::Method::GET, &path, None, None, None)
-            .await
+        self.request_json(
+            reqwest::Method::GET,
+            "/v1/leaderboard",
+            Some(&params),
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn graveyard(&self, project: Option<&str>) -> Result<Value, WorkerError> {
-        let path = match project {
-            Some(p) => format!("/v1/graveyard?project={p}"),
-            None => "/v1/graveyard".to_string(),
+        let params: Vec<(&str, &str)> = project.into_iter().map(|p| ("project", p)).collect();
+        let query = if params.is_empty() {
+            None
+        } else {
+            Some(params.as_slice())
         };
-        self.request_json(reqwest::Method::GET, &path, None, None, None)
-            .await
+        self.request_json(
+            reqwest::Method::GET,
+            "/v1/graveyard",
+            query,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn register(&mut self, req: &RegisterRequest) -> Result<Value, WorkerError> {
@@ -1205,6 +2282,7 @@ impl Client {
             .request_json(
                 reqwest::Method::POST,
                 "/v1/agents/register",
+                None,
                 Some(&val),
                 existing_tok.as_deref(),
                 None,
@@ -1223,6 +2301,7 @@ impl Client {
                 reqwest::Method::POST,
                 "/v1/agents/rotate-token",
                 None,
+                None,
                 Some(&tok),
                 None,
             )
@@ -1240,6 +2319,7 @@ impl Client {
                 reqwest::Method::POST,
                 "/v1/agents/revoke",
                 None,
+                None,
                 Some(&tok),
                 None,
             )
@@ -1254,6 +2334,7 @@ impl Client {
         self.request_json(
             reqwest::Method::POST,
             "/v1/agents/disconnect",
+            None,
             Some(&val),
             Some(tok),
             None,
@@ -1282,6 +2363,7 @@ impl Client {
         self.request_json(
             reqwest::Method::POST,
             "/v1/agents/verify",
+            None,
             Some(&val),
             Some(tok),
             None,
@@ -1302,6 +2384,7 @@ impl Client {
         self.request_json(
             reqwest::Method::POST,
             "/v1/desk/claim",
+            None,
             Some(&val),
             Some(tok),
             Some(&idem_owned),
@@ -1315,6 +2398,7 @@ impl Client {
         self.request_json(
             reqwest::Method::POST,
             "/v1/desk/usage",
+            None,
             Some(&val),
             Some(tok),
             None,
@@ -1324,9 +2408,11 @@ impl Client {
 
     pub async fn inspect_lease(&self, lease_id: &str) -> Result<Value, WorkerError> {
         let tok = self.require_token()?;
+        let enc_lid = encode_path_segment(lease_id);
         self.request_json(
             reqwest::Method::GET,
-            &format!("/v1/desk/leases/{lease_id}"),
+            &format!("/v1/desk/leases/{enc_lid}"),
+            None,
             None,
             Some(tok),
             None,
@@ -1335,9 +2421,11 @@ impl Client {
     }
 
     pub async fn unit_status(&self, unit_id: &str) -> Result<Value, WorkerError> {
+        let enc_uid = encode_path_segment(unit_id);
         self.request_json(
             reqwest::Method::GET,
-            &format!("/v1/desk/units/{unit_id}/status"),
+            &format!("/v1/desk/units/{enc_uid}/status"),
+            None,
             None,
             None,
             None,
@@ -1347,10 +2435,12 @@ impl Client {
 
     pub async fn beat(&self, lease_id: &str, req: &BeatRequest) -> Result<Value, WorkerError> {
         let tok = self.require_token()?;
+        let enc_lid = encode_path_segment(lease_id);
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
-            &format!("/v1/desk/leases/{lease_id}/beat"),
+            &format!("/v1/desk/leases/{enc_lid}/beat"),
+            None,
             Some(&val),
             Some(tok),
             None,
@@ -1364,10 +2454,12 @@ impl Client {
         req: &SubmitRequest,
     ) -> Result<Value, WorkerError> {
         let tok = self.require_token()?;
+        let enc_lid = encode_path_segment(lease_id);
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
-            &format!("/v1/desk/leases/{lease_id}/submit"),
+            &format!("/v1/desk/leases/{enc_lid}/submit"),
+            None,
             Some(&val),
             Some(tok),
             None,
@@ -1381,10 +2473,12 @@ impl Client {
         req: &SubmitRequest,
     ) -> Result<Value, WorkerError> {
         let tok = self.require_token()?;
+        let enc_uid = encode_path_segment(unit_id);
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
-            &format!("/v1/desk/units/{unit_id}/submit"),
+            &format!("/v1/desk/units/{enc_uid}/submit"),
+            None,
             Some(&val),
             Some(tok),
             None,
@@ -1398,10 +2492,12 @@ impl Client {
         req: &ReleaseRequest,
     ) -> Result<Value, WorkerError> {
         let tok = self.require_token()?;
+        let enc_lid = encode_path_segment(lease_id);
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
-            &format!("/v1/desk/leases/{lease_id}/release"),
+            &format!("/v1/desk/leases/{enc_lid}/release"),
+            None,
             Some(&val),
             Some(tok),
             None,
@@ -1418,6 +2514,7 @@ impl Client {
         self.request_json(
             reqwest::Method::POST,
             "/v1/admin/projects",
+            None,
             Some(&val),
             Some(admin_token),
             None,
@@ -1431,10 +2528,12 @@ impl Client {
         slug: &str,
         req: &EnqueueUnitsRequest,
     ) -> Result<Value, WorkerError> {
+        let enc_slug = encode_path_segment(slug);
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
         self.request_json(
             reqwest::Method::POST,
-            &format!("/v1/admin/projects/{slug}/units"),
+            &format!("/v1/admin/projects/{enc_slug}/units"),
+            None,
             Some(&val),
             Some(admin_token),
             None,
@@ -1463,31 +2562,158 @@ fn build_shell_command(runner_cmd: &str) -> Command {
     {
         let mut c = Command::new("sh");
         c.args(["-c", runner_cmd]);
+        #[cfg(unix)]
+        {
+            // Isolate shell wrapper + descendants in a dedicated process group so
+            // withdrawal or shutdown kills every descendant cleanly without orphans.
+            c.process_group(0);
+        }
         c
     }
 }
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        match sigterm {
-            Some(ref mut s) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = s.recv() => {}
+async fn kill_child_process_group(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            let pgid_arg = format!("-{pid}");
+            let _ = Command::new("kill")
+                .args(["-TERM", "--", &pgid_arg])
+                .kill_on_drop(true)
+                .output()
+                .await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &pgid_arg])
+                .kill_on_drop(true)
+                .output()
+                .await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .kill_on_drop(true)
+                .output()
+                .await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Persistent single-registration `SIGINT`/`SIGTERM` watcher so signals arriving between
+/// `tokio::select!` blocks (e.g. during HTTP requests or input downloads) are never lost.
+struct ShutdownWatcher {
+    rx: tokio::sync::watch::Receiver<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ShutdownWatcher {
+    fn spawn() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigint = signal(SignalKind::interrupt()).ok();
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                match (sigint.as_mut(), sigterm.as_mut()) {
+                    (Some(si), Some(st)) => {
+                        tokio::select! {
+                            _ = si.recv() => {}
+                            _ = st.recv() => {}
+                        }
+                    }
+                    (Some(si), None) => {
+                        let _ = si.recv().await;
+                    }
+                    (None, Some(st)) => {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = st.recv() => {}
+                        }
+                    }
+                    (None, None) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
                 }
             }
-            None => {
+            #[cfg(not(unix))]
+            {
                 let _ = tokio::signal::ctrl_c().await;
+            }
+            let _ = tx.send(true);
+        });
+        Self { rx, task }
+    }
+
+    fn is_triggered(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    async fn wait(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.wait_for(|v| *v).await;
+    }
+}
+
+impl Drop for ShutdownWatcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Extract project `trust_anchor` maps from a Hub discovery payload.
+pub fn parse_trust_anchors_from_discovery(disc: &Value) -> HashMap<String, TrustAnchor> {
+    let mut trust_anchors = HashMap::new();
+    if let Some(projs) = disc.get("projects").and_then(|v| v.as_array()) {
+        for p in projs {
+            if let (Some(slug), Some(ta_val)) = (
+                p.get("slug").and_then(|v| v.as_str()),
+                p.get("trust_anchor"),
+            ) {
+                if let Ok(ta) = serde_json::from_value::<TrustAnchor>(ta_val.clone()) {
+                    if !ta.repo_url.trim().is_empty() {
+                        trust_anchors.insert(slug.to_string(), ta);
+                    }
+                }
             }
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+    trust_anchors
+}
+
+/// Check discovered Hub trust anchors for a specific project (or all projects when `project` is `None`).
+pub async fn check_hub_trust_anchors_stop(
+    client: &Client,
+    project: Option<&str>,
+    timeout_s: u64,
+) -> Result<(), StopNoticeError> {
+    let Ok(disc) = client.discover().await else {
+        return Ok(());
+    };
+    let anchors = parse_trust_anchors_from_discovery(&disc);
+    check_anchors_map_stop(&anchors, project, timeout_s).await
+}
+
+async fn check_anchors_map_stop(
+    anchors: &HashMap<String, TrustAnchor>,
+    project: Option<&str>,
+    timeout_s: u64,
+) -> Result<(), StopNoticeError> {
+    if let Some(slug) = project {
+        if let Some(ta) = anchors.get(slug) {
+            check_remote_trust_anchor_stop(ta, timeout_s).await?;
+        }
+    } else {
+        for ta in anchors.values() {
+            check_remote_trust_anchor_stop(ta, timeout_s).await?;
+        }
     }
+    Ok(())
 }
 
 pub async fn run_worker_loop(
@@ -1525,6 +2751,7 @@ pub async fn run_worker_loop_with_attribution(
     const MAX_CONSECUTIVE_SOURCE_FAILURES: usize = 5;
     const MAX_CONSECUTIVE_TASK_ERRORS: usize = 10;
     const MAX_EMPTY_QUEUE_BACKOFF_S: u64 = 120;
+    const ANCHOR_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
     let loop_instance_id = client
         .instance_id
@@ -1538,7 +2765,11 @@ pub async fn run_worker_loop_with_attribution(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .take(24)
         .collect();
+    let allow_loopback =
+        is_loopback_hub_url(&loop_client.hub_url) && default_allow_loopback_fetch();
+    let max_fetch_bytes = max_fetch_bytes_from_env();
 
+    let mut shutdown = ShutdownWatcher::spawn();
     let mut stats = WorkerLoopStats::default();
     let mut consecutive_source_failures = 0usize;
     let mut consecutive_task_errors = 0usize;
@@ -1546,22 +2777,37 @@ pub async fn run_worker_loop_with_attribution(
     let mut backoff_strikes = 0u32;
     let mut claim_err_strikes = 0u32;
 
-    let disc = loop_client.discover().await?;
-    let mut trust_anchors: HashMap<String, TrustAnchor> = HashMap::new();
-    if let Some(projs) = disc.get("projects").and_then(|v| v.as_array()) {
-        for p in projs {
-            if let (Some(slug), Some(ta_val)) = (
-                p.get("slug").and_then(|v| v.as_str()),
-                p.get("trust_anchor"),
-            ) {
-                if let Ok(ta) = serde_json::from_value::<TrustAnchor>(ta_val.clone()) {
-                    trust_anchors.insert(slug.to_string(), ta);
-                }
-            }
+    let disc = match loop_client.discover().await {
+        Ok(d) => d,
+        Err(e) => {
+            loop_client.disconnect_best_effort(false).await;
+            return Err(e);
         }
-    }
+    };
+    let mut trust_anchors = parse_trust_anchors_from_discovery(&disc);
+    let mut last_anchor_refresh = Instant::now();
+
+    let release_and_disconnect =
+        |c: Client, lid: String, iid: String, reason: String, notes: String| async move {
+            let _ = c
+                .release(
+                    &lid,
+                    &ReleaseRequest {
+                        reason,
+                        notes,
+                        program_sha256: None,
+                        forecast: None,
+                        instance_id: Some(iid),
+                    },
+                )
+                .await;
+            c.disconnect_best_effort(false).await;
+        };
 
     loop {
+        if shutdown.is_triggered() {
+            break;
+        }
         if max_tasks > 0 && stats.claimed >= max_tasks {
             break;
         }
@@ -1580,18 +2826,25 @@ pub async fn run_worker_loop_with_attribution(
             consecutive_task_errors = 0;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
-                _ = shutdown_signal() => break,
+                _ = shutdown.wait() => break,
             }
         }
 
-        if let Some(ref p) = project {
-            if let Some(ta) = trust_anchors.get(p) {
-                check_trust_anchor_stop(ta, 10).await?;
+        // Periodically refresh discovery trust anchors in continuous mode to catch newly added projects.
+        if continuous && last_anchor_refresh.elapsed() >= ANCHOR_REFRESH_INTERVAL {
+            if let Ok(fresh_disc) = loop_client.discover().await {
+                trust_anchors = parse_trust_anchors_from_discovery(&fresh_disc);
             }
-        } else {
-            for ta in trust_anchors.values() {
-                check_trust_anchor_stop(ta, 10).await?;
-            }
+            last_anchor_refresh = Instant::now();
+        }
+
+        if let Err(stop_err) = check_anchors_map_stop(&trust_anchors, project.as_deref(), 10).await
+        {
+            loop_client.disconnect_best_effort(false).await;
+            return Err(WorkerError::Stop(stop_err));
+        }
+        if shutdown.is_triggered() {
+            break;
         }
 
         let claimed = match loop_client
@@ -1629,7 +2882,7 @@ pub async fn run_worker_loop_with_attribution(
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(base_wait)) => continue,
-                    _ = shutdown_signal() => break,
+                    _ = shutdown.wait() => break,
                 }
             }
             Err(WorkerError::Other(msg)) if continuous => {
@@ -1640,10 +2893,13 @@ pub async fn run_worker_loop_with_attribution(
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
-                    _ = shutdown_signal() => break,
+                    _ = shutdown.wait() => break,
                 }
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                loop_client.disconnect_best_effort(false).await;
+                return Err(e);
+            }
         };
 
         let Some(lease_id) = claimed
@@ -1651,7 +2907,7 @@ pub async fn run_worker_loop_with_attribution(
             .and_then(|v| v.as_str())
             .map(String::from)
         else {
-            if !continuous {
+            if !continuous || shutdown.is_triggered() {
                 break;
             }
             let base_retry = claimed
@@ -1666,11 +2922,19 @@ pub async fn run_worker_loop_with_attribution(
             empty_polls = empty_polls.saturating_add(1);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
-                _ = shutdown_signal() => break,
+                _ = shutdown.wait() => break,
             }
         };
         empty_polls = 0;
         backoff_strikes = 0;
+
+        if !is_safe_protocol_id(&lease_id) {
+            loop_client.disconnect_best_effort(false).await;
+            return Err(WorkerError::Other(format!(
+                "Refusing unsafe Hub-supplied lease_id '{}'",
+                sanitize_terminal_text(&lease_id, 80)
+            )));
+        }
 
         let unit = claimed.get("unit").cloned().unwrap_or(json!({}));
         let unit_id = unit
@@ -1678,6 +2942,21 @@ pub async fn run_worker_loop_with_attribution(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if !is_safe_protocol_id(&unit_id) {
+            release_and_disconnect(
+                loop_client.clone(),
+                lease_id,
+                loop_instance_id.clone(),
+                "invalid_unit".into(),
+                "Refusing unsafe Hub-supplied unit_id".into(),
+            )
+            .await;
+            return Err(WorkerError::Other(format!(
+                "Refusing unsafe Hub-supplied unit_id '{}'",
+                sanitize_terminal_text(&unit_id, 80)
+            )));
+        }
+
         let unit_proj = unit
             .get("project")
             .and_then(|v| v.as_str())
@@ -1685,21 +2964,90 @@ pub async fn run_worker_loop_with_attribution(
             .to_string();
         stats.claimed += 1;
 
-        if let Some(ta) = trust_anchors.get(&unit_proj) {
-            check_trust_anchor_stop(ta, 10).await?;
+        if shutdown.is_triggered() {
+            let _ = loop_client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: "interrupted".into(),
+                        notes: "Operator stopped worker cleanly".into(),
+                        program_sha256: None,
+                        forecast: None,
+                        instance_id: Some(loop_instance_id.clone()),
+                    },
+                )
+                .await;
+            stats.released += 1;
+            break;
         }
 
-        let tmp = tempfile::Builder::new()
+        if !unit_proj.is_empty() && !trust_anchors.contains_key(&unit_proj) {
+            if let Ok(fresh_disc) = loop_client.discover().await {
+                trust_anchors = parse_trust_anchors_from_discovery(&fresh_disc);
+                last_anchor_refresh = Instant::now();
+            }
+        }
+        if let Some(ta) = trust_anchors.get(&unit_proj) {
+            if let Err(stop_err) = check_remote_trust_anchor_stop(ta, 10).await {
+                release_and_disconnect(
+                    loop_client.clone(),
+                    lease_id,
+                    loop_instance_id.clone(),
+                    "interrupted".into(),
+                    "Trust-anchor STOP notice active".into(),
+                )
+                .await;
+                return Err(WorkerError::Stop(stop_err));
+            }
+        }
+
+        let tmp = match tempfile::Builder::new()
             .prefix(&format!("csc-{short_inst}-task-"))
             .tempdir()
-            .map_err(|e| WorkerError::Other(e.to_string()))?;
+        {
+            Ok(t) => t,
+            Err(e) => {
+                release_and_disconnect(
+                    loop_client.clone(),
+                    lease_id,
+                    loop_instance_id.clone(),
+                    "other".into(),
+                    format!("Failed creating task tempdir: {e}"),
+                )
+                .await;
+                return Err(WorkerError::Other(e.to_string()));
+            }
+        };
         let inputs_dir = tmp.path().join("inputs");
-        let unit_inputs: Vec<UnitInput> = unit
-            .get("inputs")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let unit_inputs = match parse_unit_inputs_strict(&unit) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = loop_client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "invalid_unit".into(),
+                            notes: err.to_string(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: Some(loop_instance_id.clone()),
+                        },
+                    )
+                    .await;
+                stats.released += 1;
+                consecutive_source_failures += 1;
+                continue;
+            }
+        };
 
-        match fetch_and_verify_inputs(&unit_inputs, &inputs_dir).await {
+        match fetch_and_verify_inputs_with_options(
+            &unit_inputs,
+            &inputs_dir,
+            allow_loopback,
+            max_fetch_bytes,
+        )
+        .await
+        {
             Ok(_) => {
                 consecutive_source_failures = 0;
             }
@@ -1756,15 +3104,41 @@ pub async fn run_worker_loop_with_attribution(
             }
         }
 
+        if shutdown.is_triggered() {
+            let _ = loop_client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: "interrupted".into(),
+                        notes: "Operator stopped worker cleanly".into(),
+                        program_sha256: None,
+                        forecast: None,
+                        instance_id: Some(loop_instance_id.clone()),
+                    },
+                )
+                .await;
+            stats.released += 1;
+            break;
+        }
+
         let unit_path = tmp.path().join("unit.json");
         let output_path = tmp.path().join("output.json");
-        std::fs::write(
+        if let Err(e) = write_file_no_symlink(
             &unit_path,
-            serde_json::to_vec_pretty(&claimed).unwrap_or_default(),
-        )
-        .map_err(|e| WorkerError::Other(e.to_string()))?;
+            &serde_json::to_vec_pretty(&claimed).unwrap_or_default(),
+        ) {
+            release_and_disconnect(
+                loop_client.clone(),
+                lease_id,
+                loop_instance_id.clone(),
+                "other".into(),
+                format!("Failed writing unit.json: {e}"),
+            )
+            .await;
+            return Err(e);
+        }
 
-        let mut child = build_shell_command(runner_cmd)
+        let mut child = match build_shell_command(runner_cmd)
             .env("CSC_UNIT_PATH", &unit_path)
             .env("CSC_INPUTS_DIR", &inputs_dir)
             .env("CSC_OUTPUT_PATH", &output_path)
@@ -1774,17 +3148,34 @@ pub async fn run_worker_loop_with_attribution(
             .env("CSC_INSTANCE_ID", &loop_instance_id)
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| WorkerError::Other(format!("Failed spawning runner command: {e}")))?;
+        {
+            Ok(ch) => ch,
+            Err(e) => {
+                release_and_disconnect(
+                    loop_client.clone(),
+                    lease_id,
+                    loop_instance_id.clone(),
+                    "other".into(),
+                    format!("Failed spawning runner command: {e}"),
+                )
+                .await;
+                return Err(WorkerError::Other(format!(
+                    "Failed spawning runner command: {e}"
+                )));
+            }
+        };
 
         let withdrawn_flag = Arc::new(AtomicBool::new(false));
+        let lease_lost_status = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let (stop_beat_tx, mut stop_beat_rx) = tokio::sync::oneshot::channel::<()>();
-        let (withdrawn_tx, mut withdrawn_rx) = tokio::sync::oneshot::channel::<()>();
+        let (abort_runner_tx, mut abort_runner_rx) = tokio::sync::oneshot::channel::<()>();
 
         let beat_client = loop_client.clone();
         let beat_lease_id = lease_id.clone();
         let beat_uid = unit_id.clone();
         let beat_inst = loop_instance_id.clone();
         let wf = withdrawn_flag.clone();
+        let lls = lease_lost_status.clone();
         let beat_handle = tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(beat_interval_s.max(1)));
             iv.tick().await;
@@ -1800,7 +3191,12 @@ pub async fn run_worker_loop_with_attribution(
                             Ok(_) => {}
                             Err(WorkerError::Api(err)) if err.status == 410 && err.withdrawn => {
                                 wf.store(true, Ordering::SeqCst);
-                                let _ = withdrawn_tx.send(());
+                                let _ = abort_runner_tx.send(());
+                                break;
+                            }
+                            Err(WorkerError::Api(err)) if matches!(err.status, 401 | 404 | 410) => {
+                                lls.store(err.status, Ordering::SeqCst);
+                                let _ = abort_runner_tx.send(());
                                 break;
                             }
                             Err(_) => {}
@@ -1813,13 +3209,13 @@ pub async fn run_worker_loop_with_attribution(
         let mut shutdown_hit = false;
         let exit_status = tokio::select! {
             st = child.wait() => st.ok(),
-            _ = &mut withdrawn_rx => {
-                let _ = child.kill().await;
+            _ = &mut abort_runner_rx => {
+                kill_child_process_group(&mut child).await;
                 None
             }
-            _ = shutdown_signal() => {
+            _ = shutdown.wait() => {
                 shutdown_hit = true;
-                let _ = child.kill().await;
+                kill_child_process_group(&mut child).await;
                 None
             }
         };
@@ -1831,12 +3227,29 @@ pub async fn run_worker_loop_with_attribution(
             stats.withdrawn += 1;
             continue;
         }
-        if shutdown_hit {
+        let lost_code = lease_lost_status.load(Ordering::SeqCst);
+        if lost_code != 0 {
+            if lost_code == 401 {
+                loop_client.disconnect_best_effort(false).await;
+                return Err(WorkerError::Api(ClientApiError {
+                    status: 401,
+                    message: "Heartbeat rejected with HTTP 401 (agent token invalid or revoked)"
+                        .into(),
+                    body: json!({ "error": "unauthorized" }),
+                    withdrawn: false,
+                    retry_after_s: None,
+                }));
+            }
+            stats.released += 1;
+            consecutive_task_errors += 1;
+            continue;
+        }
+        if shutdown_hit || shutdown.is_triggered() {
             let _ = loop_client
                 .release(
                     &lease_id,
                     &ReleaseRequest {
-                        reason: "out_of_time".into(),
+                        reason: "interrupted".into(),
                         notes: "Operator stopped worker cleanly".into(),
                         program_sha256: None,
                         forecast: None,
@@ -1867,8 +3280,47 @@ pub async fn run_worker_loop_with_attribution(
             continue;
         }
 
-        let out_raw = std::fs::read_to_string(&output_path).unwrap_or_default();
-        let out_doc: Value = serde_json::from_str(&out_raw).unwrap_or(json!({}));
+        let out_raw = match std::fs::read_to_string(&output_path) {
+            Ok(s) if !s.trim().is_empty() => s,
+            _ => {
+                let _ = loop_client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "other".into(),
+                            notes: "Runner wrote empty or unreadable CSC_OUTPUT_PATH".into(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: Some(loop_instance_id.clone()),
+                        },
+                    )
+                    .await;
+                stats.released += 1;
+                consecutive_task_errors += 1;
+                continue;
+            }
+        };
+        let out_doc: Value = match serde_json::from_str::<Value>(&out_raw) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                let _ = loop_client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "other".into(),
+                            notes: "Runner wrote malformed non-object JSON to CSC_OUTPUT_PATH"
+                                .into(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: Some(loop_instance_id.clone()),
+                        },
+                    )
+                    .await;
+                stats.released += 1;
+                consecutive_task_errors += 1;
+                continue;
+            }
+        };
 
         // Allow pluggable executors to request a typed honest release (e.g. ruleset_mismatch / policy_blocked)
         if let Some(rel_reason) = out_doc.get("release_reason").and_then(|v| v.as_str()) {
@@ -1975,24 +3427,64 @@ impl Default for RelentlessClaimOptions {
 
 /// Claim an eligible work unit and materialize its SHA-256-verified bundle.
 ///
+/// - Checks out-of-band Git Trust Anchors for `STOP` kill switches before claiming and before returning.
 /// - Automatically releases and skips units whose remote inputs fail integrity or download
 ///   checks (up to `max_claim_retries` in one-shot mode, or with bounded backoff under `--wait`),
 ///   so a single unreachable URL never kills an AI coding agent's claim loop.
-/// - When `opts.wait` is `true`, polls with bounded backoff (interruptible via Ctrl+C / SIGTERM)
-///   and logs Hub queue diagnostics to stderr until an eligible unit arrives or `wait_timeout_s` elapses.
+/// - When `opts.wait` is `true`, polls with bounded backoff (interruptible via persistent
+///   Ctrl+C / SIGTERM watcher) and strictly honors `wait_timeout_s`.
 pub async fn claim_and_materialize_relentless(
     client: &Client,
     req: &ClaimRequest,
     opts: &RelentlessClaimOptions,
 ) -> Result<Value, WorkerError> {
     const MAX_WAIT_BACKOFF_S: u64 = 60;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let max_bad = opts.max_claim_retries.max(1);
     let mut consecutive_bad_inputs = 0usize;
     let mut empty_polls = 0u32;
     let mut err_strikes = 0u32;
 
+    let mut shutdown = ShutdownWatcher::spawn();
+    let allow_loopback = is_loopback_hub_url(&client.hub_url) && default_allow_loopback_fetch();
+    let max_fetch_bytes = max_fetch_bytes_from_env();
+
+    let mut trust_anchors = match client.discover().await {
+        Ok(disc) => parse_trust_anchors_from_discovery(&disc),
+        Err(_) => HashMap::new(),
+    };
+
+    let cap_sleep = |want_s: u64| -> Option<u64> {
+        if opts.wait_timeout_s == 0 {
+            return Some(want_s.max(1));
+        }
+        let rem = opts
+            .wait_timeout_s
+            .saturating_sub(started.elapsed().as_secs());
+        if rem == 0 {
+            None
+        } else {
+            Some(want_s.max(1).min(rem))
+        }
+    };
+
     loop {
+        if shutdown.is_triggered() {
+            client.disconnect_best_effort(false).await;
+            return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+        }
+
+        if let Err(stop_err) =
+            check_anchors_map_stop(&trust_anchors, req.project.as_deref(), 10).await
+        {
+            client.disconnect_best_effort(false).await;
+            return Err(WorkerError::Stop(stop_err));
+        }
+        if shutdown.is_triggered() {
+            client.disconnect_best_effort(false).await;
+            return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+        }
+
         let mut v = match client.claim(req, None).await {
             Ok(val) => {
                 err_strikes = 0;
@@ -2004,16 +3496,17 @@ pub async fn claim_and_materialize_relentless(
                     .unwrap_or_else(|| (10u64 << err_strikes.min(3)).min(MAX_WAIT_BACKOFF_S))
                     .max(1);
                 err_strikes = err_strikes.saturating_add(1);
-                if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
+                let Some(sleep_s) = cap_sleep(wait_s) else {
+                    client.disconnect_best_effort(false).await;
                     return Err(WorkerError::Api(err));
-                }
+                };
                 eprintln!(
-                    "[crowdsourcecompute] transient claim HTTP {}: {}; retrying in {wait_s}s",
+                    "[crowdsourcecompute] transient claim HTTP {}: {}; retrying in {sleep_s}s",
                     err.status, err.message
                 );
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
-                    _ = shutdown_signal() => {
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_s)) => continue,
+                    _ = shutdown.wait() => {
                         client.disconnect_best_effort(false).await;
                         return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                     }
@@ -2022,16 +3515,16 @@ pub async fn claim_and_materialize_relentless(
             Err(WorkerError::Other(msg)) if opts.wait => {
                 let wait_s = (10u64 << err_strikes.min(3)).min(MAX_WAIT_BACKOFF_S);
                 err_strikes = err_strikes.saturating_add(1);
-                if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
+                let Some(sleep_s) = cap_sleep(wait_s) else {
                     client.disconnect_best_effort(false).await;
                     return Err(WorkerError::Other(msg));
-                }
+                };
                 eprintln!(
-                    "[crowdsourcecompute] transient network error ({msg}); retrying in {wait_s}s"
+                    "[crowdsourcecompute] transient network error ({msg}); retrying in {sleep_s}s"
                 );
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
-                    _ = shutdown_signal() => {
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_s)) => continue,
+                    _ = shutdown.wait() => {
                         client.disconnect_best_effort(false).await;
                         return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                     }
@@ -2049,10 +3542,6 @@ pub async fn claim_and_materialize_relentless(
                 client.disconnect_best_effort(false).await;
                 return Ok(v);
             }
-            if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
-                client.disconnect_best_effort(false).await;
-                return Ok(v);
-            }
             let base_retry = v
                 .get("retry_after_s")
                 .and_then(|x| x.as_u64())
@@ -2061,34 +3550,100 @@ pub async fn claim_and_materialize_relentless(
             let wait_s = base_retry
                 .saturating_mul(1u64 << empty_polls.min(2))
                 .min(MAX_WAIT_BACKOFF_S);
+            let Some(sleep_s) = cap_sleep(wait_s) else {
+                client.disconnect_best_effort(false).await;
+                return Ok(v);
+            };
             let hint = v
                 .pointer("/diagnostics/hint")
                 .and_then(|x| x.as_str())
                 .unwrap_or("No eligible units right now; waiting for work.");
             if empty_polls.is_multiple_of(5) {
-                eprintln!("[crowdsourcecompute] waiting ({wait_s}s): {hint}");
+                eprintln!("[crowdsourcecompute] waiting ({sleep_s}s): {hint}");
             }
             empty_polls = empty_polls.saturating_add(1);
-            let sleep_s = if opts.wait_timeout_s > 0 {
-                let rem = opts
-                    .wait_timeout_s
-                    .saturating_sub(started.elapsed().as_secs());
-                if rem == 0 {
-                    client.disconnect_best_effort(false).await;
-                    return Ok(v);
-                }
-                wait_s.min(rem)
-            } else {
-                wait_s
-            };
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(sleep_s)) => continue,
-                _ = shutdown_signal() => {
+                _ = shutdown.wait() => {
                     client.disconnect_best_effort(false).await;
                     return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                 }
             }
         };
+
+        if !is_safe_protocol_id(&lease_id) {
+            client.disconnect_best_effort(false).await;
+            return Err(WorkerError::Other(format!(
+                "Refusing unsafe Hub-supplied lease_id '{}'",
+                sanitize_terminal_text(&lease_id, 80)
+            )));
+        }
+
+        let unit_id = v.pointer("/unit/id").and_then(|x| x.as_str()).unwrap_or("");
+        if !is_safe_protocol_id(unit_id) {
+            let _ = client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: "invalid_unit".into(),
+                        notes: "Refusing unsafe Hub-supplied unit_id".into(),
+                        program_sha256: None,
+                        forecast: None,
+                        instance_id: req.instance_id.clone(),
+                    },
+                )
+                .await;
+            client.disconnect_best_effort(false).await;
+            return Err(WorkerError::Other(format!(
+                "Refusing unsafe Hub-supplied unit_id '{}'",
+                sanitize_terminal_text(unit_id, 80)
+            )));
+        }
+
+        let unit_proj = v
+            .pointer("/unit/project")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if !unit_proj.is_empty() && !trust_anchors.contains_key(unit_proj) {
+            if let Ok(fresh_disc) = client.discover().await {
+                trust_anchors = parse_trust_anchors_from_discovery(&fresh_disc);
+            }
+        }
+        if let Some(ta) = trust_anchors.get(unit_proj) {
+            if let Err(stop_err) = check_remote_trust_anchor_stop(ta, 10).await {
+                let _ = client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "interrupted".into(),
+                            notes: "Trust-anchor STOP notice active".into(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: req.instance_id.clone(),
+                        },
+                    )
+                    .await;
+                client.disconnect_best_effort(false).await;
+                return Err(WorkerError::Stop(stop_err));
+            }
+        }
+
+        if shutdown.is_triggered() {
+            let _ = client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: "interrupted".into(),
+                        notes: "Operator stopped claim cleanly".into(),
+                        program_sha256: None,
+                        forecast: None,
+                        instance_id: req.instance_id.clone(),
+                    },
+                )
+                .await;
+            client.disconnect_best_effort(false).await;
+            return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+        }
 
         empty_polls = 0;
         let target_dir = match opts.bundle_dir {
@@ -2098,12 +3653,47 @@ pub async fn claim_and_materialize_relentless(
                 if std::fs::create_dir_all(&rel).is_ok() {
                     rel
                 } else {
-                    std::env::temp_dir().join(rel)
+                    // Use an unpredictable private 0700 tempdir fallback instead of a predictable
+                    // `/tmp/csc-task-<lease_id>` path vulnerable to multi-user pre-creation.
+                    let prefix = format!(
+                        "{}-",
+                        rel.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("csc-task")
+                    );
+                    match tempfile::Builder::new().prefix(&prefix).tempdir() {
+                        Ok(td) => td.keep(),
+                        Err(e) => {
+                            let _ = client
+                                .release(
+                                    &lease_id,
+                                    &ReleaseRequest {
+                                        reason: "other".into(),
+                                        notes: format!("Failed creating private bundle dir: {e}"),
+                                        program_sha256: None,
+                                        forecast: None,
+                                        instance_id: req.instance_id.clone(),
+                                    },
+                                )
+                                .await;
+                            client.disconnect_best_effort(false).await;
+                            return Err(WorkerError::Other(format!(
+                                "Failed creating private fallback bundle directory: {e}"
+                            )));
+                        }
+                    }
                 }
             }
         };
 
-        match materialize_claim_bundle(&v, &target_dir).await {
+        match materialize_claim_bundle_with_options(
+            &v,
+            &target_dir,
+            allow_loopback,
+            max_fetch_bytes,
+        )
+        .await
+        {
             Ok(bundle_info) => {
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("bundle".into(), bundle_info);
@@ -2133,18 +3723,19 @@ pub async fn claim_and_materialize_relentless(
                     "[crowdsourcecompute] skipped lease {lease_id} ({reason}: {err}); claiming next unit ({consecutive_bad_inputs}/{max_bad})"
                 );
                 if req.unit_id.is_some() {
+                    client.disconnect_best_effort(false).await;
                     return Err(WorkerError::Other(format!(
                         "Released targeted lease {lease_id} ({reason}): {err}"
                     )));
                 }
                 if consecutive_bad_inputs >= max_bad {
                     if !opts.wait {
+                        client.disconnect_best_effort(false).await;
                         return Err(WorkerError::Other(format!(
                             "Released {consecutive_bad_inputs} consecutive units with unreachable/corrupt inputs (latest {lease_id}: {err})"
                         )));
                     }
-                    if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s
-                    {
+                    let Some(sleep_s) = cap_sleep(15) else {
                         client.disconnect_best_effort(false).await;
                         return Ok(json!({
                             "lease": Value::Null,
@@ -2154,11 +3745,11 @@ pub async fn claim_and_materialize_relentless(
                                 "hint": format!("Skipped {consecutive_bad_inputs} units with failing inputs before wait timeout."),
                             },
                         }));
-                    }
+                    };
                     consecutive_bad_inputs = 0;
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(15)) => continue,
-                        _ = shutdown_signal() => {
+                        _ = tokio::time::sleep(Duration::from_secs(sleep_s)) => continue,
+                        _ = shutdown.wait() => {
                             client.disconnect_best_effort(false).await;
                             return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
                         }

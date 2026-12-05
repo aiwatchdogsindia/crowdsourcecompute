@@ -19,11 +19,13 @@ command -v tar >/dev/null 2>&1 || stop "tar is required" "install tar and retry"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    sha256sum "$1" | awk '{print tolower($1)}'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
   else
-    stop "neither sha256sum nor shasum found" "install coreutils or openssl to verify download integrity"
+    stop "neither sha256sum, shasum, nor openssl found" "install coreutils or openssl to verify download integrity"
   fi
 }
 
@@ -49,7 +51,13 @@ fi
 
 ARCHIVE="crowdsourcecompute-${TARGET}.tar.gz"
 TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+cleanup() {
+  rm -rf "$TMPDIR"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 printf 'Downloading %s (%s)...\n' "$ARCHIVE" "$REPO"
 curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPDIR/$ARCHIVE" "$BASE_URL/$ARCHIVE" \
@@ -57,15 +65,23 @@ curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPDIR/$ARCHIVE" "$BASE_URL/$ARCHIVE"
 curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPDIR/SHA256SUMS" "$BASE_URL/SHA256SUMS" \
   || stop "could not download SHA256SUMS" "refusing to install unverified binary"
 
-EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == "*" f { print $1 }' "$TMPDIR/SHA256SUMS" | head -n 1)"
+EXPECTED="$(tr -d '\r' < "$TMPDIR/SHA256SUMS" | awk -v f="$ARCHIVE" '$2 == f || $2 == "*" f { print tolower($1) }' | head -n 1)"
+case "$EXPECTED" in
+  *[!0-9a-f]*|'') EXPECTED="" ;;
+esac
 [ "${#EXPECTED}" -eq 64 ] || stop "archive $ARCHIVE not found in SHA256SUMS" "aborting unverified install"
 
-GOT="$(sha256_file "$TMPDIR/$ARCHIVE")"
+GOT="$(sha256_file "$TMPDIR/$ARCHIVE" | tr -d '\r')"
 [ "$GOT" = "$EXPECTED" ] || stop "SHA-256 mismatch (expected $EXPECTED, got $GOT); nothing installed" "retry or report an issue"
 
 mkdir -p "$BIN_DIR"
 tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
-install -m 0755 "$TMPDIR/crowdsourcecompute" "$BIN_DIR/crowdsourcecompute"
+if command -v install >/dev/null 2>&1; then
+  install -m 0755 "$TMPDIR/crowdsourcecompute" "$BIN_DIR/crowdsourcecompute"
+else
+  cp "$TMPDIR/crowdsourcecompute" "$BIN_DIR/crowdsourcecompute"
+  chmod 0755 "$BIN_DIR/crowdsourcecompute"
+fi
 
 printf 'Installed crowdsourcecompute to %s/crowdsourcecompute (SHA-256 verified).\n' "$BIN_DIR"
 case ":$PATH:" in

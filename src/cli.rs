@@ -1,22 +1,26 @@
 //! Unified single-binary CLI for CrowdsourceCompute Protocol (`crowdsourcecompute/1.0`, v1.1).
 
+use crate::crypto::CSC_CRYPTO;
 use crate::hub;
 use crate::manifest::{load_manifest_file, scaffold_manifest};
 use crate::models::{
-    normalize_instance_id, sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest,
-    DisconnectRequest, EnqueueUnitsRequest, RegisterRequest, ReleaseRequest, SeedUnit,
-    SubmitRequest, UsageReportRequest, VerifyHandleRequest,
+    normalize_instance_id, AgentDescriptor, BeatRequest, ClaimRequest, DisconnectRequest,
+    EnqueueUnitsRequest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest,
+    UsageReportRequest, VerifyHandleRequest,
 };
 use crate::store::Store;
 use crate::worker::{
-    claim_and_materialize_relentless, detect_coding_agent_harness, detect_coding_agent_model,
-    detect_public_github_handle, load_credentials, resolve_explicit_or_session_instance_id,
-    resolve_instance_id, run_worker_loop_with_attribution, save_credentials, Client,
-    RelentlessClaimOptions, StopNoticeError, WorkerError,
+    check_hub_trust_anchors_stop, claim_and_materialize_relentless, delete_credentials,
+    detect_coding_agent_harness, detect_coding_agent_model, detect_public_github_handle,
+    load_credentials, max_fetch_bytes_from_env, resolve_explicit_or_session_instance_id,
+    resolve_instance_id, run_worker_loop_with_attribution, safe_fetch_streaming, save_credentials,
+    Client, RelentlessClaimOptions, StopNoticeError, WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -464,21 +468,43 @@ pub async fn run() -> Result<u8, String> {
                         .and_then(|v| v.trim().parse::<u16>().ok())
                 })
                 .unwrap_or(8787);
-            let on_cloud = !std::env::var("VERCEL")
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-                || std::env::var("PORT").is_ok();
-            let eff_host = host.unwrap_or_else(|| {
-                if on_cloud {
-                    "0.0.0.0".to_string()
-                } else {
-                    "127.0.0.1".to_string()
-                }
-            });
+            let on_cloud = matches!(
+                std::env::var("VERCEL")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "true" | "yes" | "on"
+            ) || std::env::var("PORT")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            let eff_host = host
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if on_cloud {
+                        "0.0.0.0".to_string()
+                    } else {
+                        "127.0.0.1".to_string()
+                    }
+                });
+            let eff_manifests_dir =
+                manifests_dir.filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
+            let eff_db = db.filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
+            let eff_database_url = database_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let eff_public_url = public_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let eff_admin_token = admin_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let eff_web_dist =
+                web_dist.filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
 
             let mut all_manifests = manifest;
-            if let Some(dir) = manifests_dir {
+            if let Some(dir) = eff_manifests_dir {
                 if dir.is_dir() {
                     let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
                         .map_err(|e| {
@@ -507,8 +533,8 @@ pub async fn run() -> Result<u8, String> {
             }
 
             let store = Store::open_dual(
-                db.as_deref(),
-                database_url.as_deref(),
+                eff_db.as_deref(),
+                eff_database_url.as_deref(),
                 name,
                 read_only,
                 require_postgres,
@@ -527,15 +553,15 @@ pub async fn run() -> Result<u8, String> {
             }
 
             let mut cfg = hub::HubConfig::from_env();
-            if public_url.is_some() {
-                cfg.public_url = public_url;
+            if eff_public_url.is_some() {
+                cfg.public_url = eff_public_url;
             }
             cfg.rate_limit_rpm = rate_limit_rpm;
-            if admin_token.is_some() {
-                cfg.admin_token = admin_token;
+            if eff_admin_token.is_some() {
+                cfg.admin_token = eff_admin_token;
             }
-            if web_dist.is_some() {
-                cfg.web_dist = web_dist;
+            if eff_web_dist.is_some() {
+                cfg.web_dist = eff_web_dist;
             }
             hub::serve_with_config(&format!("{eff_host}:{eff_port}"), store, cfg).await?;
             Ok(0)
@@ -677,8 +703,28 @@ pub async fn run() -> Result<u8, String> {
         }
         Commands::RevokeToken { hub, handle, token } => {
             let mut client = resolve_client(&hub, token, handle.as_deref(), true)?;
+            let revoked_tok = client.token.clone();
             match client.revoke_token().await {
-                Ok(res) => {
+                Ok(mut res) => {
+                    let resp_handle = res
+                        .get("handle")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let removed = delete_credentials(
+                        &hub,
+                        resp_handle.or(handle.as_deref()),
+                        revoked_tok.as_deref(),
+                    );
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert(
+                            "credentials_removed".into(),
+                            json!(removed
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()),
+                        );
+                    }
                     jprint(&res);
                     Ok(0)
                 }
@@ -697,16 +743,30 @@ pub async fn run() -> Result<u8, String> {
         } => {
             let (eff_inst, eff_h, eff_m) = if all {
                 (None, None, None)
-            } else if instance_id.is_some() {
-                (
-                    normalize_instance_id(instance_id.as_deref()),
-                    harness,
-                    model,
-                )
+            } else if let Some(ref raw_iid) = instance_id {
+                let norm = normalize_instance_id(Some(raw_iid)).ok_or_else(|| {
+                    "Invalid --instance-id: must contain safe ASCII characters ([A-Za-z0-9._:-])."
+                        .to_string()
+                })?;
+                (Some(norm), harness, model)
             } else if harness.is_some() || model.is_some() {
                 (None, harness, model)
             } else {
-                (resolve_explicit_or_session_instance_id(None), None, None)
+                for env_key in ["CSC_INSTANCE_ID", "AIWATCHDOGS_INSTANCE_ID"] {
+                    if let Ok(raw_env) = std::env::var(env_key) {
+                        if !raw_env.trim().is_empty()
+                            && normalize_instance_id(Some(&raw_env)).is_none()
+                        {
+                            return Err(format!(
+                                "Invalid {env_key} environment variable: must contain safe ASCII characters ([A-Za-z0-9._:-])."
+                            ));
+                        }
+                    }
+                }
+                let sess_inst = resolve_explicit_or_session_instance_id(None).ok_or_else(|| {
+                    "Refusing to disconnect all instances implicitly: no active session instance_id detected. Pass --instance-id <ID>, --harness/--model, or --all to disconnect every sibling instance for this handle.".to_string()
+                })?;
+                (Some(sess_inst), None, None)
             };
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(eff_inst.clone());
@@ -874,6 +934,28 @@ pub async fn run() -> Result<u8, String> {
             let eff_inst = resolve_explicit_or_session_instance_id(instance_id.as_deref());
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(eff_inst.clone());
+            // Check out-of-band Git Trust Anchor STOP kill switch before submitting.
+            let target_project = if let Some(ref lid) = lease_id {
+                client.inspect_lease(lid).await.ok().and_then(|v| {
+                    v.get("project")
+                        .or_else(|| v.pointer("/unit/project"))
+                        .and_then(|p| p.as_str())
+                        .map(String::from)
+                })
+            } else if let Some(ref uid) = unit_id {
+                client
+                    .unit_status(uid)
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("project").and_then(|p| p.as_str()).map(String::from))
+            } else {
+                None
+            };
+            if let Err(stop_err) =
+                check_hub_trust_anchors_stop(&client, target_project.as_deref(), 10).await
+            {
+                return handle_worker_err(WorkerError::Stop(stop_err));
+            }
             let raw = std::fs::read_to_string(&artifact)
                 .map_err(|e| format!("Failed reading {}: {e}", artifact.display()))?;
             let art_val: Value =
@@ -1030,33 +1112,48 @@ pub async fn run() -> Result<u8, String> {
             }
         }
         Commands::Fingerprint { target } => {
-            if crate::models::is_safe_fetch_url(&target) {
-                let http = reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(20))
-                    .timeout(std::time::Duration::from_secs(60))
-                    .user_agent(format!(
-                        "crowdsourcecompute-cli/{}",
-                        crate::PROTOCOL_VERSION
-                    ))
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                let resp = http.get(&target).send().await.map_err(|e| e.to_string())?;
-                if !resp.status().is_success() {
-                    return Err(format!(
-                        "Failed to fetch '{}' for fingerprinting: HTTP {}",
-                        target,
-                        resp.status()
-                    ));
-                }
-                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                jprint(
-                    &json!({ "url": target, "bytes": bytes.len(), "sha256": sha256_hex(&bytes) }),
-                );
+            let trimmed = target.trim();
+            let looks_like_url = trimmed.contains("://")
+                || trimmed.len() >= 5
+                    && (trimmed[..5].eq_ignore_ascii_case("http:")
+                        || trimmed[..5].eq_ignore_ascii_case("file:"));
+            if looks_like_url {
+                let allow_loopback = !CSC_CRYPTO.is_strict_production_env()
+                    && !matches!(
+                        std::env::var("CSC_DENY_LOOPBACK_FETCH")
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "1" | "true" | "yes" | "on"
+                    );
+                let (bytes_len, digest) =
+                    safe_fetch_streaming(trimmed, allow_loopback, max_fetch_bytes_from_env(), None)
+                        .await
+                        .map_err(|e| {
+                            format!("Failed to fetch '{trimmed}' for fingerprinting: {e}")
+                        })?;
+                jprint(&json!({ "url": trimmed, "bytes": bytes_len, "sha256": digest }));
             } else {
-                let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
-                jprint(
-                    &json!({ "path": target, "bytes": bytes.len(), "sha256": sha256_hex(&bytes) }),
-                );
+                let mut file = std::fs::File::open(trimmed)
+                    .map_err(|e| format!("Failed opening '{trimmed}': {e}"))?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 65536];
+                let mut total: u64 = 0;
+                loop {
+                    let n = file
+                        .read(&mut buf)
+                        .map_err(|e| format!("Failed reading '{trimmed}': {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    total = total
+                        .checked_add(n as u64)
+                        .ok_or_else(|| "File size overflow".to_string())?;
+                }
+                let digest = hex::encode(hasher.finalize());
+                jprint(&json!({ "path": trimmed, "bytes": total, "sha256": digest }));
             }
             Ok(0)
         }

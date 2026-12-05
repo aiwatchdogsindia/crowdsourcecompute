@@ -117,6 +117,19 @@ impl TrustedProxyConfig {
         let trust_cloudflare = truthy(&format!("{prefix}_TRUST_CLOUDFLARE"));
         let raw_ips = std::env::var(format!("{prefix}_TRUSTED_PROXY_IPS")).unwrap_or_default();
         let explicit_nets = parse_ip_nets(&raw_ips);
+        // Fail closed: if `<PREFIX>_TRUSTED_PROXY_IPS` was explicitly configured with non-empty
+        // text but none of the entries parsed as valid IPs/CIDRs, disable proxy header trust
+        // rather than silently falling back to `default_trusted_proxy_nets()`.
+        let (trust_proxy, trust_cloudflare) = if !raw_ips.trim().is_empty()
+            && explicit_nets.is_empty()
+        {
+            tracing::warn!(
+                "{prefix}_TRUSTED_PROXY_IPS is set but contains no valid IP/CIDR entries; failing closed and disabling proxy header trust"
+            );
+            (false, false)
+        } else {
+            (trust_proxy, trust_cloudflare)
+        };
         Self {
             trust_proxy,
             trust_cloudflare,
@@ -173,73 +186,111 @@ pub fn parse_ip_nets(csv: &str) -> Vec<IpNet> {
     out
 }
 
+fn normalize_ip_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    }
+}
+
+/// Parse a forwarded IP header token (supporting bare IPv4/IPv6, `ip:port`, `[ipv6]:port`,
+/// and bracketed `[ipv6]`), normalizing IPv4-mapped IPv6 addresses to IPv4.
+pub fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(normalize_ip_addr(ip));
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(normalize_ip_addr(sa.ip()));
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Ok(ip) = inner.parse::<IpAddr>() {
+            return Some(normalize_ip_addr(ip));
+        }
+    }
+    None
+}
+
 /// Extract the best verified client IP address.
 ///
 /// Never trusts caller-supplied `X-Real-IP` / `X-Forwarded-For` unless `proxy_cfg.trust_proxy`
 /// is enabled AND the socket peer address is inside a trusted proxy CIDR (or no peer info is
-/// available in unit tests with `trust_proxy = true`). Always falls back to the real socket peer IP!
+/// available in unit tests with `trust_proxy = true`). Only trusts `CF-Connecting-IP` when
+/// `trust_cloudflare` is enabled AND the socket peer belongs to `cloudflare_proxy_nets()`.
+/// Always validates forwarded tokens as real IP addresses and falls back to the socket peer IP.
 pub fn extract_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     proxy_cfg: &TrustedProxyConfig,
 ) -> Option<String> {
-    let peer_ip = peer.map(|sa| sa.ip());
+    let peer_ip = peer.map(|sa| normalize_ip_addr(sa.ip()));
     let peer_trusted = match peer_ip {
         Some(ip) => proxy_cfg.is_trusted_peer(ip),
         None => proxy_cfg.trust_proxy,
     };
+    let peer_is_cloudflare = match peer_ip {
+        Some(ip) => cloudflare_proxy_nets().iter().any(|n| n.contains(&ip)),
+        None => proxy_cfg.trust_proxy && proxy_cfg.trust_cloudflare,
+    };
 
     if peer_trusted {
-        if proxy_cfg.trust_cloudflare {
-            if let Some(cf) = headers
+        if proxy_cfg.trust_cloudflare && peer_is_cloudflare {
+            if let Some(ip) = headers
                 .get("cf-connecting-ip")
                 .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .and_then(parse_forwarded_ip)
             {
-                return Some(cf.to_string());
+                return Some(ip.to_string());
             }
         }
-        if let Some(real) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(real.to_string());
-        }
+        // Prefer X-Forwarded-For (right-to-left skipping trusted proxy hops) over X-Real-IP,
+        // because proxies such as AWS ALB, GCP LB, Envoy, and default Caddy append to XFF
+        // without stripping a client-spoofed X-Real-IP header.
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            // Walk right-to-left skipping trusted proxy hops to prevent spoofed leading XFF entries.
             let parts: Vec<&str> = xff
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
+            let mut saw_invalid = false;
+            let mut leftmost_valid: Option<IpAddr> = None;
             for candidate in parts.iter().rev() {
-                if let Ok(ip) = candidate.parse::<IpAddr>() {
+                if let Some(ip) = parse_forwarded_ip(candidate) {
+                    leftmost_valid = Some(ip);
                     if !proxy_cfg.is_trusted_peer(ip) {
                         return Some(ip.to_string());
                     }
                 } else {
-                    return Some((*candidate).to_string());
+                    saw_invalid = true;
+                    break;
                 }
             }
-            if let Some(first) = parts.first() {
-                return Some((*first).to_string());
+            if !saw_invalid {
+                if let Some(ip) = leftmost_valid {
+                    return Some(ip.to_string());
+                }
             }
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_forwarded_ip)
+        {
+            return Some(ip.to_string());
         }
     }
 
-    peer_ip.map(|ip| match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(|v4| v4.to_string())
-            .unwrap_or_else(|| v6.to_string()),
-        IpAddr::V4(v4) => v4.to_string(),
-    })
+    peer_ip.map(|ip| ip.to_string())
 }
 
-/// Detect whether the request arrived over HTTPS (honoring `X-Forwarded-Proto` only from trusted proxies).
+/// Detect whether the request arrived over HTTPS (honoring the rightmost proxy-appended
+/// `X-Forwarded-Proto` entry only from trusted proxies).
 pub fn is_https_request(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -252,8 +303,8 @@ pub fn is_https_request(
         if let Some(proto) = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim().to_ascii_lowercase())
+            .and_then(|s| s.rsplit(',').map(str::trim).find(|part| !part.is_empty()))
+            .map(str::to_ascii_lowercase)
         {
             return proto == "https";
         }
@@ -263,9 +314,10 @@ pub fn is_https_request(
 
 /// Collapse IPv6 client addresses to their `/64` prefix so an IPv6 `/64` holder cannot bypass
 /// per-client rate limits or SSE connection caps by rotating interface identifiers.
+/// Also strips optional `:port` / `[...]:port` suffixes before collapsing.
 pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
     let trimmed = raw_ip.trim();
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+    if let Some(ip) = parse_forwarded_ip(trimmed) {
         match ip {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => {
@@ -598,7 +650,11 @@ pub fn build_cors_layer(allowed_origins: Vec<String>, is_prod: bool) -> CorsLaye
                 return false;
             };
             let scheme = parsed.scheme().to_ascii_lowercase();
-            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+            let host = parsed
+                .host_str()
+                .unwrap_or("")
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
             if !is_prod && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
                 return true;
             }

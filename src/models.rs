@@ -995,6 +995,8 @@ pub struct RecoverChallengeRequest {
 pub struct RecoverConfirmRequest {
     pub handle: String,
     pub gist_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1163,13 +1165,43 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Returns `true` only for SSRF-safe public `https://` URLs (blocking private, CGNAT, metadata,
-/// loopback, non-canonical numeric hosts, userinfo, and zone IDs) or `http://` targeting exact
-/// loopback (`127.0.0.1`, `localhost`, `::1`) for local development and conformance tests.
+/// loopback, non-canonical numeric hosts, userinfo, and zone IDs) or — strictly outside strict
+/// production environments — `http://` targeting exact canonical loopback (`127.0.0.1`,
+/// `localhost`, `[::1]`) for local development and conformance tests.
 pub fn is_safe_fetch_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if crate::crypto::validate_safe_http_url_opts(trimmed, true, false, 2048).is_ok() {
         return true;
     }
+    if crate::crypto::CSC_CRYPTO.is_strict_production_env() {
+        return false;
+    }
+    // Reject non-canonical numeric host literals (hex/octal/decimal/short IPv4 such as
+    // 0x7f000001, 2130706433, 127.1) BEFORE Url::parse normalizes them to 127.0.0.1.
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+        return false;
+    }
+    let after_scheme = &trimmed[7..];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let raw_host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        inner
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let raw_host_low = raw_host.to_ascii_lowercase();
+    if !matches!(raw_host_low.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+
     let Ok(cleaned) = crate::crypto::validate_safe_http_url_opts(trimmed, false, true, 2048) else {
         return false;
     };
@@ -1219,9 +1251,12 @@ pub fn make_pseudonym(seed: &str) -> String {
 
 pub fn sanitize_terminal_text(input: &str, max_len: usize) -> String {
     static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    static INVISIBLE_RE: OnceLock<Regex> = OnceLock::new();
     let ansi = ANSI_RE.get_or_init(|| Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|.)").unwrap());
+    let invisible = INVISIBLE_RE.get_or_init(|| Regex::new(r"[\p{Cf}\p{Mn}]").unwrap());
     let stripped = ansi.replace_all(input, "");
-    let filtered: String = stripped
+    let without_invisible = invisible.replace_all(&stripped, "");
+    let filtered: String = without_invisible
         .chars()
         .map(|c| {
             if c == '\n' || (c as u32 >= 32 && c as u32 <= 126) || (c as u32) >= 160 {
@@ -1324,9 +1359,11 @@ const PLACEHOLDER_AGENT_VALUES: &[&str] = &[
 ];
 
 /// Normalize common AI coding-agent harness spellings to canonical product names;
-/// returns an empty string for placeholders so peer diversity cannot be poisoned.
+/// returns an empty string for placeholders or empty canonical independence keys so peer
+/// diversity cannot be poisoned.
 pub fn normalize_harness(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let cleaned_raw = sanitize_terminal_text(raw, 120);
+    let trimmed = cleaned_raw.trim();
     if trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>')) {
         return String::new();
     }
@@ -1339,17 +1376,20 @@ pub fn normalize_harness(raw: &str) -> String {
     if key.is_empty() || PLACEHOLDER_AGENT_VALUES.contains(&key.as_str()) {
         return String::new();
     }
-    let space_key = key.replace(['-', '_'], " ");
-    let collapsed = space_key.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some(c) = crate::quorum::canonical_coding_agent_alias(&collapsed) {
+    let canon_space = crate::quorum::canonical_independence_key(unwrapped).replace('-', " ");
+    if canon_space.is_empty() || PLACEHOLDER_AGENT_VALUES.contains(&canon_space.as_str()) {
+        return String::new();
+    }
+    if let Some(c) = crate::quorum::canonical_coding_agent_alias(&canon_space) {
         return c.to_string();
     }
     sanitize_terminal_text(unwrapped, 80)
 }
 
-/// Normalize a model identifier while rejecting literal placeholders.
+/// Normalize a model identifier while rejecting literal placeholders and empty canonical keys.
 pub fn normalize_model(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let cleaned_raw = sanitize_terminal_text(raw, 160);
+    let trimmed = cleaned_raw.trim();
     if trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>')) {
         return String::new();
     }
@@ -1360,6 +1400,10 @@ pub fn normalize_model(raw: &str) -> String {
         .join(" ")
         .to_lowercase();
     if key.is_empty() || PLACEHOLDER_AGENT_VALUES.contains(&key.as_str()) {
+        return String::new();
+    }
+    let canon_space = crate::quorum::canonical_independence_key(unwrapped).replace('-', " ");
+    if canon_space.is_empty() || PLACEHOLDER_AGENT_VALUES.contains(&canon_space.as_str()) {
         return String::new();
     }
     sanitize_terminal_text(unwrapped, 120)
@@ -1373,13 +1417,19 @@ pub fn validate_agent_descriptor(agent: &AgentDescriptor) -> Vec<String> {
     let norm_m = normalize_model(raw_m);
     if raw_h.is_empty() || raw_h.len() > 80 {
         violations.push("agent.harness must be a non-empty string (<= 80 chars)".to_string());
-    } else if norm_h.is_empty() {
-        violations.push("agent.harness must not be a literal placeholder".to_string());
+    } else if norm_h.is_empty() || crate::quorum::norm_harness_key(&norm_h).is_empty() {
+        violations.push(
+            "agent.harness must not be a literal placeholder or lack alphanumeric identity"
+                .to_string(),
+        );
     }
     if raw_m.is_empty() || raw_m.len() > 120 {
         violations.push("agent.model must be a non-empty string (<= 120 chars)".to_string());
-    } else if norm_m.is_empty() {
-        violations.push("agent.model must not be a literal placeholder".to_string());
+    } else if norm_m.is_empty() || crate::quorum::norm_model_key(&norm_m).is_empty() {
+        violations.push(
+            "agent.model must not be a literal placeholder or lack alphanumeric identity"
+                .to_string(),
+        );
     }
     violations
 }
@@ -1387,13 +1437,15 @@ pub fn validate_agent_descriptor(agent: &AgentDescriptor) -> Vec<String> {
 fn collect_strings(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) => out.push(s.clone()),
+        Value::Number(n) => out.push(n.to_string()),
         Value::Array(arr) => {
             for v in arr {
                 collect_strings(v, out);
             }
         }
         Value::Object(map) => {
-            for v in map.values() {
+            for (k, v) in map {
+                out.push(k.clone());
                 collect_strings(v, out);
             }
         }
@@ -1401,10 +1453,42 @@ fn collect_strings(val: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn path_matches_allowed_pattern(fpath: &str, pattern: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return false;
+    }
+    if p == "*" || p == "**" {
+        return true;
+    }
+    if let Some(dir) = p.strip_suffix("/**") {
+        return fpath == dir || fpath.starts_with(&format!("{dir}/"));
+    }
+    if let Some(dir) = p.strip_suffix("/*") {
+        return fpath.starts_with(&format!("{dir}/"));
+    }
+    if let Some(prefix) = p.strip_suffix('*') {
+        return fpath.starts_with(prefix);
+    }
+    if p.ends_with('/') {
+        return fpath.starts_with(p);
+    }
+    fpath == p
+}
+
 pub fn check_submission_policies(
     policies: &Policies,
     unit_constraints: &Value,
     submission: &SubmitRequest,
+) -> Vec<String> {
+    check_submission_policies_with_context(policies, unit_constraints, submission, false)
+}
+
+pub fn check_submission_policies_with_context(
+    policies: &Policies,
+    unit_constraints: &Value,
+    submission: &SubmitRequest,
+    allow_intermediate_extraction_without_benign: bool,
 ) -> Vec<String> {
     let mut violations = Vec::new();
 
@@ -1449,6 +1533,13 @@ pub fn check_submission_policies(
         if !is_valid_sha256(sha) {
             violations
                 .push("artifact_sha256 must be a 64-char lowercase hex SHA-256 digest".to_string());
+        } else if submission.transport == "direct" {
+            let computed = sha256_hex(&artifact_bytes);
+            if sha != &computed {
+                violations.push(format!(
+                    "artifact_sha256 mismatch for direct transport (claimed {sha}, computed {computed})"
+                ));
+            }
         }
     }
 
@@ -1470,15 +1561,21 @@ pub fn check_submission_policies(
                 violations.push("each artifact.files entry requires a string 'path'".to_string());
                 continue;
             };
-            if fpath.starts_with('/') || fpath.split('/').any(|seg| seg == "..") {
+            let has_illegal_syntax = fpath.is_empty()
+                || fpath.starts_with('/')
+                || fpath.contains('\\')
+                || fpath.contains('\0')
+                || fpath.contains(':')
+                || fpath.split('/').any(|seg| seg == ".." || seg == ".");
+            if has_illegal_syntax {
                 violations.push(format!(
-                    "illegal artifact file path '{fpath}' (no absolute or '..' paths)"
+                    "illegal artifact file path '{fpath}' (no absolute, backslash, NUL, or '..' paths)"
                 ));
             }
             if !allowed_paths.is_empty()
                 && !allowed_paths
                     .iter()
-                    .any(|p| fpath == p || fpath.starts_with(p.trim_end_matches('*')))
+                    .any(|p| path_matches_allowed_pattern(fpath, p))
             {
                 violations.push(format!(
                     "artifact file path '{fpath}' is outside allowed_paths {allowed_paths:?}"
@@ -1568,8 +1665,13 @@ pub fn check_submission_policies(
         }
     }
 
-    // Benign explanations requirement
-    if policies.require_benign_explanations && submission.outcome == "result" {
+    // Benign explanations requirement across substantive finding outcomes
+    let requires_benign_for_outcome = match submission.outcome.as_str() {
+        "result" | "refutation" | "cleared" => true,
+        "extraction" => !allow_intermediate_extraction_without_benign,
+        _ => false,
+    };
+    if policies.require_benign_explanations && requires_benign_for_outcome {
         let has_benign = submission
             .artifact
             .get("benign_explanations")

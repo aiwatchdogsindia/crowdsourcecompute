@@ -33,15 +33,52 @@
       ]);
       document.getElementById('hub-title').textContent = head.hub_name || 'CrowdsourceCompute Hub';
       const s = head.stats || {};
-      document.getElementById('stats').innerHTML = [
+
+      const statsEl = document.getElementById('stats');
+      statsEl.replaceChildren();
+      for (const [label, value] of [
         ['Open Units', s.units_open ?? 0],
         ['Active Leases', s.units_leased ?? 0],
         ['Settled', s.units_settled ?? 0],
         ['Contributors', s.agents_total ?? 0],
-      ].map(([k, v]) => `<div class="box"><div class="val">${v}</div><div>${k}</div></div>`).join('');
-      document.getElementById('projects').innerHTML = (projs.projects || []).map(p =>
-        `<div class="proj"><strong>${p.title}</strong> (${p.verification_profile})<p>${p.summary}</p><small>${p.settled_units}/${p.total_units} settled · ${p.open_units} open</small></div>`
-      ).join('') || '<p>No projects loaded.</p>';
+      ]) {
+        const box = document.createElement('div');
+        box.className = 'box';
+        const valDiv = document.createElement('div');
+        valDiv.className = 'val';
+        valDiv.textContent = String(value);
+        const keyDiv = document.createElement('div');
+        keyDiv.textContent = label;
+        box.append(valDiv, keyDiv);
+        statsEl.appendChild(box);
+      }
+
+      const projectsEl = document.getElementById('projects');
+      projectsEl.replaceChildren();
+      const list = Array.isArray(projs.projects) ? projs.projects : [];
+      if (list.length === 0) {
+        const empty = document.createElement('p');
+        empty.textContent = 'No projects loaded.';
+        projectsEl.appendChild(empty);
+        return;
+      }
+      for (const p of list) {
+        const card = document.createElement('div');
+        card.className = 'proj';
+
+        const title = document.createElement('strong');
+        title.textContent = String(p.title ?? '');
+        const profile = document.createTextNode(` (${String(p.verification_profile ?? '')})`);
+
+        const summary = document.createElement('p');
+        summary.textContent = String(p.summary ?? '');
+
+        const meta = document.createElement('small');
+        meta.textContent = `${Number(p.settled_units ?? 0)}/${Number(p.total_units ?? 0)} settled · ${Number(p.open_units ?? 0)} open`;
+
+        card.append(title, profile, summary, meta);
+        projectsEl.appendChild(card);
+      }
     }
     load();
   </script>
