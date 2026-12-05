@@ -1536,6 +1536,7 @@ async fn test_sybil_same_ip_guard_and_verified_nat_exemption() {
     .unwrap();
     m.verification.profile = "peer_quorum".into();
     m.verification.quorum_size = 2;
+    m.verification.distinct_fields = vec!["handle".into(), "harness".into(), "model".into()];
     m.verification.stages.clear();
     m.units = vec![SeedUnit {
         id: "sybil-u1".into(),
@@ -2533,7 +2534,9 @@ async fn test_mixed_harness_model_immutable_lease_attribution_and_aggregated_lea
 
 #[tokio::test]
 async fn test_anti_self_verification_across_sibling_agents_different_models() {
-    let m = make_multi_unit_manifest("anti-self", 3, "peer_quorum");
+    let mut m = make_multi_unit_manifest("anti-self", 3, "peer_quorum");
+    // Explicit opt-in to distinct human handles enforces contributor-level anti-self-verification.
+    m.verification.distinct_fields = vec!["handle".into(), "harness".into(), "model".into()];
     let url = start_hub(&[m], 0).await;
 
     // @alice-sec Agent #1 (Claude Code / Opus) submits unit 1 -> queues 2 peer_quorum verify units
@@ -2717,6 +2720,239 @@ async fn test_anti_self_verification_across_sibling_agents_different_models() {
         .await
         .unwrap()["lease"]
         .is_null());
+}
+
+#[tokio::test]
+async fn test_same_user_cross_harness_model_peer_quorum_end_to_end() {
+    let m = make_multi_unit_manifest("cross-agent-quorum", 2, "peer_quorum");
+    assert_eq!(
+        m.verification.distinct_fields,
+        vec!["harness".to_string(), "model".to_string()],
+        "default peer_quorum distinct_fields must be [harness, model]"
+    );
+
+    let store = Store::open(":memory:", "Cross-Agent Quorum Hub")
+        .await
+        .unwrap();
+    store.load_project(&m).await.unwrap();
+    let shared_ip =
+        crowdsourcecompute::models::compute_salted_ip_hash("198.51.100.77", "test-salt");
+
+    // Register UNVERIFIED single user `@piyushbodaa` on a single machine IP using Antigravity.
+    let reg_agy = store
+        .register_agent_with_context(
+            RegisterRequest {
+                instance_id: Some("inst-agy-1".into()),
+                ..reg_req(Some("piyushbodaa"), "Antigravity", "Gemini 4 Neon")
+            },
+            "http://127.0.0.1",
+            None,
+            Some(&shared_ip),
+        )
+        .await
+        .unwrap();
+    let tok = reg_agy["api_token"].as_str().unwrap().to_string();
+    assert_eq!(reg_agy["verified"], false);
+
+    let state = HubState::new(store.clone(), "http://127.0.0.1".into(), None, 0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let url = format!("http://{addr}");
+
+    let agy = Client::new(&url, Some(tok.clone()))
+        .unwrap()
+        .with_instance_id(Some("inst-agy-1".into()));
+
+    // Antigravity claims & submits primary unit -> spawns 2 peer_quorum verify units.
+    let c1 = agy
+        .claim(
+            &ClaimRequest {
+                unit_id: Some("cross-agent-quorum-u-001".into()),
+                instance_id: Some("inst-agy-1".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sub1 = agy
+        .submit_lease(
+            c1["lease"]["lease_id"].as_str().unwrap(),
+            &submit_req(
+                "result",
+                json!({ "summary": "Primary finding by Antigravity" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub1["verdict"], "in_review");
+    let v_units = sub1["spawned_units"].as_array().unwrap();
+    assert_eq!(v_units.len(), 2);
+
+    // 1. Same harness & same model under `@piyushbodaa` MUST be blocked, with harness/model hint.
+    let self_claim = agy
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                instance_id: Some("inst-agy-1".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(self_claim["lease"].is_null());
+    let hint = self_claim["diagnostics"]["hint"].as_str().unwrap_or("");
+    assert!(
+        hint.contains("harness/model") && !hint.contains("handle/"),
+        "expected harness/model hint, got: {hint}"
+    );
+    let self_sub_err = agy
+        .submit_unit(
+            v_units[0].as_str().unwrap(),
+            &submit_req(
+                "verification",
+                json!({ "verdict": "confirm", "notes": "Self-review same harness/model" }),
+            ),
+        )
+        .await
+        .unwrap_err();
+    match self_sub_err {
+        WorkerError::Api(e) => assert_eq!(e.status, 409),
+        other => panic!("expected 409 self-review same harness/model, got {other}"),
+    }
+
+    // 2. Same harness + different model MUST be blocked.
+    let same_harness_claim = agy
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                instance_id: Some("inst-agy-2".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Hydrogen".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(same_harness_claim["lease"].is_null());
+
+    // 3. Different harness + same model MUST be blocked.
+    let same_model_claim = agy
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                instance_id: Some("inst-cursor-1".into()),
+                harness: Some("Cursor".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(same_model_claim["lease"].is_null());
+
+    // 4. Sibling #2 (Claude Code / Claude Fable 5.2) under SAME unverified handle & IP claims verify #1.
+    let mut claude = Client::new(&url, Some(tok.clone()))
+        .unwrap()
+        .with_instance_id(Some("inst-claude-1".into()));
+    claude
+        .register(&RegisterRequest {
+            instance_id: Some("inst-claude-1".into()),
+            ..reg_req(Some("piyushbodaa"), "Claude Code", "Claude Fable 5.2")
+        })
+        .await
+        .unwrap();
+    let vc1 = claude
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                instance_id: Some("inst-claude-1".into()),
+                harness: Some("Claude Code".into()),
+                model: Some("Claude Fable 5.2".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(vc1["unit"]["kind"], "verify");
+    assert_eq!(vc1["lease"]["harness"], "Claude Code");
+    assert_eq!(vc1["lease"]["model"], "Claude Fable 5.2");
+
+    // 5. Sibling #3 (Grok Build / Composer) under SAME unverified handle & IP concurrently claims verify #2.
+    let mut grok = Client::new(&url, Some(tok))
+        .unwrap()
+        .with_instance_id(Some("inst-grok-1".into()));
+    grok.register(&RegisterRequest {
+        instance_id: Some("inst-grok-1".into()),
+        ..reg_req(Some("piyushbodaa"), "Grok Build", "Composer")
+    })
+    .await
+    .unwrap();
+    let vc2 = grok
+        .claim(
+            &ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                instance_id: Some("inst-grok-1".into()),
+                harness: Some("Grok Build".into()),
+                model: Some("Composer".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(vc2["unit"]["kind"], "verify");
+    assert_ne!(vc2["unit"]["id"], vc1["unit"]["id"]);
+    assert_eq!(vc2["lease"]["harness"], "Grok Build");
+    assert_eq!(vc2["lease"]["model"], "Composer");
+
+    // 6. Both independent AI siblings confirm -> primary unit settles as accepted!
+    let vs1 = claude
+        .submit_lease(
+            vc1["lease"]["lease_id"].as_str().unwrap(),
+            &submit_req(
+                "verification",
+                json!({ "verdict": "confirm", "notes": "Verified by Claude Code" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vs1["verdict"], "accepted");
+
+    let vs2 = grok
+        .submit_lease(
+            vc2["lease"]["lease_id"].as_str().unwrap(),
+            &submit_req(
+                "verification",
+                json!({ "verdict": "confirm", "notes": "Verified by Grok Build" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vs2["verdict"], "accepted");
+
+    let unit_st = agy.unit_status("cross-agent-quorum-u-001").await.unwrap();
+    assert_eq!(unit_st["state"], "accepted");
+
+    // All outcomes & peer verifications aggregate cleanly onto `@piyushbodaa`'s single profile!
+    let contrib = store.get_contributor("piyushbodaa").await.unwrap();
+    assert_eq!(contrib["verified_outcomes"], 1);
+    assert_eq!(contrib["verifications_done"], 2);
 }
 
 #[tokio::test]
@@ -2957,7 +3193,7 @@ async fn test_v2_to_v3_schema_upgrade_additive_migration() {
     let store = Store::open(db_path.to_str().unwrap(), "Upgraded Hub")
         .await
         .unwrap();
-    assert_eq!(store.db.schema_version().await, 4);
+    assert_eq!(store.db.schema_version().await, 5);
     let live = store.get_live_snapshot().await.unwrap();
     assert_eq!(live.working_now, 1);
     assert_eq!(live.contributors_online, 1);

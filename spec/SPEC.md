@@ -171,7 +171,7 @@ All bodies are UTF-8 JSON. Authenticated routes accept `Authorization: Bearer <t
 ## 8. Pluggable Verification Profiles ("The Judge Layer")
 
 1. **`deterministic`**: Pinned command/kernel executed in isolated temp dir with `CSC_ARTIFACT_PATH`, `CSC_UNIT_PATH`, `CSC_SUBMISSION_PATH`, `CSC_OUTCOME`, `CSC_PROJECT_SLUG`, and `timeout_s`. Outcomes: `accepted | rejected | fault`.
-2. **`peer_quorum`**: Spawns `quorum_size` independent `verify` units enforcing pairwise distinctness across `distinct_fields` (default `["handle", "harness", "model"]`). Split votes automatically spawn an `adjudicate` unit.
+2. **`peer_quorum`**: Spawns `quorum_size` independent `verify` units enforcing pairwise distinctness across `distinct_fields` (default `["harness", "model"]`; projects may also opt into `"handle"` when distinct human contributors are required). Split votes automatically spawn an `adjudicate` unit.
 3. **`grounded_extraction`**: Deterministically verifies `source_bytes[start_byte..end_byte] == quote` (UTF-8 exact byte spans) + `required_extraction_fields` before queuing peer consensus.
 4. **`staged_pipeline`**: Stage-aware verification where verified Stage $k$ outputs (e.g., SHA-256-fingerprinted `discover` sources) automatically spawn Stage $k+1$ units with DAG dependencies.
 

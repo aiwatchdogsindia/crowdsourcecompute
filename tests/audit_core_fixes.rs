@@ -850,9 +850,9 @@ async fn audit_f06_pre_v4_schema_upgrade_without_priority_score_or_expires_at() 
     let store = Store::open(db_path.to_str().unwrap(), "Upgraded Pre-v4 Hub")
         .await
         .expect("pre-v4 upgrade must succeed without no-such-column errors");
-    assert_eq!(store.db.schema_version().await, 4);
+    assert_eq!(store.db.schema_version().await, 5);
 
-    // Verify newly migrated columns and indexes exist
+    // Verify newly migrated columns, tables, and indexes exist
     let reader = store.db.read().await;
     assert!(reader
         .query_all(
@@ -863,6 +863,17 @@ async fn audit_f06_pre_v4_schema_upgrade_without_priority_score_or_expires_at() 
         .is_ok());
     assert!(reader
         .query_all("SELECT expires_at FROM unit_exclusions LIMIT 1", &[])
+        .await
+        .is_ok());
+    assert!(reader
+        .query_all("SELECT actor_key FROM participant_cooldowns LIMIT 1", &[])
+        .await
+        .is_ok());
+    assert!(reader
+        .query_all(
+            "SELECT actor_key FROM participant_unit_exclusions LIMIT 1",
+            &[]
+        )
         .await
         .is_ok());
     assert!(reader
@@ -2605,5 +2616,496 @@ async fn audit_f29_quorum_floor_negative_mult_orphan_withdrawal_and_nested_closu
             .unwrap()
             .get_str("state");
         assert_eq!(st, "accepted", "nested closure must settle {uid}");
+    }
+}
+
+#[tokio::test]
+async fn cross_agent_independence_attribution_safety_and_participant_cooldowns() {
+    use crowdsourcecompute::worker::{
+        detect_coding_agent_model, lookup_saved_instance_attribution_in_dir,
+        save_credentials_in_dir,
+    };
+
+    // 1. Unit-level check_pairwise_independence matrix
+    let agy = Participant {
+        agent_id: "agt-piyush".into(),
+        handle: "piyushbodaa".into(),
+        harness: "Antigravity".into(),
+        model: "Gemini 4 Neon".into(),
+        verified: false,
+        ip_hash: "ip-same".into(),
+    };
+    let claude = Participant {
+        agent_id: "agt-piyush".into(),
+        handle: "piyushbodaa".into(),
+        harness: "Claude Code".into(),
+        model: "Claude Fable 5.2".into(),
+        verified: false,
+        ip_hash: "ip-same".into(),
+    };
+    let grok = Participant {
+        agent_id: "agt-piyush".into(),
+        handle: "piyushbodaa".into(),
+        harness: "Grok Build".into(),
+        model: "Composer".into(),
+        verified: false,
+        ip_hash: "ip-same".into(),
+    };
+    let default_fields = vec!["harness".to_string(), "model".to_string()];
+    let strict_human_fields = vec![
+        "handle".to_string(),
+        "harness".to_string(),
+        "model".to_string(),
+    ];
+
+    // Default ["harness", "model"]: same agent_id/handle/unverified-IP allowed when harness AND model differ
+    assert!(
+        check_pairwise_independence(std::slice::from_ref(&agy), &claude, &default_fields).is_ok()
+    );
+    assert!(
+        check_pairwise_independence(&[agy.clone(), claude.clone()], &grok, &default_fields).is_ok()
+    );
+
+    // Blocked under default: same harness, same model, identical pair, blank candidate, blank prior
+    let same_harness = Participant {
+        model: "Gemini 4 Hydrogen".into(),
+        ..agy.clone()
+    };
+    let same_model = Participant {
+        harness: "Cursor".into(),
+        ..agy.clone()
+    };
+    let blank_cand_model = Participant {
+        harness: "Codex".into(),
+        model: String::new(),
+        ..agy.clone()
+    };
+    let blank_prior_model = Participant {
+        model: String::new(),
+        ..agy.clone()
+    };
+    assert!(
+        check_pairwise_independence(std::slice::from_ref(&agy), &agy, &default_fields).is_err()
+    );
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&agy),
+        &same_harness,
+        &default_fields
+    )
+    .is_err());
+    assert!(
+        check_pairwise_independence(std::slice::from_ref(&agy), &same_model, &default_fields)
+            .is_err()
+    );
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&agy),
+        &blank_cand_model,
+        &default_fields
+    )
+    .is_err());
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&blank_prior_model),
+        &claude,
+        &default_fields
+    )
+    .is_err());
+
+    // Empty distinct_fields still blocks same agent_id
+    assert!(check_pairwise_independence(std::slice::from_ref(&agy), &claude, &[]).is_err());
+
+    // Model-only mode (lit-extract): same harness + different model allowed; blank harness/model blocked
+    let model_only = vec!["model".to_string()];
+    assert!(
+        check_pairwise_independence(std::slice::from_ref(&agy), &same_harness, &model_only).is_ok()
+    );
+    assert!(
+        check_pairwise_independence(std::slice::from_ref(&agy), &same_model, &model_only).is_err()
+    );
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&agy),
+        &blank_cand_model,
+        &model_only
+    )
+    .is_err());
+
+    // Explicit opt-in ["handle", "harness", "model"] STILL blocks same agent_id, same handle, and unverified same IP
+    assert!(
+        check_pairwise_independence(std::slice::from_ref(&agy), &claude, &strict_human_fields)
+            .is_err()
+    );
+    let other_unverified_same_ip = Participant {
+        agent_id: "agt-other".into(),
+        handle: "other-user".into(),
+        harness: "Claude Code".into(),
+        model: "Claude Fable 5.2".into(),
+        verified: false,
+        ip_hash: "ip-same".into(),
+    };
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&agy),
+        &other_unverified_same_ip,
+        &strict_human_fields
+    )
+    .is_err());
+    // Same unverified same-IP different handle IS allowed under default ["harness", "model"]
+    assert!(check_pairwise_independence(
+        std::slice::from_ref(&agy),
+        &other_unverified_same_ip,
+        &default_fields
+    )
+    .is_ok());
+
+    // 2. Server cross-harness model fallback NEVER borrows agents.model across different harnesses
+    let store = Store::open(":memory:", "Attribution Safety Hub")
+        .await
+        .unwrap();
+    let mut proj = scaffold_manifest(
+        "peer-audit",
+        "attr-safe",
+        "Attribution Safety",
+        "Verifies cross-harness fallback safety and participant cooldowns.",
+        "",
+    )
+    .unwrap();
+    proj.verification.quorum_size = 1;
+    proj.lease_defaults.poison_pill_distinct_agents = 2;
+    proj.lease_defaults.transient_cooldown_s = 300;
+    proj.policies.require_benign_explanations = false;
+    proj.policies.neutral_language = false;
+    proj.policies.scrub_pii = false;
+    proj.units.push(SeedUnit {
+        id: "attr-safe-audit-02".into(),
+        kind: "execute".into(),
+        difficulty: "solid".into(),
+        stage: None,
+        program: "main".into(),
+        title: "Second unit for cooldown and poison-pill isolation".into(),
+        instructions: "Execute check".into(),
+        estimated_tokens: 10_000,
+        depends_on: vec![],
+        inputs: vec![],
+        constraints: json!({}),
+        payload: json!({}),
+    });
+    store.load_project(&proj).await.unwrap();
+
+    let r1 = store
+        .register_agent(
+            reg_req(
+                "piyushbodaa",
+                "Antigravity",
+                "Gemini 4 Neon",
+                Some("inst-agy"),
+            ),
+            "",
+        )
+        .await
+        .unwrap();
+    let tok = r1["api_token"].as_str().unwrap().to_string();
+    // Reconnect with Grok Build / Composer -> overwrites agents.harness & agents.model
+    store
+        .register_agent_with_context(
+            reg_req("piyushbodaa", "Grok Build", "Composer", Some("inst-grok")),
+            "",
+            Some(&tok),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent = store.authenticate(Some(&tok)).await.unwrap();
+    assert_eq!(agent.harness, "Grok Build");
+    assert_eq!(agent.model, "Composer");
+
+    // Claiming with harness="Antigravity", model=None on a fresh instance MUST NOT borrow "Composer"
+    let c_cross = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                unit_id: Some("attr-safe-audit-01".into()),
+                instance_id: Some("inst-agy-fresh".into()),
+                harness: Some("Antigravity".into()),
+                model: None,
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_cross["lease"]["harness"], "Antigravity");
+    assert_eq!(
+        c_cross["lease"]["model"], "",
+        "cross-harness claim without model must not borrow Grok's Composer model"
+    );
+    // Submit that unattributed lease -> spawns verify unit whose author has empty model
+    let sub_unattr = store
+        .submit_work(
+            agent.clone(),
+            submit_req("result", json!({ "summary": "Primary" })),
+            Some(c_cross["lease"]["lease_id"].as_str().unwrap().into()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub_unattr["verdict"], "in_review");
+    // Even a fully attributed sibling MUST NOT verify an unattributed prior submission!
+    let verify_blocked = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                instance_id: Some("inst-claude".into()),
+                harness: Some("Claude Code".into()),
+                model: Some("Claude Fable 5.2".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(verify_blocked["lease"].is_null());
+
+    // 3. Participant-scoped cooldowns/exclusions + per-human poison-pill quarantine
+    let c_u2_agy = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                unit_id: Some("attr-safe-audit-02".into()),
+                instance_id: Some("inst-agy".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .release_lease(
+            &agent,
+            c_u2_agy["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "source_unavailable".into(),
+                notes: "Transient error on Antigravity".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-agy".into()),
+            },
+        )
+        .await
+        .unwrap();
+    // Antigravity is cooled down on unit-02
+    let retry_agy = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-agy".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("Gemini 4 Neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(retry_agy["lease"].is_null());
+    assert_eq!(retry_agy["diagnostics"]["in_cooldown_for_agent"], 1);
+
+    // Claude Code sibling under SAME handle CAN immediately claim unit-02!
+    let c_u2_claude = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-claude".into()),
+                harness: Some("Claude Code".into()),
+                model: Some("Claude Fable 5.2".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_u2_claude["unit"]["id"], "attr-safe-audit-02");
+
+    // Three sibling models under SAME handle releasing `unevaluable_source` MUST NOT solo-quarantine
+    // (poison_pill_distinct_agents = 2 counts DISTINCT agent_id!).
+    let rel_claude = store
+        .release_lease(
+            &agent,
+            c_u2_claude["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "unevaluable_source".into(),
+                notes: "Claude skip".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-claude".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_claude["quarantined"], false);
+
+    let c_u2_grok = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                kinds: Some(vec!["execute".into()]),
+                instance_id: Some("inst-grok".into()),
+                harness: Some("Grok Build".into()),
+                model: Some("Composer".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_u2_grok["unit"]["id"], "attr-safe-audit-02");
+    let rel_grok = store
+        .release_lease(
+            &agent,
+            c_u2_grok["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "unevaluable_source".into(),
+                notes: "Grok skip".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-grok".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rel_grok["quarantined"], false,
+        "multiple sibling models under one contributor must count as 1 poison-pill reporter"
+    );
+
+    // A 2nd distinct human contributor reporting `unevaluable_source` DOES trigger quarantine.
+    let r2 = store
+        .register_agent(reg_req("second-human", "Codex", "gpt-5.4", None), "")
+        .await
+        .unwrap();
+    let agent2 = store.authenticate(r2["api_token"].as_str()).await.unwrap();
+    let c_u2_a2 = store
+        .claim_unit(
+            &agent2,
+            ClaimRequest {
+                unit_id: Some("attr-safe-audit-02".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rel_a2 = store
+        .release_lease(
+            &agent2,
+            c_u2_a2["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "unevaluable_source".into(),
+                notes: "Second human confirms broken".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_a2["quarantined"], true);
+
+    // 4. Saved instance attribution lookup strictly matches instance_id (never leaks siblings)
+    let tmp = tempfile::tempdir().unwrap();
+    let cred_dir = tmp.path().join("tokens");
+    let hub_u = "https://hub.example.org";
+    save_credentials_in_dir(
+        &cred_dir,
+        hub_u,
+        &json!({
+            "handle": "piyushbodaa",
+            "api_token": "csc_testtok",
+            "harness": "Antigravity",
+            "model": "Gemini 4 Neon",
+            "instance_id": "inst-agy",
+            "reconnected": false
+        }),
+    )
+    .unwrap();
+    save_credentials_in_dir(
+        &cred_dir,
+        hub_u,
+        &json!({
+            "handle": "piyushbodaa",
+            "api_token": "csc_testtok",
+            "harness": "Claude Code",
+            "model": "Claude Fable 5.2",
+            "instance_id": "inst-claude",
+            "reconnected": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        lookup_saved_instance_attribution_in_dir(&cred_dir, hub_u, Some("piyushbodaa"), "inst-agy"),
+        Some((Some("Antigravity".into()), Some("Gemini 4 Neon".into())))
+    );
+    assert_eq!(
+        lookup_saved_instance_attribution_in_dir(
+            &cred_dir,
+            hub_u,
+            Some("piyushbodaa"),
+            "inst-claude"
+        ),
+        Some((Some("Claude Code".into()), Some("Claude Fable 5.2".into())))
+    );
+    assert_eq!(
+        lookup_saved_instance_attribution_in_dir(
+            &cred_dir,
+            hub_u,
+            Some("piyushbodaa"),
+            "inst-unknown"
+        ),
+        None
+    );
+
+    // 5. detect_coding_agent_model picks up GROK_MODEL / XAI_MODEL / ANTIGRAVITY_MODEL
+    {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let vars = [
+            "CSC_MODEL",
+            "AIWATCHDOGS_CODING_AGENT_MODEL",
+            "ANTIGRAVITY_MODEL",
+            "GROK_MODEL",
+            "XAI_MODEL",
+            "MUSE_MODEL",
+            "CODEX_MODEL",
+            "ANTHROPIC_MODEL",
+            "CLAUDE_MODEL",
+            "GEMINI_MODEL",
+            "OPENAI_MODEL",
+            "OPENCODE_MODEL",
+            "CURSOR_MODEL",
+            "AIDER_MODEL",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("GROK_MODEL", "Composer");
+        assert_eq!(detect_coding_agent_model().as_deref(), Some("Composer"));
+        std::env::remove_var("GROK_MODEL");
+        std::env::set_var("XAI_MODEL", "grok-4");
+        assert_eq!(detect_coding_agent_model().as_deref(), Some("grok-4"));
+        std::env::remove_var("XAI_MODEL");
+        std::env::set_var("ANTIGRAVITY_MODEL", "Gemini 4 Neon");
+        assert_eq!(
+            detect_coding_agent_model().as_deref(),
+            Some("Gemini 4 Neon")
+        );
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 }

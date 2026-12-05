@@ -12,9 +12,10 @@ use crate::store::Store;
 use crate::worker::{
     check_hub_trust_anchors_stop, claim_and_materialize_relentless, delete_credentials,
     detect_coding_agent_harness, detect_coding_agent_model, detect_public_github_handle,
-    load_credentials, max_fetch_bytes_from_env, resolve_explicit_or_session_instance_id,
-    resolve_instance_id, run_worker_loop_with_attribution, safe_fetch_streaming, save_credentials,
-    Client, RelentlessClaimOptions, StopNoticeError, WorkerError,
+    load_credentials, lookup_saved_instance_attribution, max_fetch_bytes_from_env,
+    resolve_explicit_or_session_instance_id, resolve_instance_id, run_worker_loop_with_attribution,
+    safe_fetch_streaming, save_credentials, Client, RelentlessClaimOptions, StopNoticeError,
+    WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -361,6 +362,40 @@ pub enum Commands {
 
 fn jprint(val: &Value) {
     println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+}
+
+fn resolve_attribution_with_saved_instance(
+    hub: &str,
+    handle: Option<&str>,
+    explicit_harness: Option<String>,
+    explicit_model: Option<String>,
+    explicit_instance_id: Option<String>,
+) -> (Option<String>, Option<String>, String) {
+    let mut eff_harness = explicit_harness.or_else(detect_coding_agent_harness);
+    let mut eff_model = explicit_model.or_else(detect_coding_agent_model);
+    let eff_instance_id = resolve_instance_id(explicit_instance_id, eff_harness.as_deref());
+    if eff_harness.is_none() || eff_model.is_none() {
+        if let Some((saved_h, saved_m)) =
+            lookup_saved_instance_attribution(hub, handle, &eff_instance_id)
+        {
+            if eff_harness.is_none() {
+                eff_harness = saved_h.clone();
+            }
+            if eff_model.is_none() {
+                let harness_matches = match (&eff_harness, &saved_h) {
+                    (Some(eh), Some(sh)) => {
+                        crate::quorum::norm_harness_key(eh) == crate::quorum::norm_harness_key(sh)
+                    }
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if harness_matches {
+                    eff_model = saved_m;
+                }
+            }
+        }
+    }
+    (eff_harness, eff_model, eff_instance_id)
 }
 
 fn resolve_client(
@@ -826,9 +861,13 @@ pub async fn run() -> Result<u8, String> {
             wait_timeout,
             max_claim_retries,
         } => {
-            let eff_harness = harness.or_else(detect_coding_agent_harness);
-            let eff_model = model.or_else(detect_coding_agent_model);
-            let eff_instance_id = resolve_instance_id(instance_id, eff_harness.as_deref());
+            let (eff_harness, eff_model, eff_instance_id) = resolve_attribution_with_saved_instance(
+                &hub,
+                handle.as_deref(),
+                harness,
+                model,
+                instance_id,
+            );
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(Some(eff_instance_id.clone()));
             let req = ClaimRequest {
@@ -1087,9 +1126,13 @@ pub async fn run() -> Result<u8, String> {
             harness,
             model,
         } => {
-            let eff_harness = harness.or_else(detect_coding_agent_harness);
-            let eff_model = model.or_else(detect_coding_agent_model);
-            let eff_instance_id = resolve_instance_id(instance_id, eff_harness.as_deref());
+            let (eff_harness, eff_model, eff_instance_id) = resolve_attribution_with_saved_instance(
+                &hub,
+                handle.as_deref(),
+                harness,
+                model,
+                instance_id,
+            );
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(Some(eff_instance_id));
             match run_worker_loop_with_attribution(

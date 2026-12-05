@@ -536,6 +536,10 @@ const CODING_AGENT_SESSION_ENV_KEYS: &[&str] = &[
     "ANTIGRAVITY_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
+    "GROK_SESSION_ID",
+    "XAI_SESSION_ID",
+    "MUSE_SESSION_ID",
+    "OPENCODE_SESSION_ID",
     "HERMES_SESSION_ID",
     "AMP_THREAD_ID",
     "WINDSURF_SESSION_ID",
@@ -917,6 +921,60 @@ pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
     None
 }
 
+/// Look up the saved `(harness, model)` attribution for an exact `instance_id` inside `dir`.
+/// Strictly checks `instances[instance_id]` (never falls back to top-level credentials fields,
+/// which may belong to a sibling agent running a different harness/model under the same handle).
+pub fn lookup_saved_instance_attribution_in_dir(
+    dir: &Path,
+    hub_url: &str,
+    handle: Option<&str>,
+    instance_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let iid = instance_id.trim();
+    if iid.is_empty() {
+        return None;
+    }
+    let creds = load_credentials_in_dir(dir, hub_url, handle)
+        .or_else(|| handle.and_then(|_| load_credentials_in_dir(dir, hub_url, None)))?;
+    let entry = creds
+        .get("instances")
+        .and_then(|v| v.as_object())
+        .and_then(|map| map.get(iid))
+        .and_then(|v| v.as_object())?;
+    let h = entry
+        .get("harness")
+        .and_then(|v| v.as_str())
+        .map(normalize_harness)
+        .filter(|s| !s.is_empty());
+    let m = entry
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(normalize_model)
+        .filter(|s| !s.is_empty());
+    if h.is_none() && m.is_none() {
+        None
+    } else {
+        Some((h, m))
+    }
+}
+
+/// Look up saved `(harness, model)` attribution for an exact `instance_id` across the primary and
+/// fallback credential stores (strictly scoped to `instances[instance_id]`).
+pub fn lookup_saved_instance_attribution(
+    hub_url: &str,
+    handle: Option<&str>,
+    instance_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    for dir in [token_store_dir(), fallback_token_store_dir()] {
+        if let Some(found) =
+            lookup_saved_instance_attribution_in_dir(&dir, hub_url, handle, instance_id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Remove persisted credential files matching `hub_url` (and optional `handle` / `revoked_token`)
 /// inside `dir`, verifying directory/file ownership fail-closed before unlinking.
 pub fn delete_credentials_in_dir(
@@ -1051,10 +1109,15 @@ pub fn detect_coding_agent_harness() -> Option<String> {
     {
         return Some("Antigravity".to_string());
     }
-    if env_truthy("GROK_AGENT") || env_truthy("GROK_BUILD") || env_nonempty("XAI_GROK_AGENT") {
+    if env_truthy("GROK_AGENT")
+        || env_truthy("GROK_BUILD")
+        || env_nonempty("XAI_GROK_AGENT")
+        || env_nonempty("GROK_SESSION_ID")
+        || env_nonempty("XAI_SESSION_ID")
+    {
         return Some("Grok Build".to_string());
     }
-    if env_truthy("MUSE_CODE") || env_truthy("MUSE_AGENT") {
+    if env_truthy("MUSE_CODE") || env_truthy("MUSE_AGENT") || env_nonempty("MUSE_SESSION_ID") {
         return Some("Muse Code".to_string());
     }
     if env_truthy("GEMINI_CLI") {
@@ -1095,6 +1158,10 @@ pub fn detect_coding_agent_model() -> Option<String> {
     for var in [
         "CSC_MODEL",
         "AIWATCHDOGS_CODING_AGENT_MODEL",
+        "ANTIGRAVITY_MODEL",
+        "GROK_MODEL",
+        "XAI_MODEL",
+        "MUSE_MODEL",
         "CODEX_MODEL",
         "ANTHROPIC_MODEL",
         "CLAUDE_MODEL",

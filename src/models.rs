@@ -493,11 +493,7 @@ fn default_quorum_size() -> usize {
     3
 }
 fn default_distinct_fields() -> Vec<String> {
-    vec![
-        "handle".to_string(),
-        "harness".to_string(),
-        "model".to_string(),
-    ]
+    vec!["harness".to_string(), "model".to_string()]
 }
 fn default_true() -> bool {
     true

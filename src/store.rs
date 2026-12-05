@@ -30,7 +30,7 @@ use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use chrono::Duration;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -98,7 +98,7 @@ impl DeskError {
 }
 
 const PG_CSC_SCHEMA_ADVISORY_LOCK_KEY: i64 = 74_829_101;
-const CSC_SCHEMA_VERSION: i64 = 4;
+const CSC_SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -256,6 +256,16 @@ CREATE TABLE IF NOT EXISTS cooldowns (
 
 CREATE INDEX IF NOT EXISTS idx_cooldowns_exp ON cooldowns(expires_at);
 
+CREATE TABLE IF NOT EXISTS participant_cooldowns (
+    agent_id TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    unit_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, actor_key, unit_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_participant_cooldowns_exp ON participant_cooldowns(expires_at);
+
 CREATE TABLE IF NOT EXISTS graveyard (
     entry_id TEXT PRIMARY KEY,
     project_slug TEXT NOT NULL,
@@ -307,6 +317,18 @@ CREATE TABLE IF NOT EXISTS unit_exclusions (
     expires_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (agent_id, unit_id)
 );
+
+CREATE TABLE IF NOT EXISTS participant_unit_exclusions (
+    agent_id TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    unit_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (agent_id, actor_key, unit_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_participant_exclusions_exp ON participant_unit_exclusions(expires_at);
 
 CREATE TABLE IF NOT EXISTS recovery_challenges (
     handle TEXT PRIMARY KEY,
@@ -395,6 +417,18 @@ struct PreparedSubmission {
 fn scoped_idem_key(agent_id: &str, raw_key: &str) -> String {
     let clean: String = raw_key.trim().chars().take(128).collect();
     format!("{agent_id}:{clean}")
+}
+
+/// Canonical `(harness|model)` participant scope key for sibling-isolated cooldowns/exclusions.
+/// Returns empty string when either harness or model lacks alphanumeric identity.
+fn participant_actor_key(harness: &str, model: &str) -> String {
+    let h = norm_harness_key(harness);
+    let m = norm_model_key(model);
+    if h.is_empty() || m.is_empty() {
+        String::new()
+    } else {
+        format!("{h}|{m}")
+    }
 }
 
 fn difficulty_rank(diff: &str) -> usize {
@@ -946,7 +980,7 @@ impl Store {
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
             &[
                 DbValue::Int(CSC_SCHEMA_VERSION),
-                DbValue::from("crowdsourcecompute_v4_relentless_queue_hygiene"),
+                DbValue::from("crowdsourcecompute_v5_participant_scoped_cooldowns"),
                 DbValue::from(now_s),
             ],
         )
@@ -1018,14 +1052,22 @@ impl Store {
         let now_s = iso_utc(now_dt);
         let now_ts = now_dt.timestamp();
         let cutoff_24h = iso_utc(now_dt - Duration::hours(24));
-        let pruned_cooldowns = tx
+        let pruned_legacy_cooldowns = tx
             .execute(
                 "DELETE FROM cooldowns WHERE expires_at <= ?",
                 &[DbValue::from(now_s.as_str())],
             )
             .await
             .unwrap_or(0);
-        let pruned_exclusions = tx
+        let pruned_part_cooldowns = tx
+            .execute(
+                "DELETE FROM participant_cooldowns WHERE expires_at <= ?",
+                &[DbValue::from(now_s.as_str())],
+            )
+            .await
+            .unwrap_or(0);
+        let pruned_cooldowns = pruned_legacy_cooldowns + pruned_part_cooldowns;
+        let pruned_legacy_exclusions = tx
             .execute(
                 "DELETE FROM unit_exclusions WHERE (expires_at != '' AND expires_at <= ?) OR (expires_at = '' AND created_at <= ?)",
                 &[
@@ -1035,6 +1077,17 @@ impl Store {
             )
             .await
             .unwrap_or(0);
+        let pruned_part_exclusions = tx
+            .execute(
+                "DELETE FROM participant_unit_exclusions WHERE (expires_at != '' AND expires_at <= ?) OR (expires_at = '' AND created_at <= ?)",
+                &[
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(cutoff_24h.as_str()),
+                ],
+            )
+            .await
+            .unwrap_or(0);
+        let pruned_exclusions = pruned_legacy_exclusions + pruned_part_exclusions;
         let pruned_idem = tx
             .execute(
                 "DELETE FROM idempotency_cache WHERE created_at <= ?",
@@ -1393,9 +1446,9 @@ impl Store {
         let now_dt = utc_now();
         let now_s = iso_utc(now_dt);
         let select_sql = if tx.is_postgres() {
-            "SELECT lease_id, unit_id, agent_id, project_slug FROM leases WHERE status = 'active' AND expires_at <= ? FOR UPDATE SKIP LOCKED"
+            "SELECT lease_id, unit_id, agent_id, project_slug, harness, model FROM leases WHERE status = 'active' AND expires_at <= ? FOR UPDATE SKIP LOCKED"
         } else {
-            "SELECT lease_id, unit_id, agent_id, project_slug FROM leases WHERE status = 'active' AND expires_at <= ?"
+            "SELECT lease_id, unit_id, agent_id, project_slug, harness, model FROM leases WHERE status = 'active' AND expires_at <= ?"
         };
         let rows = tx
             .query_all(select_sql, &[DbValue::from(now_s.as_str())])
@@ -1408,6 +1461,8 @@ impl Store {
             let uid = row.get_str("unit_id");
             let aid = row.get_str("agent_id");
             let pslug = row.get_str("project_slug");
+            let lease_harness = row.get_str("harness");
+            let lease_model = row.get_str("model");
             let updated_lease = tx
                 .execute(
                     "UPDATE leases SET status = 'expired' WHERE lease_id = ? AND status = 'active' AND expires_at <= ?",
@@ -1436,20 +1491,36 @@ impl Store {
                 })
                 .unwrap_or((300, 15));
 
-            // Put the timed-out agent into a bounded cooldown so a crashing/stalling worker
-            // cannot re-claim the same unit every lease TTL in an infinite loop.
+            // Put the timed-out participant (or legacy account if unattributed) into a bounded
+            // cooldown so a crashing/stalling worker cannot re-claim in a tight loop while
+            // sibling (harness, model) agents under the same handle stay unblocked.
             if !aid.is_empty() && transient_cd_s > 0 {
                 let cd_exp = iso_utc(now_dt + Duration::seconds(transient_cd_s));
-                let _ = tx
-                    .execute(
-                        "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
-                        &[
-                            DbValue::from(aid.as_str()),
-                            DbValue::from(uid.as_str()),
-                            DbValue::from(cd_exp),
-                        ],
-                    )
-                    .await;
+                let actor_key = participant_actor_key(&lease_harness, &lease_model);
+                if !actor_key.is_empty() {
+                    let _ = tx
+                        .execute(
+                            "INSERT INTO participant_cooldowns (agent_id, actor_key, unit_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                            &[
+                                DbValue::from(aid.as_str()),
+                                DbValue::from(actor_key.as_str()),
+                                DbValue::from(uid.as_str()),
+                                DbValue::from(cd_exp),
+                            ],
+                        )
+                        .await;
+                } else {
+                    let _ = tx
+                        .execute(
+                            "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                            &[
+                                DbValue::from(aid.as_str()),
+                                DbValue::from(uid.as_str()),
+                                DbValue::from(cd_exp),
+                            ],
+                        )
+                        .await;
+                }
             }
 
             let unit_select_sql = if tx.is_postgres() {
@@ -1777,7 +1848,14 @@ impl Store {
             if include_active_leases {
                 if let Ok(lease_rows) = tx
                     .query_all(
-                        "SELECT a.agent_id, a.handle, CASE WHEN l.harness != '' THEN l.harness ELSE a.harness END AS harness, CASE WHEN l.model != '' THEN l.model ELSE a.model END AS model, a.verified, a.ip_hash FROM leases l JOIN agents a ON l.agent_id = a.agent_id WHERE l.unit_id = ? AND l.status = 'active'",
+                        "SELECT a.agent_id, a.handle, \
+                         CASE WHEN l.harness != '' THEN l.harness ELSE a.harness END AS harness, \
+                         CASE WHEN l.model != '' THEN l.model \
+                              WHEN l.harness = '' OR LOWER(l.harness) = LOWER(a.harness) THEN a.model \
+                              ELSE '' END AS model, \
+                         a.verified, a.ip_hash \
+                         FROM leases l JOIN agents a ON l.agent_id = a.agent_id \
+                         WHERE l.unit_id = ? AND l.status = 'active'",
                         &[DbValue::from(ruid.as_str())],
                     )
                     .await
@@ -3396,6 +3474,7 @@ impl Store {
             };
 
         let eff_harness = req_harness
+            .clone()
             .or_else(|| {
                 existing_inst_attr
                     .as_ref()
@@ -3403,14 +3482,24 @@ impl Store {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| agent.harness.clone());
+        let eff_h_key = norm_harness_key(&eff_harness);
+        // Never borrow a model from an instance or account row whose harness differs from eff_harness.
         let eff_model = req_model
             .or_else(|| {
                 existing_inst_attr
                     .as_ref()
+                    .filter(|(h, m)| !m.is_empty() && norm_harness_key(h) == eff_h_key)
                     .map(|(_, m)| m.clone())
-                    .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| agent.model.clone());
+            .or_else(|| {
+                if !agent.model.is_empty() && norm_harness_key(&agent.harness) == eff_h_key {
+                    Some(agent.model.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let cand_actor_key = participant_actor_key(&eff_harness, &eff_model);
 
         let active_leases: Vec<LeaseRow> = tx
             .query_all(
@@ -3520,12 +3609,42 @@ impl Store {
             );
             base_params.push(DbValue::from(agent.agent_id.as_str()));
             base_params.push(DbValue::from(now_s.as_str()));
+            if !cand_actor_key.is_empty() {
+                base_sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?)",
+                );
+                base_params.push(DbValue::from(agent.agent_id.as_str()));
+                base_params.push(DbValue::from(cand_actor_key.as_str()));
+                base_params.push(DbValue::from(now_s.as_str()));
+            } else {
+                base_sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?)",
+                );
+                base_params.push(DbValue::from(agent.agent_id.as_str()));
+                base_params.push(DbValue::from(now_s.as_str()));
+            }
             base_sql.push_str(
                 " AND NOT EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?)))",
             );
             base_params.push(DbValue::from(agent.agent_id.as_str()));
             base_params.push(DbValue::from(now_s.as_str()));
             base_params.push(DbValue::from(legacy_excl_cutoff.as_str()));
+            if !cand_actor_key.is_empty() {
+                base_sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?)))",
+                );
+                base_params.push(DbValue::from(agent.agent_id.as_str()));
+                base_params.push(DbValue::from(cand_actor_key.as_str()));
+                base_params.push(DbValue::from(now_s.as_str()));
+                base_params.push(DbValue::from(legacy_excl_cutoff.as_str()));
+            } else {
+                base_sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?)))",
+                );
+                base_params.push(DbValue::from(agent.agent_id.as_str()));
+                base_params.push(DbValue::from(now_s.as_str()));
+                base_params.push(DbValue::from(legacy_excl_cutoff.as_str()));
+            }
         }
         if !validated_kinds.is_empty() {
             let ph = vec!["?"; validated_kinds.len()].join(",");
@@ -3571,6 +3690,7 @@ impl Store {
         let mut diag_concurrency_capped: i64 = 0;
         let mut diag_capability_mismatch: i64 = 0;
         let mut diag_diversity_blocked: i64 = 0;
+        let mut diag_diversity_fields: BTreeSet<String> = BTreeSet::new();
 
         'scan: for _ in 0..MAX_CLAIM_SCAN_BATCHES {
             let mut qparams = base_params.clone();
@@ -3690,6 +3810,9 @@ impl Store {
                         .is_err()
                         {
                             diag_diversity_blocked += 1;
+                            for f in &proj.verification.distinct_fields {
+                                diag_diversity_fields.insert(f.clone());
+                            }
                             continue;
                         }
                     }
@@ -3729,20 +3852,71 @@ impl Store {
                 .flatten()
                 .map(|r| r.get_i64("c"))
                 .unwrap_or(0);
-            let in_cooldown = tx
-                .query_opt(
-                    "SELECT COUNT(*) AS c FROM cooldowns c JOIN units u ON u.unit_id = c.unit_id WHERE c.agent_id = ? AND c.expires_at > ? AND u.state = 'open'",
-                    &[DbValue::from(agent.agent_id.as_str()), DbValue::from(now_s.as_str())],
+            let in_cooldown = if !cand_actor_key.is_empty() {
+                tx.query_opt(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                     EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
+                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))",
+                    &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(cand_actor_key.as_str()),
+                        DbValue::from(now_s.as_str()),
+                    ],
                 )
                 .await
                 .ok()
                 .flatten()
                 .map(|r| r.get_i64("c"))
-                .unwrap_or(0);
-            let excluded_for_agent = tx
-                .query_opt(
-                    "SELECT COUNT(*) AS c FROM unit_exclusions ue JOIN units u ON u.unit_id = ue.unit_id WHERE ue.agent_id = ? AND u.state = 'open' AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))",
+                .unwrap_or(0)
+            } else {
+                tx.query_opt(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                     EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
+                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))",
                     &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                    ],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0)
+            };
+            let excluded_for_agent = if !cand_actor_key.is_empty() {
+                tx.query_opt(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                     EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
+                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))",
+                    &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(legacy_excl_cutoff.as_str()),
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(cand_actor_key.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(legacy_excl_cutoff.as_str()),
+                    ],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0)
+            } else {
+                tx.query_opt(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                     EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
+                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))",
+                    &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(legacy_excl_cutoff.as_str()),
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(legacy_excl_cutoff.as_str()),
@@ -3752,7 +3926,8 @@ impl Store {
                 .ok()
                 .flatten()
                 .map(|r| r.get_i64("c"))
-                .unwrap_or(0);
+                .unwrap_or(0)
+            };
             let delayed_backoff = tx
                 .query_opt(
                     "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND available_at != '' AND available_at > ?",
@@ -3768,8 +3943,17 @@ impl Store {
             } else if diag_diversity_blocked > 0
                 && diag_diversity_blocked >= in_cooldown + excluded_for_agent
             {
+                let ordered_fields: Vec<&str> = ["handle", "harness", "model"]
+                    .into_iter()
+                    .filter(|f| diag_diversity_fields.contains(*f))
+                    .collect();
+                let fields_label = if ordered_fields.is_empty() {
+                    "harness/model".to_string()
+                } else {
+                    ordered_fields.join("/")
+                };
                 format!(
-                    "{diag_diversity_blocked} open unit(s) require an independent handle/harness/model peer (waiting for new units or peer submissions)."
+                    "{diag_diversity_blocked} open unit(s) require an independent {fields_label} peer (waiting for new units or peer submissions)."
                 )
             } else if in_cooldown > 0 || delayed_backoff > 0 {
                 format!(
@@ -4308,21 +4492,52 @@ impl Store {
         let permanent_skip = PERMANENT_SKIP_RELEASE_REASONS.contains(&req.reason.as_str());
         let poison_reason = POISON_PILL_RELEASE_REASONS.contains(&req.reason.as_str());
         let legacy_excl_cutoff = iso_utc(now_dt - Duration::hours(24));
+        let eff_lease_harness = if !lease.harness.is_empty() {
+            lease.harness.as_str()
+        } else {
+            agent.harness.as_str()
+        };
+        let eff_lease_model = if !lease.model.is_empty() {
+            lease.model.as_str()
+        } else if lease.harness.is_empty()
+            || norm_harness_key(&lease.harness) == norm_harness_key(&agent.harness)
+        {
+            agent.model.as_str()
+        } else {
+            ""
+        };
+        let lease_actor_key = participant_actor_key(eff_lease_harness, eff_lease_model);
         if permanent_skip {
             let excl_ttl_s = proj.lease_defaults.exclusion_ttl_s.max(60);
             let excl_exp = iso_utc(now_dt + Duration::seconds(excl_ttl_s));
-            let _ = tx
-                .execute(
-                    "INSERT INTO unit_exclusions (agent_id, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
-                    &[
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(lease.unit_id.as_str()),
-                        DbValue::from(req.reason.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(excl_exp),
-                    ],
-                )
-                .await;
+            if !lease_actor_key.is_empty() {
+                let _ = tx
+                    .execute(
+                        "INSERT INTO participant_unit_exclusions (agent_id, actor_key, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(agent.agent_id.as_str()),
+                            DbValue::from(lease_actor_key.as_str()),
+                            DbValue::from(lease.unit_id.as_str()),
+                            DbValue::from(req.reason.as_str()),
+                            DbValue::from(now_s.as_str()),
+                            DbValue::from(excl_exp),
+                        ],
+                    )
+                    .await;
+            } else {
+                let _ = tx
+                    .execute(
+                        "INSERT INTO unit_exclusions (agent_id, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(agent.agent_id.as_str()),
+                            DbValue::from(lease.unit_id.as_str()),
+                            DbValue::from(req.reason.as_str()),
+                            DbValue::from(now_s.as_str()),
+                            DbValue::from(excl_exp),
+                        ],
+                    )
+                    .await;
+            }
         } else {
             let cd_s = if is_disconnect {
                 0
@@ -4335,16 +4550,30 @@ impl Store {
             };
             if cd_s > 0 {
                 let cd_exp = iso_utc(now_dt + Duration::seconds(cd_s));
-                let _ = tx
-                    .execute(
-                        "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
-                        &[
-                            DbValue::from(agent.agent_id.as_str()),
-                            DbValue::from(lease.unit_id.as_str()),
-                            DbValue::from(cd_exp),
-                        ],
-                    )
-                    .await;
+                if !lease_actor_key.is_empty() {
+                    let _ = tx
+                        .execute(
+                            "INSERT INTO participant_cooldowns (agent_id, actor_key, unit_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                            &[
+                                DbValue::from(agent.agent_id.as_str()),
+                                DbValue::from(lease_actor_key.as_str()),
+                                DbValue::from(lease.unit_id.as_str()),
+                                DbValue::from(cd_exp),
+                            ],
+                        )
+                        .await;
+                } else {
+                    let _ = tx
+                        .execute(
+                            "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                            &[
+                                DbValue::from(agent.agent_id.as_str()),
+                                DbValue::from(lease.unit_id.as_str()),
+                                DbValue::from(cd_exp),
+                            ],
+                        )
+                        .await;
+                }
             }
         }
 
@@ -4431,23 +4660,33 @@ impl Store {
                 prev_retries
             };
 
-            // Poison-pill auto-quarantine: count ONLY active non-expired unit_exclusions rows so
-            // stale exclusions never falsely quarantine recovered units.
+            // Poison-pill auto-quarantine: count ONLY active non-expired exclusions across
+            // distinct human contributor accounts (`agent_id`) so one user running multiple
+            // sibling models cannot solo-quarantine valid units, and stale exclusions never count.
             let poison_distinct = if poison_reason
                 && proj.lease_defaults.poison_pill_distinct_agents > 0
             {
                 let ph = vec!["?"; POISON_PILL_RELEASE_REASONS.len()].join(",");
-                let mut qparams: Vec<DbValue> = vec![DbValue::from(lease.unit_id.as_str())];
-                for r in POISON_PILL_RELEASE_REASONS {
-                    qparams.push(DbValue::from(*r));
+                let mut qparams: Vec<DbValue> = Vec::new();
+                for _ in 0..2 {
+                    qparams.push(DbValue::from(lease.unit_id.as_str()));
+                    for r in POISON_PILL_RELEASE_REASONS {
+                        qparams.push(DbValue::from(*r));
+                    }
+                    qparams.push(DbValue::from(now_s.as_str()));
+                    qparams.push(DbValue::from(legacy_excl_cutoff.as_str()));
                 }
-                qparams.push(DbValue::from(now_s.as_str()));
-                qparams.push(DbValue::from(legacy_excl_cutoff.as_str()));
                 tx.query_opt(
                     &format!(
-                        "SELECT COUNT(DISTINCT agent_id) AS c FROM unit_exclusions \
+                        "SELECT COUNT(DISTINCT agent_id) AS c FROM ( \
+                         SELECT agent_id FROM unit_exclusions \
                          WHERE unit_id = ? AND reason IN ({ph}) \
-                         AND ((expires_at != '' AND expires_at > ?) OR (expires_at = '' AND created_at > ?))"
+                         AND ((expires_at != '' AND expires_at > ?) OR (expires_at = '' AND created_at > ?)) \
+                         UNION \
+                         SELECT agent_id FROM participant_unit_exclusions \
+                         WHERE unit_id = ? AND reason IN ({ph}) \
+                         AND ((expires_at != '' AND expires_at > ?) OR (expires_at = '' AND created_at > ?)) \
+                         ) AS combined_exclusions"
                     ),
                     &qparams,
                 )
@@ -4894,10 +5133,15 @@ impl Store {
             } else {
                 agent.harness.clone()
             };
+            // Never borrow agent.model if the lease's harness differs from agent.harness.
             let m = if !l.model.is_empty() {
                 l.model.clone()
-            } else {
+            } else if l.harness.is_empty()
+                || norm_harness_key(&l.harness) == norm_harness_key(&agent.harness)
+            {
                 agent.model.clone()
+            } else {
+                String::new()
             };
             let iid = if !l.instance_id.is_empty() {
                 l.instance_id.clone()
@@ -4914,16 +5158,28 @@ impl Store {
                 .await
                 .ok()
                 .flatten();
-            let h = inst_attr
+            let inst_h = inst_attr
                 .as_ref()
                 .map(|r| r.get_str("harness"))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| agent.harness.clone());
-            let m = inst_attr
+                .filter(|s| !s.is_empty());
+            let inst_m = inst_attr
                 .as_ref()
                 .map(|r| r.get_str("model"))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| agent.model.clone());
+                .filter(|s| !s.is_empty());
+            let h = inst_h.clone().unwrap_or_else(|| agent.harness.clone());
+            // Never borrow agent.model when the matched instance has a different harness.
+            let m = inst_m
+                .or_else(|| {
+                    if inst_h
+                        .as_deref()
+                        .is_none_or(|ih| norm_harness_key(ih) == norm_harness_key(&agent.harness))
+                    {
+                        Some(agent.model.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
             (h, m, iid)
         } else {
             (agent.harness.clone(), agent.model.clone(), String::new())

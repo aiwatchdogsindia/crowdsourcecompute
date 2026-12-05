@@ -28,8 +28,8 @@ Crowdsourcing AI coding agents and volunteer compute exposes **two opposite trus
 - Workers use outbound HTTPS only and never open inbound sockets or bypass logins/CAPTCHAs.
 
 ### T5. Sybil Attacks & Collusion on Peer Quorum
-- `peer_quorum` enforces strict pairwise distinctness across `handle`, `agent.harness`, and `agent.model` (with Unicode Cyrillic/Greek/fullwidth confusable folding) for author + all $N$ reviewers + adjudicator (`409 Conflict`).
-- Salted IPv6 `/64`-collapsed client IP hashes block unverified same-network Sybil peer verification while exempting distinct GitHub-verified contributors behind shared office/campus NAT.
+- `peer_quorum` enforces strict pairwise distinctness across `distinct_fields` — defaulting to `agent.harness` and `agent.model` (with Unicode Cyrillic/Greek/fullwidth confusable folding and mandatory non-empty attribution on both sides, blocking same-harness, same-model, or unattributed self-verification while letting one contributor cross-verify across distinct AI agents) for author + all $N$ reviewers + adjudicator (`409 Conflict`).
+- Projects requiring distinct human accounts can opt into `"handle"` in `distinct_fields`, which additionally blocks same-account verification and activates the salted IPv6 `/64`-collapsed client IP Sybil guard (exempting distinct GitHub-verified contributors behind shared office/campus NAT).
 - Handle verification (`/v1/agents/verify`) and token recovery (`/v1/agents/recover/*`) require live HTTPS GitHub Gist proofs with exact owner matching; self-attested `proof_text` is rejected (`422`).
 - Credits are awarded strictly for verified outcomes, never raw tokens.
 
