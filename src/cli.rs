@@ -4,15 +4,15 @@ use crate::hub;
 use crate::manifest::{load_manifest_file, scaffold_manifest};
 use crate::models::{
     normalize_instance_id, sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest,
-    EnqueueUnitsRequest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest,
-    UsageReportRequest, VerifyHandleRequest,
+    DisconnectRequest, EnqueueUnitsRequest, RegisterRequest, ReleaseRequest, SeedUnit,
+    SubmitRequest, UsageReportRequest, VerifyHandleRequest,
 };
 use crate::store::Store;
 use crate::worker::{
     claim_and_materialize_relentless, detect_coding_agent_harness, detect_coding_agent_model,
-    detect_public_github_handle, load_credentials, resolve_instance_id,
-    run_worker_loop_with_attribution, save_credentials, Client, RelentlessClaimOptions,
-    StopNoticeError, WorkerError,
+    detect_public_github_handle, load_credentials, resolve_explicit_or_session_instance_id,
+    resolve_instance_id, run_worker_loop_with_attribution, save_credentials, Client,
+    RelentlessClaimOptions, StopNoticeError, WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -132,6 +132,30 @@ pub enum Commands {
         handle: Option<String>,
         #[arg(long)]
         token: Option<String>,
+    },
+    /// Cleanly mark your live worker instance(s) offline (and optionally release active leases)
+    Disconnect {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        /// Specific worker instance_id to mark offline (omit to target current session or all matching instances)
+        #[arg(long)]
+        instance_id: Option<String>,
+        /// Optional coding-agent harness filter (e.g. "Antigravity", "Codex", "Grok Build")
+        #[arg(long)]
+        harness: Option<String>,
+        /// Optional coding-agent model filter
+        #[arg(long)]
+        model: Option<String>,
+        /// Disconnect ALL live worker instances for this handle (ignoring session/env instance_id)
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Also release any active leases held by the disconnected instance(s)
+        #[arg(long, default_value_t = false)]
+        release_leases: bool,
     },
     /// Verify handle ownership via a public GitHub Gist URL or signed challenge proof
     VerifyHandle {
@@ -661,6 +685,45 @@ pub async fn run() -> Result<u8, String> {
                 Err(e) => handle_worker_err(e),
             }
         }
+        Commands::Disconnect {
+            hub,
+            handle,
+            token,
+            instance_id,
+            harness,
+            model,
+            all,
+            release_leases,
+        } => {
+            let (eff_inst, eff_h, eff_m) = if all {
+                (None, None, None)
+            } else if instance_id.is_some() {
+                (
+                    normalize_instance_id(instance_id.as_deref()),
+                    harness,
+                    model,
+                )
+            } else if harness.is_some() || model.is_some() {
+                (None, harness, model)
+            } else {
+                (resolve_explicit_or_session_instance_id(None), None, None)
+            };
+            let client = resolve_client(&hub, token, handle.as_deref(), true)?
+                .with_instance_id(eff_inst.clone());
+            let req = DisconnectRequest {
+                instance_id: eff_inst,
+                harness: eff_h,
+                model: eff_m,
+                release_leases,
+            };
+            match client.disconnect(&req).await {
+                Ok(res) => {
+                    jprint(&res);
+                    Ok(0)
+                }
+                Err(e) => handle_worker_err(e),
+            }
+        }
         Commands::VerifyHandle {
             hub,
             handle,
@@ -750,7 +813,7 @@ pub async fn run() -> Result<u8, String> {
             whisper,
             instance_id,
         } => {
-            let eff_inst = normalize_instance_id(instance_id.as_deref());
+            let eff_inst = resolve_explicit_or_session_instance_id(instance_id.as_deref());
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(eff_inst.clone());
             match client
@@ -808,7 +871,7 @@ pub async fn run() -> Result<u8, String> {
             forecast,
             instance_id,
         } => {
-            let eff_inst = normalize_instance_id(instance_id.as_deref());
+            let eff_inst = resolve_explicit_or_session_instance_id(instance_id.as_deref());
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(eff_inst.clone());
             let raw = std::fs::read_to_string(&artifact)
@@ -850,7 +913,7 @@ pub async fn run() -> Result<u8, String> {
             forecast,
             instance_id,
         } => {
-            let eff_inst = normalize_instance_id(instance_id.as_deref());
+            let eff_inst = resolve_explicit_or_session_instance_id(instance_id.as_deref());
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(eff_inst.clone());
             match client

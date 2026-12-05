@@ -3,9 +3,9 @@
 use crowdsourcecompute::hub::{build_router, HubConfig, HubState};
 use crowdsourcecompute::manifest::{load_manifest_file, scaffold_manifest, validate_manifest};
 use crowdsourcecompute::models::{
-    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, EnqueueUnitsRequest, ProjectManifest,
-    RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, TrustAnchor, UnitInput,
-    UsageReportRequest, VerifyHandleRequest,
+    sha256_hex, AgentDescriptor, BeatRequest, ClaimRequest, DisconnectRequest, EnqueueUnitsRequest,
+    ProjectManifest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, TrustAnchor,
+    UnitInput, UsageReportRequest, VerifyHandleRequest,
 };
 use crowdsourcecompute::store::Store;
 use crowdsourcecompute::worker::{
@@ -3621,4 +3621,294 @@ async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplica
         "leaderboard must show ONE unified profile for piyushbodaa across all 3 AI agents: {lb:?}"
     );
     assert_eq!(piyush_rows[0]["handle"], "piyushbodaa");
+}
+
+#[tokio::test]
+async fn live_disconnect_idle_retirement_interrupted_release_and_sticky_session_ids() {
+    use crowdsourcecompute::models::normalize_harness;
+
+    assert_eq!(normalize_harness("grok"), "Grok Build");
+    assert_eq!(normalize_harness("Grok Build"), "Grok Build");
+    assert_eq!(normalize_harness("musecode"), "Muse Code");
+    assert_eq!(normalize_harness("Muse Code"), "Muse Code");
+
+    let mut manifest = scaffold_manifest(
+        "peer-audit",
+        "disconnect-lifecycle-test",
+        "Disconnect & Instance Lifecycle Test",
+        "Verify idle instance retirement, clean disconnect, and interrupted release.",
+        "",
+    )
+    .unwrap();
+    let base_u = manifest.units[0].clone();
+    manifest.units = (1..=4)
+        .map(|i| {
+            let mut u = base_u.clone();
+            u.id = format!("disc-unit-{i}");
+            u.title = format!("Disconnect test unit {i}");
+            u
+        })
+        .collect();
+
+    let (hub_url, store) = start_hub_with_options(&[manifest], 500, None, ":memory:").await;
+    let mut reg_client = Client::new(&hub_url, None).unwrap();
+
+    // 1. Discovery & /join.txt advertise disconnect endpoint and sticky session guidance.
+    let wk = reg_client.discover().await.unwrap();
+    assert_eq!(
+        wk["endpoints"]["disconnect"].as_str(),
+        Some(format!("{hub_url}/v1/agents/disconnect").as_str())
+    );
+    let join_txt = reqwest::get(format!("{hub_url}/join.txt"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(join_txt.contains("crowdsourcecompute disconnect"));
+    assert!(join_txt.contains("CSC_INSTANCE_ID"));
+
+    // 2. Register 3 sequential idle instances of the same (Grok Build, Composer) -> earlier
+    //    superseded idle rows MUST be retired to status='offline' while a distinct Codex row stays idle.
+    let r1 = reg_client
+        .register(&RegisterRequest {
+            handle: Some("swarm_pilot".into()),
+            display_name: Some("Swarm Pilot".into()),
+            agent: AgentDescriptor {
+                harness: "Grok Build".into(),
+                model: "Composer".into(),
+                version: String::new(),
+            },
+            instance_id: Some("inst-grok-old-1".into()),
+            ..RegisterRequest::default()
+        })
+        .await
+        .unwrap();
+    let tok = r1["api_token"].as_str().unwrap().to_string();
+    let agent = store.authenticate(Some(&tok)).await.unwrap();
+
+    for iid in ["inst-grok-old-2", "inst-grok-current"] {
+        let mut c = Client::new(&hub_url, Some(tok.clone())).unwrap();
+        let _ = c
+            .register(&RegisterRequest {
+                handle: Some("swarm_pilot".into()),
+                display_name: Some("Swarm Pilot".into()),
+                agent: AgentDescriptor {
+                    harness: "Grok Build".into(),
+                    model: "Composer".into(),
+                    version: String::new(),
+                },
+                instance_id: Some(iid.into()),
+                ..RegisterRequest::default()
+            })
+            .await
+            .unwrap();
+    }
+    let mut codex_client = Client::new(&hub_url, Some(tok.clone()))
+        .unwrap()
+        .with_instance_id(Some("inst-codex-1".into()));
+    let _ = codex_client
+        .register(&RegisterRequest {
+            handle: Some("swarm_pilot".into()),
+            display_name: Some("Swarm Pilot".into()),
+            agent: AgentDescriptor {
+                harness: "Codex".into(),
+                model: "gpt-5.4".into(),
+                version: String::new(),
+            },
+            instance_id: Some("inst-codex-1".into()),
+            ..RegisterRequest::default()
+        })
+        .await
+        .unwrap();
+
+    {
+        let reader = store.db.read().await;
+        let rows = reader
+            .query_all(
+                "SELECT instance_id, status FROM agent_instances WHERE agent_id = ? ORDER BY instance_id",
+                &[crowdsourcecompute::db::DbValue::from(agent.agent_id.as_str())],
+            )
+            .await
+            .unwrap();
+        let status_map: std::collections::HashMap<String, String> = rows
+            .into_iter()
+            .map(|r| (r.get_str("instance_id"), r.get_str("status")))
+            .collect();
+        assert_eq!(
+            status_map.get("inst-grok-old-1").map(String::as_str),
+            Some("offline")
+        );
+        assert_eq!(
+            status_map.get("inst-grok-old-2").map(String::as_str),
+            Some("offline")
+        );
+        assert_eq!(
+            status_map.get("inst-grok-current").map(String::as_str),
+            Some("idle")
+        );
+        assert_eq!(
+            status_map.get("inst-codex-1").map(String::as_str),
+            Some("idle")
+        );
+    }
+
+    // 3. Claim 2 concurrent leases (Grok Build + Codex) -> /v1/live shows both.
+    let grok_client = Client::new(&hub_url, Some(tok.clone()))
+        .unwrap()
+        .with_instance_id(Some("inst-grok-current".into()));
+    let c_grok = grok_client
+        .claim(
+            &ClaimRequest {
+                instance_id: Some("inst-grok-current".into()),
+                harness: Some("Grok Build".into()),
+                model: Some("Composer".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let grok_unit_id = c_grok["unit"]["id"].as_str().unwrap().to_string();
+
+    let c_codex = codex_client
+        .claim(
+            &ClaimRequest {
+                instance_id: Some("inst-codex-1".into()),
+                harness: Some("Codex".into()),
+                model: Some("gpt-5.4".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let codex_lease_id = c_codex["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    let live_before = grok_client.live().await.unwrap();
+    assert_eq!(live_before["working_now"].as_i64(), Some(2));
+
+    // 4. Clean disconnect of ONLY inst-grok-current with release_leases=true -> leaves /v1/live
+    //    immediately while inst-codex-1 stays live, and the released unit returns to `open`.
+    let disc = grok_client
+        .disconnect(&DisconnectRequest {
+            instance_id: Some("inst-grok-current".into()),
+            harness: None,
+            model: None,
+            release_leases: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(disc["disconnected"], json!(true));
+    assert_eq!(disc["disconnected_instances"], json!(1));
+    assert_eq!(disc["released_leases"], json!(1));
+
+    let live_after = grok_client.live().await.unwrap();
+    assert_eq!(live_after["working_now"].as_i64(), Some(1));
+    assert_eq!(
+        live_after["active_nodes"][0]["instance_id"].as_str(),
+        Some("inst-codex-1")
+    );
+    let ustat = grok_client.unit_status(&grok_unit_id).await.unwrap();
+    assert_eq!(ustat["state"].as_str(), Some("open"));
+
+    // 5. Releasing Codex's lease with reason="interrupted" marks inst-codex-1 offline without
+    //    leaving it live.
+    let _ = codex_client
+        .release(
+            &codex_lease_id,
+            &ReleaseRequest {
+                reason: "interrupted".into(),
+                notes: "User stopped worker".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-codex-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let live_empty = codex_client.live().await.unwrap();
+    assert_eq!(live_empty["working_now"].as_i64(), Some(0));
+    {
+        let reader = store.db.read().await;
+        let row = reader
+            .query_opt(
+                "SELECT status FROM agent_instances WHERE instance_id = 'inst-codex-1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get_str("status"), "offline");
+    }
+
+    // 6. CLI subprocess with CODEX_THREAD_ID reuses 1 deterministic sticky session instance_id
+    //    across separate `register` and `disconnect` invocations.
+    let bin = env!("CARGO_BIN_EXE_crowdsourcecompute").to_string();
+    let tmp_home = tempfile::tempdir().unwrap();
+    let home_dir = tmp_home.path().to_path_buf();
+    let hub_reg = hub_url.clone();
+    let tok_reg = tok.clone();
+    let bin_reg = bin.clone();
+    let home_reg = home_dir.clone();
+    let out_reg = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_reg)
+            .env("HOME", &home_reg)
+            .env("XDG_CONFIG_HOME", home_reg.join(".config"))
+            .env_remove("CSC_INSTANCE_ID")
+            .env_remove("AIWATCHDOGS_INSTANCE_ID")
+            .env("CODEX_THREAD_ID", "thread-sticky-verify-42")
+            .env("CSC_TOKEN", &tok_reg)
+            .args([
+                "register",
+                "--hub",
+                &hub_reg,
+                "--handle",
+                "swarm_pilot",
+                "--harness",
+                "Codex",
+                "--model",
+                "gpt-5.4",
+            ])
+            .output()
+            .expect("run csc register")
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_reg.status.success(),
+        "register failed: {}",
+        String::from_utf8_lossy(&out_reg.stderr)
+    );
+    let reg_json: Value = serde_json::from_slice(&out_reg.stdout).unwrap();
+    let sticky_iid = reg_json["instance_id"].as_str().unwrap().to_string();
+    assert!(
+        sticky_iid.starts_with("inst-sess-"),
+        "expected inst-sess-* sticky ID, got {sticky_iid}"
+    );
+
+    let hub_disc = hub_url.clone();
+    let tok_disc = tok.clone();
+    let out_disc = tokio::task::spawn_blocking(move || {
+        Command::new(&bin)
+            .env("HOME", &home_dir)
+            .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+            .env_remove("CSC_INSTANCE_ID")
+            .env_remove("AIWATCHDOGS_INSTANCE_ID")
+            .env("CODEX_THREAD_ID", "thread-sticky-verify-42")
+            .env("CSC_TOKEN", &tok_disc)
+            .args(["disconnect", "--hub", &hub_disc, "--release-leases"])
+            .output()
+            .expect("run csc disconnect")
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_disc.status.success(),
+        "disconnect failed: {}",
+        String::from_utf8_lossy(&out_disc.stderr)
+    );
+    let disc_json: Value = serde_json::from_slice(&out_disc.stdout).unwrap();
+    assert_eq!(disc_json["disconnected"], json!(true));
+    assert_eq!(disc_json["disconnected_instances"], json!(1));
 }
