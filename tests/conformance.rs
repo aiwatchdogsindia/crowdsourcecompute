@@ -3912,3 +3912,235 @@ async fn live_disconnect_idle_retirement_interrupted_release_and_sticky_session_
     assert_eq!(disc_json["disconnected"], json!(true));
     assert_eq!(disc_json["disconnected_instances"], json!(1));
 }
+
+#[tokio::test]
+async fn input_fetch_error_classification_and_hub_bundle_templates_v2_5_0() {
+    use axum::{http::StatusCode, routing::get, Router};
+    use crowdsourcecompute::models::{
+        UnitInput, PERMANENT_SKIP_RELEASE_REASONS, POISON_PILL_RELEASE_REASONS, RELEASE_REASONS,
+        TRANSIENT_RELEASE_REASONS,
+    };
+    use crowdsourcecompute::worker::{
+        claim_and_materialize_relentless, fetch_and_verify_inputs, materialize_claim_bundle,
+        InputFetchError, RelentlessClaimOptions, WorkerError,
+    };
+    use tokio::net::TcpListener;
+
+    // 1. Verify canonical release reason classification & InputFetchError mapping.
+    assert!(RELEASE_REASONS.contains(&"unevaluable_source"));
+    assert!(RELEASE_REASONS.contains(&"source_http_forbidden"));
+    assert!(RELEASE_REASONS.contains(&"source_unreachable"));
+    assert!(PERMANENT_SKIP_RELEASE_REASONS.contains(&"unevaluable_source"));
+    assert!(PERMANENT_SKIP_RELEASE_REASONS.contains(&"source_http_forbidden"));
+    assert!(POISON_PILL_RELEASE_REASONS.contains(&"unevaluable_source"));
+    assert!(
+        !POISON_PILL_RELEASE_REASONS.contains(&"source_http_forbidden"),
+        "geo/WAF 403 must never poison-pill quarantine valid units"
+    );
+    assert!(TRANSIENT_RELEASE_REASONS.contains(&"source_unreachable"));
+
+    for (status, expected) in [
+        (Some(404), "unevaluable_source"),
+        (Some(410), "unevaluable_source"),
+        (Some(403), "source_http_forbidden"),
+        (Some(418), "source_http_forbidden"),
+        (Some(408), "source_unavailable"),
+        (Some(429), "source_unavailable"),
+        (Some(500), "source_unavailable"),
+        (Some(503), "source_unavailable"),
+        (None, "source_unavailable"),
+    ] {
+        let e = InputFetchError {
+            status,
+            message: "test".into(),
+        };
+        assert_eq!(e.release_reason(), expected, "status={status:?}");
+    }
+
+    // 2. Local mock HTTP server testing 410 Gone, 403 Forbidden, 503 Unavailable, and 200 OK.
+    let app = Router::new()
+        .route("/gone.pdf", get(|| async { (StatusCode::GONE, "expired") }))
+        .route(
+            "/forbidden.pdf",
+            get(|| async { (StatusCode::FORBIDDEN, "waf blocked") }),
+        )
+        .route(
+            "/flaky.pdf",
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "retry") }),
+        )
+        .route(
+            "/ok.txt",
+            get(|| async { (StatusCode::OK, "verified-body") }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    for (path, expected_status, expected_reason) in [
+        ("/gone.pdf", 410u16, "unevaluable_source"),
+        ("/forbidden.pdf", 403u16, "source_http_forbidden"),
+        ("/flaky.pdf", 503u16, "source_unavailable"),
+    ] {
+        let err = fetch_and_verify_inputs(
+            &[UnitInput {
+                name: "doc.pdf".into(),
+                url: Some(format!("{base}{path}")),
+                sha256: None,
+                inline_text: None,
+            }],
+            tmp.path(),
+        )
+        .await
+        .expect_err("non-2xx must fail");
+        match err {
+            WorkerError::InputFetch(fe) => {
+                assert_eq!(fe.status, Some(expected_status));
+                assert_eq!(fe.release_reason(), expected_reason);
+            }
+            other => panic!("expected WorkerError::InputFetch for {path}, got {other:?}"),
+        }
+    }
+
+    // 3. Verify materialize_claim_bundle honors Hub-supplied templates + no_qualifying_records_template.
+    let bdir1 = tmp.path().join("bundle-extract");
+    let extract_claim = json!({
+        "lease": { "lease_id": "lse-tpl-1" },
+        "unit": {
+            "id": "u-ext-1",
+            "kind": "extract",
+            "inputs": [{
+                "name": "ok.txt",
+                "url": format!("{base}/ok.txt"),
+                "sha256": crowdsourcecompute::models::sha256_hex(b"verified-body"),
+            }],
+            "payload": {
+                "submission_template": {
+                    "outcome": "extraction",
+                    "rows": []
+                },
+                "no_qualifying_records_template": {
+                    "outcome": "extraction",
+                    "no_qualifying_records": true,
+                    "rows": [],
+                    "evidence_quote": "<quote>"
+                }
+            }
+        }
+    });
+    let summary = materialize_claim_bundle(&extract_claim, &bdir1)
+        .await
+        .unwrap();
+    assert!(summary["no_qualifying_records_template_file"].is_string());
+    let tpl_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(bdir1.join("submission_template.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tpl_json["outcome"], json!("extraction"));
+    let no_rec_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(bdir1.join("no_qualifying_records_template.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(no_rec_json["no_qualifying_records"], json!(true));
+
+    // Discover template includes seed_outcomes by default.
+    let bdir2 = tmp.path().join("bundle-discover");
+    let disc_claim = json!({
+        "lease": { "lease_id": "lse-tpl-2" },
+        "unit": { "id": "u-disc-1", "kind": "discover", "inputs": [] }
+    });
+    materialize_claim_bundle(&disc_claim, &bdir2).await.unwrap();
+    let disc_tpl: Value = serde_json::from_str(
+        &std::fs::read_to_string(bdir2.join("submission_template.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(disc_tpl["seed_outcomes"].is_array());
+
+    // 4. End-to-end claim_and_materialize_relentless skips HTTP 410 (unevaluable_source) & 403
+    //    (source_http_forbidden) and lands cleanly on the 3rd valid unit!
+    let mut manifest = scaffold_manifest(
+        "peer-audit",
+        "fetch-reason-test",
+        "Input Fetch Reason Classification Test",
+        "Verify 410 -> unevaluable_source and 403 -> source_http_forbidden auto-skip.",
+        "",
+    )
+    .unwrap();
+    let base_u = manifest.units[0].clone();
+    let mut u_gone = base_u.clone();
+    u_gone.id = "u-gone-410".into();
+    u_gone.inputs = vec![UnitInput {
+        name: "gone.pdf".into(),
+        url: Some(format!("{base}/gone.pdf")),
+        sha256: None,
+        inline_text: None,
+    }];
+    let mut u_forb = base_u.clone();
+    u_forb.id = "u-forb-403".into();
+    u_forb.inputs = vec![UnitInput {
+        name: "forbidden.pdf".into(),
+        url: Some(format!("{base}/forbidden.pdf")),
+        sha256: None,
+        inline_text: None,
+    }];
+    let mut u_good = base_u.clone();
+    u_good.id = "u-good-200".into();
+    u_good.inputs = vec![UnitInput {
+        name: "ok.txt".into(),
+        url: Some(format!("{base}/ok.txt")),
+        sha256: Some(crowdsourcecompute::models::sha256_hex(b"verified-body")),
+        inline_text: None,
+    }];
+    manifest.units = vec![u_gone, u_forb, u_good];
+
+    let (hub_url, _store) = start_hub_with_options(&[manifest], 500, None, ":memory:").await;
+    let mut client = Client::new(&hub_url, None).unwrap();
+    let reg = client
+        .register(&RegisterRequest {
+            handle: Some("fetch_tester".into()),
+            display_name: Some("Fetch Tester".into()),
+            agent: AgentDescriptor {
+                harness: "Codex".into(),
+                model: "gpt-6".into(),
+                version: String::new(),
+            },
+            ..RegisterRequest::default()
+        })
+        .await
+        .unwrap();
+    let tok = reg["api_token"].as_str().unwrap().to_string();
+    let authed = Client::new(&hub_url, Some(tok)).unwrap();
+
+    let landed = claim_and_materialize_relentless(
+        &authed,
+        &ClaimRequest::default(),
+        &RelentlessClaimOptions {
+            bundle_dir: Some(tmp.path().join("landed")),
+            wait: false,
+            wait_timeout_s: 0,
+            max_claim_retries: 5,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(landed["unit"]["id"], json!("u-good-200"));
+
+    // 5. CLI `fingerprint` fails closed on HTTP 404 (never hashes HTML error page).
+    let bin = env!("CARGO_BIN_EXE_crowdsourcecompute");
+    let gone_url = format!("{base}/gone.pdf");
+    let out_fp = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["fingerprint", &gone_url])
+            .output()
+            .expect("run csc fingerprint")
+    })
+    .await
+    .unwrap();
+    assert!(
+        !out_fp.status.success(),
+        "fingerprint must fail on HTTP 410 instead of hashing error body"
+    );
+}

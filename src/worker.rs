@@ -42,6 +42,29 @@ impl StopNoticeError {
 #[error("{0}")]
 pub struct InputIntegrityError(pub String);
 
+/// Structured remote input fetch error preserving HTTP status code so workers
+/// release permanently missing/expired links (`404`/`410`), WAF blocks (`403`/`418`),
+/// and transient timeouts/5xx with accurate Hub cooldown semantics.
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct InputFetchError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl InputFetchError {
+    /// Map this input fetch error to a canonical CrowdsourceCompute release reason.
+    pub fn release_reason(&self) -> &'static str {
+        match self.status {
+            Some(404 | 410) => "unevaluable_source",
+            Some(403 | 418) => "source_http_forbidden",
+            Some(408 | 429) | Some(500..=599) | None => "source_unavailable",
+            Some(400..=499) => "unevaluable_source",
+            Some(_) => "source_unavailable",
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum WorkerError {
     #[error(transparent)]
@@ -50,6 +73,8 @@ pub enum WorkerError {
     Stop(#[from] StopNoticeError),
     #[error(transparent)]
     Integrity(#[from] InputIntegrityError),
+    #[error(transparent)]
+    InputFetch(#[from] InputFetchError),
     #[error("{0}")]
     Other(String),
 }
@@ -704,7 +729,7 @@ pub async fn materialize_claim_bundle(
         .get("kind")
         .and_then(|v| v.as_str())
         .unwrap_or("execute");
-    let (default_outcome, template) = match kind {
+    let (default_outcome, default_template) = match kind {
         "discover" => (
             "discovery",
             json!({
@@ -713,6 +738,11 @@ pub async fn materialize_claim_bundle(
                     "url": "https://...",
                     "sha256": "<64-char sha256 from `crowdsourcecompute fingerprint`>",
                     "metadata": {}
+                }],
+                "seed_outcomes": [{
+                    "seed_url": "<checked seed URL>",
+                    "status": "sources_found | checked_no_qualifying_report",
+                    "notes": "<neutral factual notes >= 20 chars; if every seed has no qualifying report, submit sources=[] with status='checked_no_qualifying_report'>"
                 }]
             }),
         ),
@@ -750,25 +780,51 @@ pub async fn materialize_claim_bundle(
             }),
         ),
     };
+    let template = unit
+        .get("submission_template")
+        .or_else(|| unit.pointer("/payload/submission_template"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(default_template);
     std::fs::write(
         &tpl_path,
         serde_json::to_vec_pretty(&template).unwrap_or_default(),
     )
     .map_err(|e| WorkerError::Other(e.to_string()))?;
 
+    let no_records_tpl_file = if let Some(no_rec_tpl) = unit
+        .get("no_qualifying_records_template")
+        .or_else(|| unit.pointer("/payload/no_qualifying_records_template"))
+        .filter(|v| v.is_object())
+    {
+        let p = bundle_dir.join("no_qualifying_records_template.json");
+        std::fs::write(
+            &p,
+            serde_json::to_vec_pretty(no_rec_tpl).unwrap_or_default(),
+        )
+        .map_err(|e| WorkerError::Other(e.to_string()))?;
+        Some(p.display().to_string())
+    } else {
+        None
+    };
+
     let fetched_map: serde_json::Map<String, Value> = fetched
         .into_iter()
         .map(|(k, p)| (k, json!(p.display().to_string())))
         .collect();
 
-    Ok(json!({
+    let mut summary = json!({
         "bundle_dir": bundle_dir.display().to_string(),
         "unit_file": unit_path.display().to_string(),
         "graveyard_file": gy_path.display().to_string(),
         "submission_template_file": tpl_path.display().to_string(),
         "recommended_outcome": default_outcome,
         "verified_inputs": Value::Object(fetched_map),
-    }))
+    });
+    if let (Some(p), Some(obj)) = (no_records_tpl_file, summary.as_object_mut()) {
+        obj.insert("no_qualifying_records_template_file".into(), json!(p));
+    }
+    Ok(summary)
 }
 
 pub async fn check_trust_anchor_stop(
@@ -873,7 +929,8 @@ pub async fn fetch_and_verify_inputs(
 ) -> Result<HashMap<String, PathBuf>, WorkerError> {
     std::fs::create_dir_all(dest_dir).map_err(|e| WorkerError::Other(e.to_string()))?;
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(60))
         .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
         .build()
         .map_err(|e| WorkerError::Other(e.to_string()))?;
@@ -893,20 +950,27 @@ pub async fn fetch_and_verify_inputs(
                     "Refusing insecure input URL '{url}'"
                 ))));
             }
-            let resp = http
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| WorkerError::Other(format!("Download failed for '{url}': {e}")))?;
+            let resp = http.get(url).send().await.map_err(|e| {
+                WorkerError::InputFetch(InputFetchError {
+                    status: None,
+                    message: format!("Download failed for '{url}': {e}"),
+                })
+            })?;
             if !resp.status().is_success() {
-                return Err(WorkerError::Other(format!(
-                    "Download failed for '{url}': HTTP {}",
-                    resp.status()
-                )));
+                let code = resp.status().as_u16();
+                return Err(WorkerError::InputFetch(InputFetchError {
+                    status: Some(code),
+                    message: format!("Download failed for '{url}': HTTP {}", resp.status()),
+                }));
             }
             resp.bytes()
                 .await
-                .map_err(|e| WorkerError::Other(e.to_string()))?
+                .map_err(|e| {
+                    WorkerError::InputFetch(InputFetchError {
+                        status: None,
+                        message: format!("Failed reading body for '{url}': {e}"),
+                    })
+                })?
                 .to_vec()
         } else {
             continue;
@@ -1656,6 +1720,23 @@ pub async fn run_worker_loop_with_attribution(
                 consecutive_source_failures += 1;
                 continue;
             }
+            Err(WorkerError::InputFetch(err)) => {
+                let _ = loop_client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: err.release_reason().into(),
+                            notes: err.to_string(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: Some(loop_instance_id.clone()),
+                        },
+                    )
+                    .await;
+                stats.released += 1;
+                consecutive_source_failures += 1;
+                continue;
+            }
             Err(err) => {
                 let _ = loop_client
                     .release(
@@ -2032,6 +2113,7 @@ pub async fn claim_and_materialize_relentless(
             Err(err) => {
                 let reason = match err {
                     WorkerError::Integrity(_) => "source_integrity_failed",
+                    WorkerError::InputFetch(ref fetch_err) => fetch_err.release_reason(),
                     _ => "source_unavailable",
                 };
                 let _ = client

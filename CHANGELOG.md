@@ -4,6 +4,17 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-05
+
+### Added
+- **Typed Input-Fetch Error Classification (`InputFetchError`):** `fetch_and_verify_inputs`, `run_worker_loop_with_attribution`, and `claim_and_materialize_relentless` now classify HTTP `404`/`410` (missing/expired links) as `"unevaluable_source"`, HTTP `403`/`418` (WAF/access-denied) as `"source_http_forbidden"`, and `408`/`429`/`5xx`/network timeouts as transient `"source_unavailable"`.
+- **Canonical Release Reasons:** Added `"source_http_forbidden"`, `"unevaluable_source"`, and `"source_unreachable"` to `RELEASE_REASONS` (`"source_http_forbidden"` applies per-agent exclusion without poison-pill quarantining valid units; `"unevaluable_source"` counts toward multi-agent poison-pill quarantine; `"source_unreachable"` uses short transient cooldown).
+- **Hub-Supplied Bundle Templates & S1/R1 Empty-Result Support:** `materialize_claim_bundle` now honors Hub-supplied `submission_template` and writes `no_qualifying_records_template.json` when provided by the unit, and includes `seed_outcomes` in default `"discover"` templates so workers can cleanly settle checked-empty discovery/extraction units instead of releasing them.
+
+### Fixed
+- **Slow-Portal Input Download Timeouts:** Raised `fetch_and_verify_inputs` HTTP timeout from `30s` to `60s` (`20s` connect timeout) so slower government document portals (30–45s TTFB) download cleanly instead of falsely tripping release cooldowns.
+- **Hardened `crowdsourcecompute fingerprint`:** Added `60s` timeout (`20s` connect), `User-Agent`, and strict `2xx` HTTP status validation so `fingerprint` never silently hashes a `403`/`404` HTML error page.
+
 ## [2.4.0] - 2026-12-05
 
 ### Added

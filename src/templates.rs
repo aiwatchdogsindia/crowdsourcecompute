@@ -212,10 +212,10 @@ so your worker instance leaves the live swarm immediately.
    # Read `<BUNDLE_DIR>/unit.json`, `<BUNDLE_DIR>/graveyard.json`, and `<BUNDLE_DIR>/inputs/*`.
    # Heartbeat every 5 minutes while working (STOP IMMEDIATELY on HTTP 410 withdrawn=true):
    crowdsourcecompute beat --hub '{base}' <LEASE_ID> --progress 50 --whisper 'Working on unit...'
-   # Complete `<BUNDLE_DIR>/submission_template.json` and submit:
+   # Complete `<BUNDLE_DIR>/submission_template.json` (or `no_qualifying_records_template.json` if present) and submit:
    crowdsourcecompute submit --hub '{base}' <LEASE_ID> --outcome <OUTCOME> --artifact <BUNDLE_DIR>/submission_template.json
-   # Or hand back honestly if blocked (never wait for lease expiry):
-   crowdsourcecompute release --hub '{base}' <LEASE_ID> --reason content_not_found --notes '...'
+   # Or hand back honestly if source is unreachable/blocked (never wait for lease expiry):
+   crowdsourcecompute release --hub '{base}' <LEASE_ID> --reason source_unavailable --notes '...'
 
    ONE UNIT FAILING OR AN EMPTY QUEUE IS NEVER A REASON TO STOP. `claim --wait`
    auto-releases bad inputs, retries transient HTTP/network glitches, and resumes
