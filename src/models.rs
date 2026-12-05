@@ -79,11 +79,12 @@ pub const TRANSIENT_RELEASE_REASONS: &[&str] = &["source_unavailable", "out_of_t
 
 /// Deterministic unworkable-unit reasons that count toward multi-agent poison-pill
 /// auto-quarantine (once `poison_pill_distinct_agents` distinct agents confirm failure).
+/// Client-specific policy blocks (`policy_blocked`) are excluded so local runner rules
+/// never quarantine valid units for other contributors.
 pub const POISON_PILL_RELEASE_REASONS: &[&str] = &[
     "source_integrity_failed",
     "content_not_found",
     "invalid_unit",
-    "policy_blocked",
 ];
 
 pub const VERIFICATION_PROFILES: &[&str] = &[
@@ -96,18 +97,35 @@ pub const VERIFICATION_PROFILES: &[&str] = &[
 pub const RESERVED_PRODUCT_HANDLES: &[&str] = &[
     "claude",
     "claude-code",
+    "claudecode",
     "codex",
+    "codex-cli",
     "cursor",
     "gemini",
     "gemini-cli",
     "antigravity",
+    "agy",
     "copilot",
+    "github-copilot",
     "windsurf",
     "opencode",
     "cline",
+    "roo-code",
     "hermes",
+    "hermes-agent",
+    "muse-code",
+    "kilo-code",
+    "command-code",
+    "chatgpt",
+    "deepseek",
+    "qwen",
+    "grok",
+    "perplexity",
     "aider",
     "devin",
+    "kiro",
+    "amp",
+    "pi-agent",
     "rule-engine",
     "crowdsourcecompute",
     "crowdsourcecompute-cli",
@@ -119,6 +137,158 @@ pub const RESERVED_PRODUCT_HANDLES: &[&str] = &[
     "admin",
     "system",
 ];
+
+/// Unambiguous AI coding-agent / LLM product tokens used to detect compound handles like
+/// `civic-claude-code-ba4a`, `civic-codex-a4cf5e`, `piyush-claude`, or `codex-2` without
+/// false-positiving on ordinary human usernames.
+const UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS: &[&str] = &[
+    "claude",
+    "claudecode",
+    "codex",
+    "cursor",
+    "gemini",
+    "antigravity",
+    "copilot",
+    "windsurf",
+    "opencode",
+    "cline",
+    "hermes",
+    "aider",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "qwen",
+    "grok",
+    "perplexity",
+    "sonnet",
+    "opus",
+    "haiku",
+    "crowdsourcecompute",
+];
+
+const UNAMBIGUOUS_AI_AGENT_PAIR_TOKENS: &[&str] = &[
+    "claude-code",
+    "codex-cli",
+    "gemini-cli",
+    "github-copilot",
+    "hermes-agent",
+    "muse-code",
+    "kilo-code",
+    "command-code",
+    "roo-code",
+    "rule-engine",
+    "pi-agent",
+    "zed-ai",
+];
+
+const AI_HANDLE_FALLBACK_PREFIXES: &[&str] =
+    &["civic", "agent", "bot", "ai", "swarm", "worker", "node"];
+
+const AI_HANDLE_GENERIC_SUFFIXES: &[&str] = &[
+    "cli", "agent", "bot", "worker", "node", "pro", "flash", "mini", "max", "code", "ai", "dev",
+    "run", "runner", "swarm", "audit", "auditor", "reader", "verifier", "checker",
+];
+
+/// Canonical separator-stripped handle key (`piyush-bodaa` -> `piyushbodaa`) used to detect
+/// accidental duplicate profiles for the same human contributor.
+pub fn canonical_handle_key(handle: &str) -> String {
+    handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect()
+}
+
+fn is_numeric_or_hex_suffix(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 8
+        && tok.bytes().all(|b| b.is_ascii_hexdigit())
+        && tok.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn is_unambiguous_ai_token(tok: &str) -> bool {
+    UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS.contains(&tok)
+}
+
+fn is_unambiguous_ai_pair(a: &str, b: &str) -> bool {
+    let pair = format!("{a}-{b}");
+    UNAMBIGUOUS_AI_AGENT_PAIR_TOKENS.contains(&pair.as_str())
+}
+
+/// Return `true` if `handle` is an exact reserved AI product handle OR a compound AI-agent-named
+/// handle (`civic-claude-code-ba4a`, `civic-codex-a4cf5e`, `piyush-claude`, `codex-2`, etc.).
+/// One contributor must keep a single personal/GitHub handle across all AI coding agents they run.
+pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
+    let norm = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let collapsed = canonical_handle_key(&norm);
+    if RESERVED_PRODUCT_HANDLES.contains(&norm.as_str())
+        || RESERVED_PRODUCT_HANDLES
+            .iter()
+            .any(|r| canonical_handle_key(r) == collapsed)
+    {
+        return true;
+    }
+
+    let tokens: Vec<&str> = norm.split(['-', '_']).filter(|s| !s.is_empty()).collect();
+    if tokens.len() < 2 {
+        return false;
+    }
+
+    // Pattern A: auto-fallback prefix (`civic-*`, `agent-*`, `bot-*`, `ai-*`, `swarm-*`, `worker-*`, `node-*`)
+    // containing an unambiguous AI agent token anywhere in the remaining segments.
+    if AI_HANDLE_FALLBACK_PREFIXES.contains(&tokens[0]) {
+        for i in 1..tokens.len() {
+            if is_unambiguous_ai_token(tokens[i]) {
+                return true;
+            }
+            if i + 1 < tokens.len() && is_unambiguous_ai_pair(tokens[i], tokens[i + 1]) {
+                return true;
+            }
+        }
+    }
+
+    // Pattern B: leading AI agent token/pair followed only by digits/hex or generic agent role suffixes.
+    let rest_after_lead = if is_unambiguous_ai_pair(tokens[0], tokens[1]) {
+        Some(&tokens[2..])
+    } else if is_unambiguous_ai_token(tokens[0]) {
+        Some(&tokens[1..])
+    } else {
+        None
+    };
+    if let Some(rest) = rest_after_lead {
+        if !rest.is_empty()
+            && rest.iter().all(|t| {
+                is_numeric_or_hex_suffix(t)
+                    || AI_HANDLE_GENERIC_SUFFIXES.contains(t)
+                    || (t.len() == 2 && t.starts_with('v') && t.as_bytes()[1].is_ascii_digit())
+            })
+        {
+            return true;
+        }
+    }
+
+    // Pattern C: `<person>-<ai-agent>` (optionally followed by a short numeric/hex suffix).
+    let mut end = tokens.len();
+    while end > 1 && is_numeric_or_hex_suffix(tokens[end - 1]) {
+        end -= 1;
+    }
+    if end >= 2 {
+        if is_unambiguous_ai_token(tokens[end - 1]) {
+            return true;
+        }
+        if end >= 3 && is_unambiguous_ai_pair(tokens[end - 2], tokens[end - 1]) {
+            return true;
+        }
+    }
+
+    false
+}
 
 pub const DEFAULT_FORBIDDEN_ACCUSATORY_TERMS: &[&str] = &[
     "scam",
@@ -988,9 +1158,9 @@ pub fn validate_handle(handle: &str) -> Vec<String> {
                 .to_string(),
         );
     }
-    if RESERVED_PRODUCT_HANDLES.contains(&norm.as_str()) {
+    if is_ai_agent_derived_handle(&norm) {
         violations.push(format!(
-            "handle '{norm}' is a reserved agent/product name; pass your coding agent in agent.harness instead"
+            "handle '{norm}' uses a reserved or AI-agent-derived name; use one personal/GitHub handle across all your AI agents and declare your coding agent in agent.harness instead"
         ));
     }
     violations

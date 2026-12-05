@@ -537,18 +537,52 @@ pub async fn run() -> Result<u8, String> {
             region,
             instance_id,
         } => {
-            let resolved_handle = handle.or_else(|| {
-                if auto_handle {
-                    detect_public_github_handle()
-                } else {
-                    None
-                }
-            });
-            let existing_tok = load_credentials(&hub, resolved_handle.as_deref()).and_then(|c| {
+            // Single-profile priority:
+            // 1. Explicit `--handle` (if supplied) -> reuse its saved token if present.
+            // 2. Otherwise check authoritative GitHub handle (when `--auto-handle`), then fall back
+            //    to any already-saved default credential for this hub so multiple AI coding agents
+            //    on the same machine (even in sandboxes without `gh`) ALWAYS share ONE handle.
+            let explicit_handle = handle
+                .map(|h| h.trim().trim_start_matches('@').to_lowercase())
+                .filter(|h| !h.is_empty());
+            let detected_gh = if explicit_handle.is_none() && auto_handle {
+                detect_public_github_handle()
+            } else {
+                None
+            };
+            let saved_for_target = if let Some(ref h) = explicit_handle {
+                load_credentials(&hub, Some(h))
+            } else if let Some(ref gh) = detected_gh {
+                load_credentials(&hub, Some(gh)).or_else(|| {
+                    let def = load_credentials(&hub, None)?;
+                    let def_h = def.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+                    if def_h.is_empty()
+                        || crate::models::canonical_handle_key(def_h)
+                            == crate::models::canonical_handle_key(gh)
+                    {
+                        Some(def)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                load_credentials(&hub, None)
+            };
+            let saved_handle = saved_for_target
+                .as_ref()
+                .and_then(|c| c.get("handle"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let existing_tok = saved_for_target.as_ref().and_then(|c| {
                 c.get("api_token")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
             });
+            let resolved_handle = explicit_handle.or(saved_handle).or(detected_gh);
             let resolved_harness = harness
                 .or_else(detect_coding_agent_harness)
                 .ok_or_else(|| {

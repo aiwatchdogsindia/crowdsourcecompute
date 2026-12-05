@@ -507,6 +507,22 @@ pub fn detect_coding_agent_model() -> Option<String> {
 
 /// Zero-secret public GitHub username detection (never reads tokens or credential files).
 pub fn detect_public_github_handle() -> Option<String> {
+    // 0. Explicit non-secret public GitHub username env vars
+    for var in [
+        "CSC_HANDLE",
+        "AIWATCHDOGS_GITHUB_USER",
+        "GITHUB_USER",
+        "GITHUB_USERNAME",
+        "GH_USER",
+        "GITHUB_ACTOR",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let cand = raw.trim().trim_start_matches('@').to_lowercase();
+            if validate_handle(&cand).is_empty() {
+                return Some(cand);
+            }
+        }
+    }
     // 1. `git config --get github.user`
     if let Ok(out) = std::process::Command::new("git")
         .args(["config", "--get", "github.user"])

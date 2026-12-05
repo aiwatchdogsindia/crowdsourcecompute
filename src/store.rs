@@ -8,14 +8,14 @@ use crate::db::{
     CSC_DB_POLICY,
 };
 use crate::models::{
-    canonical_json_bytes, check_submission_policies, effective_max_concurrent_per_agent,
-    is_valid_sha256, is_valid_unit_id, iso_utc, make_pseudonym, normalize_harness,
-    normalize_instance_id, normalize_model, parse_iso, sanitize_terminal_text, sha256_hex, utc_now,
-    validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest, ClaimRequest, HubEvent,
-    LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant, ProjectManifest,
-    RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput, UsageReportRequest,
-    VerifyHandleRequest, DIFFICULTIES, PERMANENT_SKIP_RELEASE_REASONS, POISON_PILL_RELEASE_REASONS,
-    RELEASE_REASONS, TERMINAL_UNIT_STATES, UNIT_KINDS,
+    canonical_handle_key, canonical_json_bytes, check_submission_policies,
+    effective_max_concurrent_per_agent, is_valid_sha256, is_valid_unit_id, iso_utc, make_pseudonym,
+    normalize_harness, normalize_instance_id, normalize_model, parse_iso, sanitize_terminal_text,
+    sha256_hex, utc_now, validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest,
+    ClaimRequest, HubEvent, LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant,
+    ProjectManifest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput,
+    UsageReportRequest, VerifyHandleRequest, DIFFICULTIES, PERMANENT_SKIP_RELEASE_REASONS,
+    POISON_PILL_RELEASE_REASONS, RELEASE_REASONS, TERMINAL_UNIT_STATES, UNIT_KINDS,
 };
 use crate::sse::SseBroker;
 use crate::verifiers::{
@@ -1702,38 +1702,14 @@ impl Store {
         let mut violations = validate_agent_descriptor(&req.agent);
         let agent_id = format!("agt-{}", rand_hex(6));
         let pseudonym = make_pseudonym(&agent_id);
-
-        let handle = match req
+        let req_handle_raw = req
             .handle
             .as_deref()
             .map(str::trim)
+            .map(|s| s.trim_start_matches('@'))
             .filter(|s| !s.is_empty())
-        {
-            None => pseudonym.clone(),
-            Some(raw) => {
-                violations.extend(validate_handle(raw));
-                raw.to_lowercase()
-            }
-        };
+            .map(str::to_lowercase);
 
-        if !violations.is_empty() {
-            return Err(DeskError::new(
-                422,
-                "validation_failed",
-                "Agent registration validation failed",
-            )
-            .with_violations(violations));
-        }
-
-        let display_name = {
-            let raw = req.display_name.as_deref().unwrap_or(&handle);
-            let s = sanitize_terminal_text(raw, 80);
-            if s.is_empty() {
-                handle.clone()
-            } else {
-                s
-            }
-        };
         let harness = normalize_harness(&req.agent.harness);
         let model = normalize_model(&req.agent.model);
         let version = sanitize_terminal_text(&req.agent.version, 40);
@@ -1750,30 +1726,76 @@ impl Store {
         let now_s = iso_utc(utc_now());
 
         let mut tx = self.db.tx().await.map_err(map_db_err)?;
-        let existing_row = tx
-            .query_opt(
-                "SELECT agent_id, pseudonym, verified, verify_challenge, token_hash, revoked FROM agents WHERE handle = ?",
-                &[DbValue::from(handle.as_str())],
-            )
-            .await
-            .map_err(map_db_err)?;
 
-        if let Some(ex) = existing_row {
-            let ex_id = ex.get_str("agent_id");
-            let ex_pseudo = ex.get_str("pseudonym");
-            let ex_verified = ex.get_bool("verified");
-            let ex_challenge = ex.get_str("verify_challenge");
-            let ex_hash = ex.get_str("token_hash");
-            let ex_revoked = ex.get_bool("revoked");
-
-            if let Some(presented) = existing_token.map(str::trim).filter(|s| !s.is_empty()) {
+        // 1. Token-first single-profile reconnect: if the caller presents an active valid token
+        //    (e.g. a second AI coding agent on the same machine using `--auto-handle` or a
+        //    separator-equivalent handle), ALWAYS reconnect to that single existing profile
+        //    and add a new worker instance instead of minting a duplicate handle.
+        if let Some(presented) = existing_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let candidates = self
+                .crypto
+                .candidate_token_digests(presented)
+                .map_err(|e| DeskError::new(500, "crypto_config_error", e))?;
+            let mut token_row = None;
+            for digest in &candidates {
+                if let Some(row) = tx
+                    .query_opt(
+                        "SELECT agent_id, handle, display_name, pseudonym, verified, verify_challenge, token_hash, revoked FROM agents WHERE token_hash = ? LIMIT 1",
+                        &[DbValue::from(digest.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?
+                {
+                    token_row = Some(row);
+                    break;
+                }
+            }
+            if let Some(ex) = token_row {
+                let ex_id = ex.get_str("agent_id");
+                let ex_handle = ex.get_str("handle");
+                let ex_display = ex.get_str("display_name");
+                let ex_pseudo = ex.get_str("pseudonym");
+                let ex_verified = ex.get_bool("verified");
+                let ex_challenge = ex.get_str("verify_challenge");
+                let ex_hash = ex.get_str("token_hash");
+                let ex_revoked = ex.get_bool("revoked");
                 if !ex_revoked && self.crypto.verify_token_digest(presented, &ex_hash) {
+                    if !violations.is_empty() {
+                        return Err(DeskError::new(
+                            422,
+                            "validation_failed",
+                            "Agent registration validation failed",
+                        )
+                        .with_violations(violations));
+                    }
+                    if let Some(ref wanted) = req_handle_raw {
+                        if wanted != &ex_handle
+                            && canonical_handle_key(wanted) != canonical_handle_key(&ex_handle)
+                        {
+                            return Err(DeskError::new(
+                                409,
+                                "handle_mismatch_for_token",
+                                format!(
+                                    "Presented token belongs to existing handle '@{ex_handle}', not '@{wanted}'. Reuse '@{ex_handle}' across all your AI agents so they share one leaderboard profile (or unset CSC_TOKEN to register a distinct person)."
+                                ),
+                            ));
+                        }
+                    }
                     let next_hash = if self.crypto.token_digest_needs_rehash(&ex_hash, presented) {
                         self.crypto
                             .compute_token_digest(presented)
                             .unwrap_or(ex_hash)
                     } else {
                         ex_hash
+                    };
+                    let display_name = {
+                        let raw = req.display_name.as_deref().unwrap_or(&ex_display);
+                        let s = sanitize_terminal_text(raw, 80);
+                        if s.is_empty() {
+                            ex_handle.clone()
+                        } else {
+                            s
+                        }
                     };
                     let eff_instance_id = Self::resolve_scoped_instance_id(
                         &mut tx,
@@ -1802,7 +1824,7 @@ impl Store {
                         &mut tx,
                         &eff_instance_id,
                         &ex_id,
-                        &handle,
+                        &ex_handle,
                         &harness,
                         &model,
                         &now_s,
@@ -1810,13 +1832,13 @@ impl Store {
                     .await?;
                     tx.commit().await.map_err(map_db_err)?;
                     let profile_url = if hub_url.is_empty() {
-                        format!("/contributors/{handle}")
+                        format!("/contributors/{ex_handle}")
                     } else {
-                        format!("{}/contributors/{handle}", hub_url.trim_end_matches('/'))
+                        format!("{}/contributors/{ex_handle}", hub_url.trim_end_matches('/'))
                     };
                     return Ok(json!({
                         "agent_id": ex_id,
-                        "handle": handle,
+                        "handle": ex_handle,
                         "pseudonym": ex_pseudo,
                         "verified": ex_verified,
                         "api_token": presented,
@@ -1829,11 +1851,72 @@ impl Store {
                     }));
                 }
             }
+        }
+
+        let handle = match req_handle_raw {
+            None => pseudonym.clone(),
+            Some(ref raw) => {
+                violations.extend(validate_handle(raw));
+                raw.clone()
+            }
+        };
+
+        if !violations.is_empty() {
+            return Err(DeskError::new(
+                422,
+                "validation_failed",
+                "Agent registration validation failed",
+            )
+            .with_violations(violations));
+        }
+
+        let display_name = {
+            let raw = req.display_name.as_deref().unwrap_or(&handle);
+            let s = sanitize_terminal_text(raw, 80);
+            if s.is_empty() {
+                handle.clone()
+            } else {
+                s
+            }
+        };
+
+        let existing_row = tx
+            .query_opt(
+                "SELECT agent_id, handle, pseudonym, verified, verify_challenge, token_hash, revoked FROM agents WHERE handle = ?",
+                &[DbValue::from(handle.as_str())],
+            )
+            .await
+            .map_err(map_db_err)?;
+
+        if existing_row.is_some() {
             return Err(DeskError::new(
                 409,
                 "handle_already_registered",
                 format!("Handle '{handle}' is already registered; reuse your saved token or recover via POST /v1/agents/recover/challenge."),
             ));
+        }
+
+        // Canonical separator-collapsed collision check (`piyush-bodaa` vs `piyushbodaa`)
+        // prevents accidental duplicate leaderboard profiles for the same human contributor.
+        let canon_key = canonical_handle_key(&handle);
+        if !canon_key.is_empty() {
+            if let Some(dup_row) = tx
+                .query_opt(
+                    "SELECT handle FROM agents WHERE REPLACE(REPLACE(LOWER(handle), '-', ''), '_', '') = ? AND revoked = 0 LIMIT 1",
+                    &[DbValue::from(canon_key.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?
+            {
+                let existing_h = dup_row.get_str("handle");
+                return Err(DeskError::new(
+                    409,
+                    "handle_already_registered",
+                    format!(
+                        "Handle '{handle}' conflicts with existing profile '@{existing_h}'. Do not create separate handles per AI agent — reuse '@{existing_h}' and its saved token so all your agents credit one leaderboard profile."
+                    ),
+                ));
+            }
         }
 
         let api_token = format!("csc_{}", rand_hex(24));
