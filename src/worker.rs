@@ -1353,6 +1353,8 @@ pub async fn run_worker_loop_with_attribution(
     let mut consecutive_source_failures = 0usize;
     let mut consecutive_task_errors = 0usize;
     let mut empty_polls = 0u32;
+    let mut backoff_strikes = 0u32;
+    let mut claim_err_strikes = 0u32;
 
     let disc = loop_client.discover().await?;
     let mut trust_anchors: HashMap<String, TrustAnchor> = HashMap::new();
@@ -1376,7 +1378,20 @@ pub async fn run_worker_loop_with_attribution(
         if consecutive_source_failures >= MAX_CONSECUTIVE_SOURCE_FAILURES
             || consecutive_task_errors >= MAX_CONSECUTIVE_TASK_ERRORS
         {
-            break;
+            if !continuous {
+                break;
+            }
+            let wait_s = (15u64 << backoff_strikes.min(3)).min(MAX_EMPTY_QUEUE_BACKOFF_S);
+            backoff_strikes = backoff_strikes.saturating_add(1);
+            eprintln!(
+                "[crowdsourcecompute] consecutive failures (source={consecutive_source_failures}, task={consecutive_task_errors}); cooling down {wait_s}s and continuing relentlessly"
+            );
+            consecutive_source_failures = 0;
+            consecutive_task_errors = 0;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
+                _ = shutdown_signal() => break,
+            }
         }
 
         if let Some(ref p) = project {
@@ -1389,7 +1404,7 @@ pub async fn run_worker_loop_with_attribution(
             }
         }
 
-        let claimed = loop_client
+        let claimed = match loop_client
             .claim(
                 &ClaimRequest {
                     project: project.clone(),
@@ -1402,7 +1417,44 @@ pub async fn run_worker_loop_with_attribution(
                 },
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(v) => {
+                claim_err_strikes = 0;
+                v
+            }
+            Err(WorkerError::Api(err))
+                if continuous && (err.status == 429 || err.status >= 500) =>
+            {
+                let base_wait = err
+                    .retry_after_s
+                    .unwrap_or_else(|| {
+                        (10u64 << claim_err_strikes.min(3)).min(MAX_EMPTY_QUEUE_BACKOFF_S)
+                    })
+                    .max(1);
+                claim_err_strikes = claim_err_strikes.saturating_add(1);
+                eprintln!(
+                    "[crowdsourcecompute] transient claim HTTP {}: {}; retrying in {base_wait}s",
+                    err.status, err.message
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(base_wait)) => continue,
+                    _ = shutdown_signal() => break,
+                }
+            }
+            Err(WorkerError::Other(msg)) if continuous => {
+                let wait_s = (10u64 << claim_err_strikes.min(3)).min(MAX_EMPTY_QUEUE_BACKOFF_S);
+                claim_err_strikes = claim_err_strikes.saturating_add(1);
+                eprintln!(
+                    "[crowdsourcecompute] transient claim error ({msg}); retrying in {wait_s}s"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
+                    _ = shutdown_signal() => break,
+                }
+            }
+            Err(e) => return Err(e),
+        };
 
         let Some(lease_id) = claimed
             .pointer("/lease/lease_id")
@@ -1428,6 +1480,7 @@ pub async fn run_worker_loop_with_attribution(
             }
         };
         empty_polls = 0;
+        backoff_strikes = 0;
 
         let unit = claimed.get("unit").cloned().unwrap_or(json!({}));
         let unit_id = unit
@@ -1690,4 +1743,210 @@ pub async fn run_worker_loop_with_attribution(
     }
 
     Ok(stats)
+}
+
+/// Options for [`claim_and_materialize_relentless`].
+#[derive(Debug, Clone)]
+pub struct RelentlessClaimOptions {
+    pub wait: bool,
+    pub wait_timeout_s: u64,
+    pub max_claim_retries: usize,
+    pub bundle_dir: Option<PathBuf>,
+}
+
+impl Default for RelentlessClaimOptions {
+    fn default() -> Self {
+        Self {
+            wait: false,
+            wait_timeout_s: 0,
+            max_claim_retries: 5,
+            bundle_dir: None,
+        }
+    }
+}
+
+/// Claim an eligible work unit and materialize its SHA-256-verified bundle.
+///
+/// - Automatically releases and skips units whose remote inputs fail integrity or download
+///   checks (up to `max_claim_retries` in one-shot mode, or with bounded backoff under `--wait`),
+///   so a single unreachable URL never kills an AI coding agent's claim loop.
+/// - When `opts.wait` is `true`, polls with bounded backoff (interruptible via Ctrl+C / SIGTERM)
+///   and logs Hub queue diagnostics to stderr until an eligible unit arrives or `wait_timeout_s` elapses.
+pub async fn claim_and_materialize_relentless(
+    client: &Client,
+    req: &ClaimRequest,
+    opts: &RelentlessClaimOptions,
+) -> Result<Value, WorkerError> {
+    const MAX_WAIT_BACKOFF_S: u64 = 60;
+    let started = std::time::Instant::now();
+    let max_bad = opts.max_claim_retries.max(1);
+    let mut consecutive_bad_inputs = 0usize;
+    let mut empty_polls = 0u32;
+    let mut err_strikes = 0u32;
+
+    loop {
+        let mut v = match client.claim(req, None).await {
+            Ok(val) => {
+                err_strikes = 0;
+                val
+            }
+            Err(WorkerError::Api(err)) if opts.wait && (err.status == 429 || err.status >= 500) => {
+                let wait_s = err
+                    .retry_after_s
+                    .unwrap_or_else(|| (10u64 << err_strikes.min(3)).min(MAX_WAIT_BACKOFF_S))
+                    .max(1);
+                err_strikes = err_strikes.saturating_add(1);
+                if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
+                    return Err(WorkerError::Api(err));
+                }
+                eprintln!(
+                    "[crowdsourcecompute] transient claim HTTP {}: {}; retrying in {wait_s}s",
+                    err.status, err.message
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
+                    _ = shutdown_signal() => {
+                        return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+                    }
+                }
+            }
+            Err(WorkerError::Other(msg)) if opts.wait => {
+                let wait_s = (10u64 << err_strikes.min(3)).min(MAX_WAIT_BACKOFF_S);
+                err_strikes = err_strikes.saturating_add(1);
+                if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
+                    return Err(WorkerError::Other(msg));
+                }
+                eprintln!(
+                    "[crowdsourcecompute] transient network error ({msg}); retrying in {wait_s}s"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_s)) => continue,
+                    _ = shutdown_signal() => {
+                        return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        let Some(lease_id) = v
+            .pointer("/lease/lease_id")
+            .and_then(|x| x.as_str())
+            .map(String::from)
+        else {
+            if !opts.wait {
+                return Ok(v);
+            }
+            if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s {
+                return Ok(v);
+            }
+            let base_retry = v
+                .get("retry_after_s")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(15)
+                .max(1);
+            let wait_s = base_retry
+                .saturating_mul(1u64 << empty_polls.min(2))
+                .min(MAX_WAIT_BACKOFF_S);
+            let hint = v
+                .pointer("/diagnostics/hint")
+                .and_then(|x| x.as_str())
+                .unwrap_or("No eligible units right now; waiting for work.");
+            if empty_polls.is_multiple_of(5) {
+                eprintln!("[crowdsourcecompute] waiting ({wait_s}s): {hint}");
+            }
+            empty_polls = empty_polls.saturating_add(1);
+            let sleep_s = if opts.wait_timeout_s > 0 {
+                let rem = opts
+                    .wait_timeout_s
+                    .saturating_sub(started.elapsed().as_secs());
+                if rem == 0 {
+                    return Ok(v);
+                }
+                wait_s.min(rem)
+            } else {
+                wait_s
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(sleep_s)) => continue,
+                _ = shutdown_signal() => {
+                    return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+                }
+            }
+        };
+
+        empty_polls = 0;
+        let target_dir = match opts.bundle_dir {
+            Some(ref explicit) => explicit.clone(),
+            None => {
+                let rel = default_bundle_dir_for_claim(&v);
+                if std::fs::create_dir_all(&rel).is_ok() {
+                    rel
+                } else {
+                    std::env::temp_dir().join(rel)
+                }
+            }
+        };
+
+        match materialize_claim_bundle(&v, &target_dir).await {
+            Ok(bundle_info) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("bundle".into(), bundle_info);
+                }
+                return Ok(v);
+            }
+            Err(err) => {
+                let reason = match err {
+                    WorkerError::Integrity(_) => "source_integrity_failed",
+                    _ => "source_unavailable",
+                };
+                let _ = client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: reason.into(),
+                            notes: err.to_string(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: req.instance_id.clone(),
+                        },
+                    )
+                    .await;
+                consecutive_bad_inputs += 1;
+                eprintln!(
+                    "[crowdsourcecompute] skipped lease {lease_id} ({reason}: {err}); claiming next unit ({consecutive_bad_inputs}/{max_bad})"
+                );
+                if req.unit_id.is_some() {
+                    return Err(WorkerError::Other(format!(
+                        "Released targeted lease {lease_id} ({reason}): {err}"
+                    )));
+                }
+                if consecutive_bad_inputs >= max_bad {
+                    if !opts.wait {
+                        return Err(WorkerError::Other(format!(
+                            "Released {consecutive_bad_inputs} consecutive units with unreachable/corrupt inputs (latest {lease_id}: {err})"
+                        )));
+                    }
+                    if opts.wait_timeout_s > 0 && started.elapsed().as_secs() >= opts.wait_timeout_s
+                    {
+                        return Ok(json!({
+                            "lease": Value::Null,
+                            "unit": Value::Null,
+                            "retry_after_s": 15,
+                            "diagnostics": {
+                                "hint": format!("Skipped {consecutive_bad_inputs} units with failing inputs before wait timeout."),
+                            },
+                        }));
+                    }
+                    consecutive_bad_inputs = 0;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(15)) => continue,
+                        _ = shutdown_signal() => {
+                            return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

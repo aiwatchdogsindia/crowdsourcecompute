@@ -9,9 +9,10 @@ use crate::models::{
 };
 use crate::store::Store;
 use crate::worker::{
-    default_bundle_dir_for_claim, detect_coding_agent_harness, detect_coding_agent_model,
-    detect_public_github_handle, load_credentials, materialize_claim_bundle, resolve_instance_id,
-    run_worker_loop_with_attribution, save_credentials, Client, StopNoticeError, WorkerError,
+    claim_and_materialize_relentless, detect_coding_agent_harness, detect_coding_agent_model,
+    detect_public_github_handle, load_credentials, resolve_instance_id,
+    run_worker_loop_with_attribution, save_credentials, Client, RelentlessClaimOptions,
+    StopNoticeError, WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -183,6 +184,15 @@ pub enum Commands {
         /// Coding-agent model attribution for this lease (auto-detected from env when omitted)
         #[arg(long)]
         model: Option<String>,
+        /// Keep polling with bounded backoff when no unit is immediately eligible until one arrives (Ctrl+C to stop)
+        #[arg(long)]
+        wait: bool,
+        /// Optional timeout in seconds for --wait (0 = wait indefinitely)
+        #[arg(long, default_value_t = 0)]
+        wait_timeout: u64,
+        /// Automatically release & skip units whose inputs fail download or SHA-256 up to N times
+        #[arg(long, default_value_t = 5)]
+        max_claim_retries: usize,
     },
     /// Send a lease heartbeat and live whisper
     Beat {
@@ -644,6 +654,9 @@ pub async fn run() -> Result<u8, String> {
             instance_id,
             harness,
             model,
+            wait,
+            wait_timeout,
+            max_claim_retries,
         } => {
             let eff_harness = harness.or_else(detect_coding_agent_harness);
             let eff_model = model.or_else(detect_coding_agent_model);
@@ -669,62 +682,14 @@ pub async fn run() -> Result<u8, String> {
                 harness: eff_harness,
                 model: eff_model,
             };
-            match client.claim(&req, None).await {
-                Ok(mut v) => {
-                    if let Some(lease_id) = v
-                        .pointer("/lease/lease_id")
-                        .and_then(|x| x.as_str())
-                        .map(String::from)
-                    {
-                        let target_dir = match bundle_dir {
-                            Some(explicit) => explicit,
-                            None => {
-                                let rel = default_bundle_dir_for_claim(&v);
-                                if std::fs::create_dir_all(&rel).is_ok() {
-                                    rel
-                                } else {
-                                    std::env::temp_dir().join(rel)
-                                }
-                            }
-                        };
-                        match materialize_claim_bundle(&v, &target_dir).await {
-                            Ok(bundle_info) => {
-                                if let Some(obj) = v.as_object_mut() {
-                                    obj.insert("bundle".into(), bundle_info);
-                                }
-                            }
-                            Err(WorkerError::Integrity(err)) => {
-                                let _ = client
-                                    .release(
-                                        &lease_id,
-                                        &ReleaseRequest {
-                                            reason: "source_integrity_failed".into(),
-                                            notes: err.to_string(),
-                                            program_sha256: None,
-                                            forecast: None,
-                                            instance_id: Some(eff_instance_id.clone()),
-                                        },
-                                    )
-                                    .await;
-                                return Err(format!("Released lease {lease_id}: {err}"));
-                            }
-                            Err(err) => {
-                                let _ = client
-                                    .release(
-                                        &lease_id,
-                                        &ReleaseRequest {
-                                            reason: "source_unavailable".into(),
-                                            notes: err.to_string(),
-                                            program_sha256: None,
-                                            forecast: None,
-                                            instance_id: Some(eff_instance_id.clone()),
-                                        },
-                                    )
-                                    .await;
-                                return Err(format!("Released lease {lease_id}: {err}"));
-                            }
-                        }
-                    }
+            let claim_opts = RelentlessClaimOptions {
+                wait,
+                wait_timeout_s: wait_timeout,
+                max_claim_retries,
+                bundle_dir,
+            };
+            match claim_and_materialize_relentless(&client, &req, &claim_opts).await {
+                Ok(v) => {
                     jprint(&v);
                     Ok(0)
                 }

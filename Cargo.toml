@@ -1,6 +1,6 @@
 [package]
 name = "crowdsourcecompute"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 rust-version = "1.94"
 description = "CrowdsourceCompute Protocol (crowdsourcecompute/1.0): Production Rust Operating System, Dual Postgres+SQLite Hub Engine, Verifiers, Worker SDK & CLI for crowdsourcing verified AI agent and volunteer compute on any open-source project."

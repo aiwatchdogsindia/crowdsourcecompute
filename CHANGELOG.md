@@ -4,6 +4,18 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-05
+
+### Added
+- **Relentless Coding-Agent Claim & Polling (`--wait` / `--wait-timeout` / `--max-claim-retries`):** `crowdsourcecompute claim` now automatically skips units whose remote inputs fail download or SHA-256 verification (releasing honestly and claiming the next open unit), and supports `--wait` to poll with bounded backoff and structured queue diagnostics until work arrives.
+- **Structured Empty-Queue Diagnostics:** `POST /v1/desk/claim` now returns caller-eligible `open_units`, `total_open_units`, and a `diagnostics` breakdown (`in_cooldown_for_agent`, `excluded_for_agent`, `delayed_backoff`, `diversity_blocked`, `concurrency_capped`, `capability_mismatch`, `hint`) whenever `lease` is `null`.
+- **Poison-Pill Auto-Quarantine & TTL-Bounded Exclusions (Schema v4):** Added `unit_exclusions.expires_at` (default 24h TTL, pruned by `reap_expired`) and automatic transition of unworkable units to `quarantined` + Graveyard after `poison_pill_distinct_agents` (default 3) distinct agents report deterministic failure or `max_total_retries` (default 15) failed attempts/timeouts.
+
+### Fixed
+- **Fixed `LIMIT 64` Queue Starvation in `claim_unit`:** Replaced fixed 64-row scan with keyset-paginated batch scanning (up to 30,000 units) prioritizing untouched (`retry_count == 0`) units ahead of failing retry units so >64 ineligible verification/filtered units never starve eligible work.
+- **Stopped Permanent Lockout on Transient Errors:** Moved `source_unavailable` out of permanent `unit_exclusions` into short `transient_cooldown_s` (default 5m) cooldowns, and added per-agent cooldown + exponential backoff + retry tracking on lease expiry (`expire_stale_leases`) to stop infinite TTL re-claim loops.
+- **Relentless Continuous Worker Loop:** `run_worker_loop_with_attribution` with `--continuous` now backs off and resumes on consecutive source/task errors or transient 429/5xx claim errors instead of terminating after 5 source failures.
+
 ## [2.1.0] - 2026-12-05
 
 ### Added

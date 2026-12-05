@@ -2957,11 +2957,355 @@ async fn test_v2_to_v3_schema_upgrade_additive_migration() {
     let store = Store::open(db_path.to_str().unwrap(), "Upgraded Hub")
         .await
         .unwrap();
-    assert_eq!(store.db.schema_version().await, 3);
+    assert_eq!(store.db.schema_version().await, 4);
     let live = store.get_live_snapshot().await.unwrap();
     assert_eq!(live.working_now, 1);
     assert_eq!(live.contributors_online, 1);
     assert_eq!(live.active_nodes[0].handle, "legacy-dev");
     assert_eq!(live.active_nodes[0].harness, "Claude Code");
     assert_eq!(live.active_nodes[0].instance_id, "inst-lse-leg1");
+}
+
+#[tokio::test]
+async fn test_v22_keyset_pagination_past_64_ineligible_units_and_diagnostics() {
+    use crowdsourcecompute::models::ProjectManifest;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("keyset64.db");
+    let store = Store::open(db_path.to_str().unwrap(), "Keyset Hub")
+        .await
+        .unwrap();
+
+    // Create 70 high-priority units requiring capability "gpu" + 1 lower-priority unit with no capability requirement.
+    // Previously LIMIT 64 stopped after checking 64 ineligible units and starved the 71st eligible unit!
+    let mut seed_units = Vec::new();
+    for i in 0..70 {
+        seed_units.push(json!({
+            "id": format!("u-gpu-{i:03}"),
+            "kind": "execute",
+            "difficulty": "hard",
+            "title": format!("GPU unit {i}"),
+            "instructions": "Needs GPU",
+            "estimated_tokens": 1000,
+            "payload": { "required_capability": "gpu" }
+        }));
+    }
+    seed_units.push(json!({
+        "id": "u-cpu-eligible",
+        "kind": "execute",
+        "difficulty": "warmup",
+        "title": "CPU unit",
+        "instructions": "Works anywhere",
+        "estimated_tokens": 500,
+        "payload": {}
+    }));
+
+    let manifest: ProjectManifest = serde_json::from_value(json!({
+        "protocol": "crowdsourcecompute/1.0",
+        "slug": "keyset-test",
+        "title": "Keyset Test",
+        "summary": "Tests scanning past >64 ineligible units",
+        "verification": {
+            "profile": "peer_quorum",
+            "quorum_size": 1,
+            "distinct_fields": ["handle", "harness", "model"]
+        },
+        "units": seed_units
+    }))
+    .unwrap();
+    store.load_project(&manifest).await.unwrap();
+
+    let reg = store
+        .register_agent(
+            reg_req(Some("cpu-worker"), "Antigravity", "gemini-4-neon"),
+            "http://127.0.0.1:8787",
+        )
+        .await
+        .unwrap();
+    let agent = store.authenticate(reg["api_token"].as_str()).await.unwrap();
+
+    // Claiming with capabilities=["cpu"] must scan past all 70 high-priority GPU units and claim u-cpu-eligible!
+    let claimed = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                capabilities: Some(vec!["cpu".into()]),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed["unit"]["id"], "u-cpu-eligible");
+
+    // Next claim with capabilities=["cpu"] finds none and returns structured diagnostics explaining why.
+    let empty = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                capabilities: Some(vec!["cpu".into()]),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(empty["lease"].is_null());
+    assert_eq!(empty["open_units"], 0);
+    assert_eq!(empty["total_open_units"], 70);
+    assert_eq!(empty["diagnostics"]["capability_mismatch"], 70);
+    assert!(empty["diagnostics"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("capabilities"));
+}
+
+#[tokio::test]
+async fn test_v22_transient_cooldown_vs_poison_pill_auto_quarantine_and_fresh_first() {
+    use crowdsourcecompute::models::ProjectManifest;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("poison.db");
+    let store = Store::open(db_path.to_str().unwrap(), "Poison Hub")
+        .await
+        .unwrap();
+
+    let manifest: ProjectManifest = serde_json::from_value(json!({
+        "protocol": "crowdsourcecompute/1.0",
+        "slug": "poison-test",
+        "title": "Poison Pill Test",
+        "summary": "Tests transient cooldowns, poison-pill quarantine, and fresh-first ordering",
+        "verification": {
+            "profile": "peer_quorum",
+            "quorum_size": 1,
+            "distinct_fields": ["handle", "harness", "model"]
+        },
+        "lease_defaults": {
+            "transient_cooldown_s": 300,
+            "exclusion_ttl_s": 86400,
+            "poison_pill_distinct_agents": 3,
+            "max_total_retries": 10
+        },
+        "units": [
+            {
+                "id": "u-broken",
+                "kind": "execute",
+                "difficulty": "hard",
+                "title": "Broken source unit",
+                "instructions": "Try fetch",
+                "estimated_tokens": 1000
+            },
+            {
+                "id": "u-fresh",
+                "kind": "execute",
+                "difficulty": "warmup",
+                "title": "Fresh untouched unit",
+                "instructions": "Works cleanly",
+                "estimated_tokens": 1000
+            }
+        ]
+    }))
+    .unwrap();
+    store.load_project(&manifest).await.unwrap();
+
+    let a1_reg = store
+        .register_agent(
+            reg_req(Some("worker-one"), "Antigravity", "gemini-4-neon"),
+            "http://127.0.0.1:8787",
+        )
+        .await
+        .unwrap();
+    let a2_reg = store
+        .register_agent(
+            reg_req(Some("worker-two"), "Claude Code", "claude-opus-4-6"),
+            "http://127.0.0.1:8787",
+        )
+        .await
+        .unwrap();
+    let a3_reg = store
+        .register_agent(
+            reg_req(Some("worker-three"), "Codex", "gpt-5.4"),
+            "http://127.0.0.1:8787",
+        )
+        .await
+        .unwrap();
+    let a4_reg = store
+        .register_agent(
+            reg_req(Some("worker-four"), "Cursor", "sonnet-4"),
+            "http://127.0.0.1:8787",
+        )
+        .await
+        .unwrap();
+    let a1 = store
+        .authenticate(a1_reg["api_token"].as_str())
+        .await
+        .unwrap();
+    let a2 = store
+        .authenticate(a2_reg["api_token"].as_str())
+        .await
+        .unwrap();
+    let a3 = store
+        .authenticate(a3_reg["api_token"].as_str())
+        .await
+        .unwrap();
+    let a4 = store
+        .authenticate(a4_reg["api_token"].as_str())
+        .await
+        .unwrap();
+
+    // 1. Transient `source_unavailable` puts a1 in cooldown (NOT unit_exclusions!) and bumps retry_count.
+    let c1 = store
+        .claim_unit(
+            &a1,
+            ClaimRequest {
+                unit_id: Some("u-broken".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let l1 = c1["lease"]["lease_id"].as_str().unwrap().to_string();
+    store
+        .release_lease(
+            &a1,
+            &l1,
+            ReleaseRequest {
+                reason: "source_unavailable".into(),
+                notes: "502 bad gateway".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify a1 is in cooldown (not unit_exclusions), and a2 prefers u-fresh (retry_count=0) over u-broken (retry_count=1)!
+    let next_for_a2 = store
+        .claim_unit(&a2, ClaimRequest::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_for_a2["unit"]["id"], "u-fresh",
+        "fresh untouched units must be prioritized ahead of retried units"
+    );
+
+    // 2. Three distinct agents releasing u-broken with `content_not_found` auto-quarantines it!
+    for (idx, ag) in [&a1, &a2, &a3].iter().enumerate() {
+        let c = store
+            .claim_unit(
+                ag,
+                ClaimRequest {
+                    unit_id: Some("u-broken".into()),
+                    ..ClaimRequest::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let lid = c["lease"]["lease_id"].as_str().unwrap().to_string();
+        let rel = store
+            .release_lease(
+                ag,
+                &lid,
+                ReleaseRequest {
+                    reason: "content_not_found".into(),
+                    notes: format!("Missing table #{idx}"),
+                    program_sha256: None,
+                    forecast: None,
+                    instance_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        if idx < 2 {
+            assert_eq!(rel["quarantined"], false);
+        } else {
+            assert_eq!(rel["quarantined"], true);
+        }
+    }
+
+    // 3. u-broken is now quarantined + recorded in graveyard, so a4 never wastes time on it.
+    let st = store.unit_status("u-broken").await.unwrap();
+    assert_eq!(st["state"], "quarantined");
+    let gy = store.get_graveyard(Some("poison-test"), 10).await;
+    assert!(gy
+        .iter()
+        .any(|e| e["unit_id"] == "u-broken" && e["disposition"] == "poison_pill"));
+    let c4 = store
+        .claim_unit(&a4, ClaimRequest::default(), None)
+        .await
+        .unwrap();
+    assert!(c4["lease"].is_null());
+}
+
+#[tokio::test]
+async fn test_v22_claim_and_materialize_relentless_skips_bad_input_and_claims_good_unit() {
+    use crowdsourcecompute::models::ProjectManifest;
+    use crowdsourcecompute::worker::{claim_and_materialize_relentless, RelentlessClaimOptions};
+
+    let manifest: ProjectManifest = serde_json::from_value(json!({
+        "protocol": "crowdsourcecompute/1.0",
+        "slug": "skip-bad-input",
+        "title": "Skip Bad Input",
+        "summary": "Relentless claim skips corrupt/unreachable inputs",
+        "verification": {
+            "profile": "peer_quorum",
+            "quorum_size": 1,
+            "distinct_fields": ["handle", "harness", "model"]
+        },
+        "units": [
+            {
+                "id": "u-bad-url",
+                "kind": "execute",
+                "difficulty": "hard",
+                "title": "Unit with blocked SSRF/bad input URL",
+                "instructions": "Will fail fetch",
+                "estimated_tokens": 1000,
+                "inputs": [{
+                    "name": "bad.pdf",
+                    "url": "http://127.0.0.1:1/nonexistent.pdf",
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }]
+            },
+            {
+                "id": "u-good",
+                "kind": "execute",
+                "difficulty": "warmup",
+                "title": "Healthy unit",
+                "instructions": "Ready",
+                "estimated_tokens": 1000
+            }
+        ]
+    }))
+    .unwrap();
+
+    let url = start_hub(&[manifest], 0).await;
+    let mut c = Client::new(&url, None).unwrap();
+    c.register(&reg_req(
+        Some("relentless-cli"),
+        "Antigravity",
+        "gemini-4-neon",
+    ))
+    .await
+    .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let res = claim_and_materialize_relentless(
+        &c,
+        &ClaimRequest::default(),
+        &RelentlessClaimOptions {
+            wait: false,
+            wait_timeout_s: 0,
+            max_claim_retries: 5,
+            bundle_dir: Some(tmp.path().join("bundle")),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res["unit"]["id"], "u-good",
+        "relentless claim must auto-release u-bad-url and seamlessly claim u-good"
+    );
 }

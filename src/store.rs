@@ -14,8 +14,8 @@ use crate::models::{
     validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest, ClaimRequest, HubEvent,
     LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant, ProjectManifest,
     RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput, UsageReportRequest,
-    VerifyHandleRequest, DIFFICULTIES, PERMANENT_SKIP_RELEASE_REASONS, RELEASE_REASONS,
-    TERMINAL_UNIT_STATES, UNIT_KINDS,
+    VerifyHandleRequest, DIFFICULTIES, PERMANENT_SKIP_RELEASE_REASONS, POISON_PILL_RELEASE_REASONS,
+    RELEASE_REASONS, TERMINAL_UNIT_STATES, UNIT_KINDS,
 };
 use crate::sse::SseBroker;
 use crate::verifiers::{
@@ -94,7 +94,7 @@ impl DeskError {
 }
 
 const PG_CSC_SCHEMA_ADVISORY_LOCK_KEY: i64 = 74_829_101;
-const CSC_SCHEMA_VERSION: i64 = 3;
+const CSC_SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -302,8 +302,11 @@ CREATE TABLE IF NOT EXISTS unit_exclusions (
     unit_id TEXT NOT NULL,
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (agent_id, unit_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_unit_exclusions_exp ON unit_exclusions(expires_at);
 
 CREATE TABLE IF NOT EXISTS recovery_challenges (
     handle TEXT PRIMARY KEY,
@@ -702,6 +705,7 @@ impl Store {
             "ALTER TABLE leases ADD COLUMN model TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE leases ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE submissions ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE unit_exclusions ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''",
         ] {
             if tx.is_postgres() {
                 let pg_alter = alter.replacen("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ", 1);
@@ -716,12 +720,18 @@ impl Store {
                 &[],
             )
             .await;
+        let _ = tx
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_unit_exclusions_exp ON unit_exclusions(expires_at)",
+                &[],
+            )
+            .await;
         let now_s = iso_utc(utc_now());
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
             &[
                 DbValue::Int(CSC_SCHEMA_VERSION),
-                DbValue::from("crowdsourcecompute_v3_multi_agent_instances"),
+                DbValue::from("crowdsourcecompute_v4_relentless_queue_hygiene"),
                 DbValue::from(now_s),
             ],
         )
@@ -817,6 +827,16 @@ impl Store {
             )
             .await
             .unwrap_or(0);
+        let pruned_exclusions = tx
+            .execute(
+                "DELETE FROM unit_exclusions WHERE (expires_at != '' AND expires_at <= ?) OR (expires_at = '' AND created_at <= ?)",
+                &[
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(cutoff_24h.as_str()),
+                ],
+            )
+            .await
+            .unwrap_or(0);
         let pruned_idem = tx
             .execute(
                 "DELETE FROM idempotency_cache WHERE created_at <= ?",
@@ -842,6 +862,7 @@ impl Store {
         Ok(json!({
             "expired_leases": expired_leases,
             "pruned_cooldowns": pruned_cooldowns,
+            "pruned_exclusions": pruned_exclusions,
             "pruned_idempotency_keys": pruned_idem,
             "pruned_recovery_challenges": pruned_rec,
             "pruned_rate_limit_buckets": pruned_rl,
@@ -986,18 +1007,22 @@ impl Store {
     }
 
     async fn expire_stale_leases(tx: &mut DbTx<'_>) -> Result<usize, DeskError> {
-        let now_s = iso_utc(utc_now());
+        let now_dt = utc_now();
+        let now_s = iso_utc(now_dt);
         let rows = tx
             .query_all(
-                "SELECT lease_id, unit_id FROM leases WHERE status = 'active' AND expires_at <= ?",
+                "SELECT lease_id, unit_id, agent_id, project_slug FROM leases WHERE status = 'active' AND expires_at <= ?",
                 &[DbValue::from(now_s.as_str())],
             )
             .await
             .map_err(map_db_err)?;
         let count = rows.len();
+        let mut manifest_cache: HashMap<String, ProjectManifest> = HashMap::new();
         for row in rows {
             let lid = row.get_str("lease_id");
             let uid = row.get_str("unit_id");
+            let aid = row.get_str("agent_id");
+            let pslug = row.get_str("project_slug");
             tx.execute(
                 "UPDATE leases SET status = 'expired' WHERE lease_id = ?",
                 &[DbValue::from(lid.as_str())],
@@ -1005,12 +1030,107 @@ impl Store {
             .await
             .map_err(map_db_err)?;
             Self::clear_instance_for_lease(tx, &lid, &now_s).await;
-            tx.execute(
-                "UPDATE units SET state = 'open', updated_at = ? WHERE unit_id = ? AND state = 'leased'",
-                &[DbValue::from(now_s.as_str()), DbValue::from(uid)],
-            )
-            .await
-            .map_err(map_db_err)?;
+
+            if !manifest_cache.contains_key(&pslug) {
+                if let Ok(m) = Self::get_manifest_tx(tx, &pslug).await {
+                    manifest_cache.insert(pslug.clone(), m);
+                }
+            }
+            let (transient_cd_s, max_retries) = manifest_cache
+                .get(&pslug)
+                .map(|m| {
+                    (
+                        m.lease_defaults.transient_cooldown_s.max(0),
+                        m.lease_defaults.max_total_retries.max(1),
+                    )
+                })
+                .unwrap_or((300, 15));
+
+            // Put the timed-out agent into a bounded cooldown so a crashing/stalling worker
+            // cannot re-claim the same unit every lease TTL in an infinite loop.
+            if !aid.is_empty() && transient_cd_s > 0 {
+                let cd_exp = iso_utc(now_dt + Duration::seconds(transient_cd_s));
+                let _ = tx
+                    .execute(
+                        "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(aid.as_str()),
+                            DbValue::from(uid.as_str()),
+                            DbValue::from(cd_exp),
+                        ],
+                    )
+                    .await;
+            }
+
+            let unit_meta = tx
+                .query_opt(
+                    "SELECT retry_count, program, title FROM units WHERE unit_id = ?",
+                    &[DbValue::from(uid.as_str())],
+                )
+                .await
+                .ok()
+                .flatten();
+            let next_retries = unit_meta
+                .as_ref()
+                .map(|r| r.get_i64("retry_count") + 1)
+                .unwrap_or(1);
+
+            if next_retries >= max_retries {
+                let affected = tx
+                    .execute(
+                        "UPDATE units SET state = 'quarantined', retry_count = ?, updated_at = ? WHERE unit_id = ? AND state = 'leased'",
+                        &[
+                            DbValue::Int(next_retries),
+                            DbValue::from(now_s.as_str()),
+                            DbValue::from(uid.as_str()),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
+                if affected > 0 {
+                    let prog = unit_meta
+                        .as_ref()
+                        .map(|r| r.get_str("program"))
+                        .unwrap_or_else(|| "main".to_string());
+                    let title = unit_meta
+                        .as_ref()
+                        .map(|r| r.get_str("title"))
+                        .unwrap_or_else(|| uid.clone());
+                    let entry_id = format!("gy-{}", rand_hex(6));
+                    let _ = tx
+                        .execute(
+                            "INSERT INTO graveyard (entry_id, project_slug, program, unit_id, disposition, summary, reason, evidence_ref, created_at) VALUES (?, ?, ?, ?, 'poison_pill', ?, ?, '', ?)",
+                            &[
+                                DbValue::from(entry_id),
+                                DbValue::from(pslug.as_str()),
+                                DbValue::from(prog),
+                                DbValue::from(uid.as_str()),
+                                DbValue::from(format!("Auto-quarantined after {next_retries} failed attempts ({title})")),
+                                DbValue::from("Exceeded max_total_retries via repeated lease expirations without settlement."),
+                                DbValue::from(now_s.as_str()),
+                            ],
+                        )
+                        .await;
+                }
+            } else {
+                let next_available_at = if next_retries >= 3 {
+                    let delay_s = (30i64 * (1i64 << (next_retries - 3).min(5))).min(900);
+                    iso_utc(now_dt + Duration::seconds(delay_s))
+                } else {
+                    String::new()
+                };
+                tx.execute(
+                    "UPDATE units SET state = 'open', retry_count = ?, available_at = ?, updated_at = ? WHERE unit_id = ? AND state = 'leased'",
+                    &[
+                        DbValue::Int(next_retries),
+                        DbValue::from(next_available_at),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(uid.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
+            }
         }
         Ok(count)
     }
@@ -2464,68 +2584,61 @@ impl Store {
 
         let now_dt = utc_now();
         let now_s = iso_utc(now_dt);
+        let legacy_excl_cutoff = iso_utc(now_dt - Duration::hours(24));
 
-        let mut sql = String::from(
-            "SELECT u.* FROM units u WHERE u.state = 'open' AND (u.available_at = '' OR u.available_at <= ?)",
+        let sort_tier_expr = if req.prefer_verify {
+            "CASE WHEN u.retry_count = 0 THEN 0 ELSE 1 END"
+        } else {
+            "(CASE WHEN u.kind IN ('verify','adjudicate') THEN 2 ELSE 0 END + CASE WHEN u.retry_count = 0 THEN 0 ELSE 1 END)"
+        };
+
+        let mut base_sql = format!(
+            "SELECT u.*, {sort_tier_expr} AS _sort_tier FROM units u WHERE u.state = 'open' AND (u.available_at = '' OR u.available_at <= ?)"
         );
-        let mut sql_params: Vec<DbValue> = vec![DbValue::from(now_s.as_str())];
+        let mut base_params: Vec<DbValue> = vec![DbValue::from(now_s.as_str())];
 
         if let Some(ref pf) = req.project {
-            sql.push_str(" AND u.project_slug = ?");
-            sql_params.push(DbValue::from(pf.as_str()));
+            base_sql.push_str(" AND u.project_slug = ?");
+            base_params.push(DbValue::from(pf.as_str()));
         }
         if let Some(ref uf) = req.unit_id {
-            sql.push_str(" AND u.unit_id = ?");
-            sql_params.push(DbValue::from(uf.as_str()));
+            base_sql.push_str(" AND u.unit_id = ?");
+            base_params.push(DbValue::from(uf.as_str()));
         } else {
-            sql.push_str(
+            base_sql.push_str(
                 " AND NOT EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?)",
             );
-            sql_params.push(DbValue::from(agent.agent_id.as_str()));
-            sql_params.push(DbValue::from(now_s.as_str()));
-            sql.push_str(
-                " AND NOT EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id)",
+            base_params.push(DbValue::from(agent.agent_id.as_str()));
+            base_params.push(DbValue::from(now_s.as_str()));
+            base_sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?)))",
             );
-            sql_params.push(DbValue::from(agent.agent_id.as_str()));
+            base_params.push(DbValue::from(agent.agent_id.as_str()));
+            base_params.push(DbValue::from(now_s.as_str()));
+            base_params.push(DbValue::from(legacy_excl_cutoff.as_str()));
         }
         if let Some(ref kf) = req.kinds {
             if !kf.is_empty() {
                 let ph = vec!["?"; kf.len()].join(",");
-                sql.push_str(&format!(" AND u.kind IN ({ph})"));
+                base_sql.push_str(&format!(" AND u.kind IN ({ph})"));
                 for k in kf {
-                    sql_params.push(DbValue::from(k.as_str()));
+                    base_params.push(DbValue::from(k.as_str()));
                 }
             }
         }
         if let Some(ref df) = req.difficulties {
             if !df.is_empty() {
                 let ph = vec!["?"; df.len()].join(",");
-                sql.push_str(&format!(" AND u.difficulty IN ({ph})"));
+                base_sql.push_str(&format!(" AND u.difficulty IN ({ph})"));
                 for d in df {
-                    sql_params.push(DbValue::from(d.as_str()));
+                    base_params.push(DbValue::from(d.as_str()));
                 }
             }
         }
         if let Some(mt) = req.max_estimated_tokens {
-            sql.push_str(" AND u.estimated_tokens <= ?");
-            sql_params.push(DbValue::Int(mt));
+            base_sql.push_str(" AND u.estimated_tokens <= ?");
+            base_params.push(DbValue::Int(mt));
         }
-
-        if req.prefer_verify {
-            sql.push_str(" ORDER BY u.priority_score DESC, u.created_at ASC LIMIT 64");
-        } else {
-            sql.push_str(
-                " ORDER BY CASE WHEN u.kind IN ('verify','adjudicate') THEN 0 ELSE 1 END DESC, u.priority_score DESC, u.created_at ASC LIMIT 64",
-            );
-        }
-
-        let candidates: Vec<UnitRow> = tx
-            .query_all(&sql, &sql_params)
-            .await
-            .map_err(map_db_err)?
-            .iter()
-            .map(db_row_to_unit)
-            .collect();
 
         let mut manifest_cache: HashMap<String, ProjectManifest> = HashMap::new();
         let candidate_part = Participant {
@@ -2544,99 +2657,227 @@ impl Store {
                 .collect()
         });
 
+        // Keyset-paginated scan so >64 ineligible verify/filtered units never starve eligible work.
+        const CLAIM_BATCH_SIZE: i64 = 120;
+        const MAX_CLAIM_SCAN_BATCHES: usize = 250;
+        let mut cursor: Option<(i64, i64, String, String)> = None;
         let mut picked: Option<(UnitRow, ProjectManifest)> = None;
-        for u in candidates {
-            if !manifest_cache.contains_key(&u.project_slug) {
-                let m = Self::get_manifest_tx(&mut tx, &u.project_slug).await?;
-                manifest_cache.insert(u.project_slug.clone(), m);
-            }
-            let proj = manifest_cache.get(&u.project_slug).unwrap();
+        let mut diag_concurrency_capped: i64 = 0;
+        let mut diag_capability_mismatch: i64 = 0;
+        let mut diag_diversity_blocked: i64 = 0;
 
-            if req.project.is_none() {
-                let proj_cap = effective_max_concurrent_per_agent(Some(
-                    proj.lease_defaults.max_concurrent_per_agent,
-                ));
-                if *active_by_project.get(&u.project_slug).unwrap_or(&0) >= proj_cap {
-                    continue;
+        'scan: for _ in 0..MAX_CLAIM_SCAN_BATCHES {
+            let mut qparams = base_params.clone();
+            let cursor_sql = if let Some((c_tier, c_prio, ref c_created, ref c_id)) = cursor {
+                qparams.push(DbValue::Int(c_tier));
+                qparams.push(DbValue::Int(c_tier));
+                qparams.push(DbValue::Int(c_prio));
+                qparams.push(DbValue::Int(c_tier));
+                qparams.push(DbValue::Int(c_prio));
+                qparams.push(DbValue::from(c_created.as_str()));
+                qparams.push(DbValue::Int(c_tier));
+                qparams.push(DbValue::Int(c_prio));
+                qparams.push(DbValue::from(c_created.as_str()));
+                qparams.push(DbValue::from(c_id.as_str()));
+                format!(
+                    " AND ({sort_tier_expr} > ? OR ({sort_tier_expr} = ? AND u.priority_score < ?) OR ({sort_tier_expr} = ? AND u.priority_score = ? AND u.created_at > ?) OR ({sort_tier_expr} = ? AND u.priority_score = ? AND u.created_at = ? AND u.unit_id > ?))"
+                )
+            } else {
+                String::new()
+            };
+            qparams.push(DbValue::Int(CLAIM_BATCH_SIZE));
+            let sql = format!(
+                "{base_sql}{cursor_sql} ORDER BY {sort_tier_expr} ASC, u.priority_score DESC, u.created_at ASC, u.unit_id ASC LIMIT ?"
+            );
+
+            let rows = tx.query_all(&sql, &qparams).await.map_err(map_db_err)?;
+            let fetched_len = rows.len() as i64;
+            let mut next_cursor: Option<(i64, i64, String, String)> = None;
+
+            for row in rows {
+                let tier = row.get_i64("_sort_tier");
+                let prio_score = row.get_i64("priority_score");
+                let created_at = row.get_str("created_at");
+                let u = db_row_to_unit(&row);
+                next_cursor = Some((tier, prio_score, created_at, u.unit_id.clone()));
+
+                if !manifest_cache.contains_key(&u.project_slug) {
+                    let m = Self::get_manifest_tx(&mut tx, &u.project_slug).await?;
+                    manifest_cache.insert(u.project_slug.clone(), m);
                 }
-            }
+                let proj = manifest_cache.get(&u.project_slug).unwrap();
 
-            if req_caps_set.is_some() || req.engine_versions.is_some() {
-                let pval: Value =
-                    serde_json::from_str(&u.payload_json).unwrap_or_else(|_| json!({}));
-                if let Some(ref caps_set) = req_caps_set {
-                    if let Some(req_cap) = pval
-                        .get("required_capability")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_lowercase())
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !caps_set.contains(&req_cap) {
-                            continue;
-                        }
+                if req.project.is_none() {
+                    let proj_cap = effective_max_concurrent_per_agent(Some(
+                        proj.lease_defaults.max_concurrent_per_agent,
+                    ));
+                    if *active_by_project.get(&u.project_slug).unwrap_or(&0) >= proj_cap {
+                        diag_concurrency_capped += 1;
+                        continue;
                     }
                 }
-                if let Some(ref eng_vers) = req.engine_versions {
-                    if let Some(eng) = pval
-                        .get("engine")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        match eng_vers.get(eng) {
-                            None => continue,
-                            Some(worker_ver) => {
-                                if let Some(unit_ver) = pval
-                                    .get("ruleset_version")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    if !worker_ver.eq_ignore_ascii_case(unit_ver) {
-                                        continue;
+
+                if req_caps_set.is_some() || req.engine_versions.is_some() {
+                    let pval: Value =
+                        serde_json::from_str(&u.payload_json).unwrap_or_else(|_| json!({}));
+                    if let Some(ref caps_set) = req_caps_set {
+                        if let Some(req_cap) = pval
+                            .get("required_capability")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_lowercase())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !caps_set.contains(&req_cap) {
+                                diag_capability_mismatch += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ref eng_vers) = req.engine_versions {
+                        if let Some(eng) = pval
+                            .get("engine")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match eng_vers.get(eng) {
+                                None => {
+                                    diag_capability_mismatch += 1;
+                                    continue;
+                                }
+                                Some(worker_ver) => {
+                                    if let Some(unit_ver) = pval
+                                        .get("ruleset_version")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        if !worker_ver.eq_ignore_ascii_case(unit_ver) {
+                                            diag_capability_mismatch += 1;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if matches!(u.kind.as_str(), "verify" | "adjudicate") {
-                if let Some(ref target_sub) = u.target_submission_id {
-                    let participants =
-                        Self::get_submission_participants(&mut tx, target_sub, None, true).await;
-                    if check_pairwise_diversity(
-                        &participants,
-                        &candidate_part,
-                        &proj.verification.distinct_fields,
-                    )
-                    .is_err()
-                    {
-                        continue;
+                if matches!(u.kind.as_str(), "verify" | "adjudicate") {
+                    if let Some(ref target_sub) = u.target_submission_id {
+                        let participants =
+                            Self::get_submission_participants(&mut tx, target_sub, None, true)
+                                .await;
+                        if check_pairwise_diversity(
+                            &participants,
+                            &candidate_part,
+                            &proj.verification.distinct_fields,
+                        )
+                        .is_err()
+                        {
+                            diag_diversity_blocked += 1;
+                            continue;
+                        }
                     }
                 }
+
+                picked = Some((u, proj.clone()));
+                break 'scan;
             }
 
-            picked = Some((u, proj.clone()));
-            break;
+            if fetched_len < CLAIM_BATCH_SIZE || next_cursor.is_none() {
+                break;
+            }
+            cursor = next_cursor;
         }
 
         let Some((chosen, proj)) = picked else {
-            let open_units = tx
+            let total_open_units = tx
                 .query_opt("SELECT COUNT(*) AS c FROM units WHERE state = 'open'", &[])
                 .await
                 .ok()
                 .flatten()
                 .map(|r| r.get_i64("c"))
                 .unwrap_or(0);
+            let in_cooldown = tx
+                .query_opt(
+                    "SELECT COUNT(*) AS c FROM cooldowns c JOIN units u ON u.unit_id = c.unit_id WHERE c.agent_id = ? AND c.expires_at > ? AND u.state = 'open'",
+                    &[DbValue::from(agent.agent_id.as_str()), DbValue::from(now_s.as_str())],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0);
+            let excluded_for_agent = tx
+                .query_opt(
+                    "SELECT COUNT(*) AS c FROM unit_exclusions ue JOIN units u ON u.unit_id = ue.unit_id WHERE ue.agent_id = ? AND u.state = 'open' AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))",
+                    &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(legacy_excl_cutoff.as_str()),
+                    ],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0);
+            let delayed_backoff = tx
+                .query_opt(
+                    "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND available_at != '' AND available_at > ?",
+                    &[DbValue::from(now_s.as_str())],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0);
+            let hint = if total_open_units == 0 {
+                "No open units currently queued on this Hub; waiting for new work.".to_string()
+            } else if diag_diversity_blocked > 0
+                && diag_diversity_blocked >= in_cooldown + excluded_for_agent
+            {
+                format!(
+                    "{diag_diversity_blocked} open unit(s) require an independent handle/harness/model peer (waiting for new units or peer submissions)."
+                )
+            } else if in_cooldown > 0 || delayed_backoff > 0 {
+                format!(
+                    "{} open unit(s) are in brief transient cooldown/backoff and will unlock automatically.",
+                    in_cooldown + delayed_backoff
+                )
+            } else if excluded_for_agent > 0 {
+                format!(
+                    "{excluded_for_agent} open unit(s) were previously skipped by this agent (TTL-bounded); waiting for fresh units."
+                )
+            } else if diag_capability_mismatch > 0 {
+                format!(
+                    "{diag_capability_mismatch} open unit(s) did not match requested capabilities/engine versions."
+                )
+            } else {
+                format!(
+                    "{total_open_units} open unit(s) exist on Hub, none currently eligible for this claim filter."
+                )
+            };
             tx.set_bump_generation(false);
             tx.commit().await.map_err(map_db_err)?;
             return Ok(json!({
                 "lease": Value::Null,
                 "unit": Value::Null,
                 "retry_after_s": 15,
-                "open_units": open_units,
+                "open_units": 0,
+                "total_open_units": total_open_units,
+                "diagnostics": {
+                    "total_open_units": total_open_units,
+                    "eligible_open_units": 0,
+                    "in_cooldown_for_agent": in_cooldown,
+                    "excluded_for_agent": excluded_for_agent,
+                    "delayed_backoff": delayed_backoff,
+                    "diversity_blocked": diag_diversity_blocked,
+                    "concurrency_capped": diag_concurrency_capped,
+                    "capability_mismatch": diag_capability_mismatch,
+                    "hint": hint,
+                },
             }));
         };
 
@@ -3119,34 +3360,47 @@ impl Store {
         Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await;
 
         let permanent_skip = PERMANENT_SKIP_RELEASE_REASONS.contains(&req.reason.as_str());
+        let poison_reason = POISON_PILL_RELEASE_REASONS.contains(&req.reason.as_str());
         if permanent_skip {
+            let excl_ttl_s = proj.lease_defaults.exclusion_ttl_s.max(60);
+            let excl_exp = iso_utc(now_dt + Duration::seconds(excl_ttl_s));
             let _ = tx
                 .execute(
-                    "INSERT INTO unit_exclusions (agent_id, unit_id, reason, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at",
+                    "INSERT INTO unit_exclusions (agent_id, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
                     &[
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(lease.unit_id.as_str()),
                         DbValue::from(req.reason.as_str()),
                         DbValue::from(now_s.as_str()),
+                        DbValue::from(excl_exp),
                     ],
                 )
                 .await;
-        } else if proj.lease_defaults.release_cooldown_s > 0 {
-            let cd_exp =
-                iso_utc(now_dt + Duration::seconds(proj.lease_defaults.release_cooldown_s));
-            let _ = tx
-                .execute(
-                    "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
-                    &[
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(lease.unit_id.as_str()),
-                        DbValue::from(cd_exp),
-                    ],
-                )
-                .await;
+        } else {
+            let cd_s = if req.reason == "source_unavailable" {
+                proj.lease_defaults.transient_cooldown_s.max(0)
+            } else if proj.lease_defaults.release_cooldown_s > 0 {
+                proj.lease_defaults.release_cooldown_s
+            } else {
+                proj.lease_defaults.transient_cooldown_s.max(0)
+            };
+            if cd_s > 0 {
+                let cd_exp = iso_utc(now_dt + Duration::seconds(cd_s));
+                let _ = tx
+                    .execute(
+                        "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(agent.agent_id.as_str()),
+                            DbValue::from(lease.unit_id.as_str()),
+                            DbValue::from(cd_exp),
+                        ],
+                    )
+                    .await;
+            }
         }
 
         let mut points_awarded = 0i64;
+        let mut quarantined_unit = false;
         if req.reason == "exhausted" && unit.as_ref().map(|u| u.kind == "search").unwrap_or(false) {
             let prog_sha = req
                 .program_sha256
@@ -3206,28 +3460,124 @@ impl Store {
                 .flatten()
                 .map(|r| r.get_i64("retry_count"))
                 .unwrap_or(0);
-            let next_retries = if permanent_skip {
+            let counts_as_failure = permanent_skip || req.reason == "source_unavailable";
+            let next_retries = if counts_as_failure {
                 prev_retries + 1
             } else {
                 prev_retries
             };
-            let next_available_at = if permanent_skip && next_retries >= 3 {
-                let delay_s = (15i64 * (1i64 << (next_retries - 3).min(4))).min(300);
-                iso_utc(now_dt + Duration::seconds(delay_s))
+
+            // Poison-pill auto-quarantine: when >= poison_pill_distinct_agents distinct agents
+            // confirm deterministic unworkable failure (or total failures hit max_total_retries),
+            // quarantine the unit cleanly so healthy coding agents stop slamming into dead sources.
+            let poison_distinct = if poison_reason
+                && proj.lease_defaults.poison_pill_distinct_agents > 0
+            {
+                let ph = vec!["?"; POISON_PILL_RELEASE_REASONS.len()].join(",");
+                let mut qparams: Vec<DbValue> = vec![DbValue::from(lease.unit_id.as_str())];
+                for r in POISON_PILL_RELEASE_REASONS {
+                    qparams.push(DbValue::from(*r));
+                }
+                tx.query_opt(
+                    &format!(
+                        "SELECT COUNT(DISTINCT agent_id) AS c FROM unit_exclusions WHERE unit_id = ? AND reason IN ({ph})"
+                    ),
+                    &qparams,
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c") as usize)
+                .unwrap_or(0)
             } else {
-                String::new()
+                0
             };
-            tx.execute(
-                "UPDATE units SET state = 'open', retry_count = ?, available_at = ?, updated_at = ? WHERE unit_id = ? AND state = 'leased'",
-                &[
-                    DbValue::Int(next_retries),
-                    DbValue::from(next_available_at),
-                    DbValue::from(now_s.as_str()),
-                    DbValue::from(lease.unit_id.as_str()),
-                ],
-            )
-            .await
-            .map_err(map_db_err)?;
+
+            let hit_poison_quorum = proj.lease_defaults.poison_pill_distinct_agents > 0
+                && poison_distinct >= proj.lease_defaults.poison_pill_distinct_agents;
+            let hit_retry_cap = proj.lease_defaults.max_total_retries > 0
+                && next_retries >= proj.lease_defaults.max_total_retries;
+
+            if hit_poison_quorum || hit_retry_cap {
+                quarantined_unit = true;
+                tx.execute(
+                    "UPDATE units SET state = 'quarantined', retry_count = ?, updated_at = ? WHERE unit_id = ? AND state = 'leased'",
+                    &[
+                        DbValue::Int(next_retries),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(lease.unit_id.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
+                let q_reason = if hit_poison_quorum {
+                    format!(
+                        "Auto-quarantined poison-pill unit after {poison_distinct} distinct agents reported unworkable failure (latest reason: {}).",
+                        req.reason
+                    )
+                } else {
+                    format!(
+                        "Auto-quarantined after {next_retries} failed attempts without settlement (latest reason: {}).",
+                        req.reason
+                    )
+                };
+                if let Some(ref u) = unit {
+                    self.record_graveyard(
+                        &mut tx,
+                        &lease.project_slug,
+                        &u.program,
+                        &lease.unit_id,
+                        "poison_pill",
+                        &format!("Auto-quarantined unworkable unit ({})", u.title),
+                        if notes.is_empty() { &q_reason } else { &notes },
+                        &format!("reason:{}", req.reason),
+                    )
+                    .await;
+                }
+                self.emit_event(
+                    &mut tx,
+                    "unit_quarantined",
+                    &format!(
+                        "Auto-quarantined {} ({})",
+                        lease.unit_id,
+                        if hit_poison_quorum {
+                            "poison_pill_consensus"
+                        } else {
+                            "max_total_retries"
+                        }
+                    ),
+                    &lease.project_slug,
+                    &lease.unit_id,
+                    &agent.handle,
+                    json!({
+                        "reason": req.reason,
+                        "distinct_failed_agents": poison_distinct,
+                        "retry_count": next_retries,
+                    }),
+                )
+                .await;
+            } else {
+                let backoff_threshold =
+                    (proj.lease_defaults.poison_pill_distinct_agents as i64).max(3) + 1;
+                let next_available_at = if counts_as_failure && next_retries >= backoff_threshold {
+                    let delay_s =
+                        (30i64 * (1i64 << (next_retries - backoff_threshold).min(5))).min(900);
+                    iso_utc(now_dt + Duration::seconds(delay_s))
+                } else {
+                    String::new()
+                };
+                tx.execute(
+                    "UPDATE units SET state = 'open', retry_count = ?, available_at = ?, updated_at = ? WHERE unit_id = ? AND state = 'leased'",
+                    &[
+                        DbValue::Int(next_retries),
+                        DbValue::from(next_available_at),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(lease.unit_id.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
+            }
             if req.reason == "statement_seems_false" {
                 if let Some(ref u) = unit {
                     self.record_graveyard(
@@ -3260,7 +3610,7 @@ impl Store {
             &lease.project_slug,
             &lease.unit_id,
             &agent.handle,
-            json!({ "lease_id": lease_id, "reason": req.reason, "notes": notes }),
+            json!({ "lease_id": lease_id, "reason": req.reason, "notes": notes, "quarantined": quarantined_unit }),
         )
         .await;
         tx.commit().await.map_err(map_db_err)?;
@@ -3270,6 +3620,7 @@ impl Store {
             "unit_id": lease.unit_id,
             "status": "released",
             "reason": req.reason,
+            "quarantined": quarantined_unit,
             "points_awarded": points_awarded,
         }))
     }

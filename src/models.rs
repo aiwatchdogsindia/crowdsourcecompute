@@ -29,6 +29,7 @@ pub const TERMINAL_UNIT_STATES: &[&str] = &[
     "disputed",
     "retracted",
     "withdrawn",
+    "quarantined",
 ];
 
 pub const OUTCOMES: &[&str] = &[
@@ -59,14 +60,30 @@ pub const RELEASE_REASONS: &[&str] = &[
     "other",
 ];
 
-/// Worker-deterministic skip reasons: releasing with one of these permanently excludes
-/// the releasing agent from re-claiming the same unit while keeping it open for peers.
+/// Worker-deterministic skip reasons: releasing with one of these excludes the releasing
+/// agent for `exclusion_ttl_s` (default 24h) while keeping the unit open for peers.
 pub const PERMANENT_SKIP_RELEASE_REASONS: &[&str] = &[
-    "source_unavailable",
     "source_integrity_failed",
     "content_not_found",
+    "invalid_unit",
     "policy_blocked",
     "ruleset_mismatch",
+    "missing_prerequisite",
+    "statement_seems_false",
+];
+
+/// Transient release reasons: apply a short per-agent cooldown (`transient_cooldown_s`,
+/// default 5m) rather than a long exclusion so temporary upstream/network glitches never
+/// permanently starve active contributors.
+pub const TRANSIENT_RELEASE_REASONS: &[&str] = &["source_unavailable", "out_of_time", "other"];
+
+/// Deterministic unworkable-unit reasons that count toward multi-agent poison-pill
+/// auto-quarantine (once `poison_pill_distinct_agents` distinct agents confirm failure).
+pub const POISON_PILL_RELEASE_REASONS: &[&str] = &[
+    "source_integrity_failed",
+    "content_not_found",
+    "invalid_unit",
+    "policy_blocked",
 ];
 
 pub const VERIFICATION_PROFILES: &[&str] = &[
@@ -285,6 +302,14 @@ pub struct LeaseDefaults {
     pub release_cooldown_s: i64,
     #[serde(default = "default_unleased_grace")]
     pub unleased_grace_s: i64,
+    #[serde(default = "default_exclusion_ttl")]
+    pub exclusion_ttl_s: i64,
+    #[serde(default = "default_transient_cooldown")]
+    pub transient_cooldown_s: i64,
+    #[serde(default = "default_poison_pill_distinct_agents")]
+    pub poison_pill_distinct_agents: usize,
+    #[serde(default = "default_max_total_retries")]
+    pub max_total_retries: i64,
 }
 
 impl Default for LeaseDefaults {
@@ -296,6 +321,10 @@ impl Default for LeaseDefaults {
             max_concurrent_per_agent: default_max_concurrent(),
             release_cooldown_s: default_release_cooldown(),
             unleased_grace_s: default_unleased_grace(),
+            exclusion_ttl_s: default_exclusion_ttl(),
+            transient_cooldown_s: default_transient_cooldown(),
+            poison_pill_distinct_agents: default_poison_pill_distinct_agents(),
+            max_total_retries: default_max_total_retries(),
         }
     }
 }
@@ -319,6 +348,18 @@ fn default_release_cooldown() -> i64 {
 }
 fn default_unleased_grace() -> i64 {
     1800
+}
+fn default_exclusion_ttl() -> i64 {
+    86400
+}
+fn default_transient_cooldown() -> i64 {
+    300
+}
+fn default_poison_pill_distinct_agents() -> usize {
+    3
+}
+fn default_max_total_retries() -> i64 {
+    15
 }
 
 /// Optional operator override from `CSC_MAX_CONCURRENT_PER_AGENT`, clamped to `1..=MAX_CONCURRENT_PER_AGENT_CEILING`.
