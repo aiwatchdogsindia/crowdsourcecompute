@@ -74,6 +74,21 @@ fn fallback_token_store_dir() -> PathBuf {
 }
 
 pub fn token_file_path_in(dir: &Path, hub_url: &str, handle: Option<&str>) -> PathBuf {
+    let normalized = crate::models::normalize_hub_origin(hub_url);
+    let hub_key_src = if normalized.is_empty() {
+        hub_url.trim_end_matches('/').to_string()
+    } else {
+        normalized
+    };
+    let hub_key = &sha256_hex(hub_key_src.as_bytes())[..12];
+    let suffix = handle
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    dir.join(format!("{hub_key}-{suffix}.json"))
+}
+
+fn legacy_token_file_path_in(dir: &Path, hub_url: &str, handle: Option<&str>) -> PathBuf {
     let hub_key = &sha256_hex(hub_url.trim_end_matches('/').as_bytes())[..12];
     let suffix = handle
         .map(|h| h.trim().to_lowercase())
@@ -345,21 +360,35 @@ fn try_write_tokens(dir: &Path, hub_url: &str, creds: &Value) -> Result<PathBuf,
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let hub_key = &sha256_hex(hub_url.trim_end_matches('/').as_bytes())[..12];
+    let normalized_hub = crate::models::normalize_hub_origin(hub_url);
+    let hub_key_src = if normalized_hub.is_empty() {
+        hub_url.trim_end_matches('/').to_string()
+    } else {
+        normalized_hub.clone()
+    };
+    let hub_key = &sha256_hex(hub_key_src.as_bytes())[..12];
     let lock_path = dir.join(format!("{hub_key}.lock"));
     let lock_file = open_private_lock_file(&lock_path)?;
     lock_file
         .lock()
         .map_err(|e| format!("Failed locking {}: {e}", lock_path.display()))?;
 
-    let handle = creds.get("handle").and_then(|v| v.as_str());
+    let mut creds_with_hub = creds.clone();
+    if !normalized_hub.is_empty() {
+        if let Some(obj) = creds_with_hub.as_object_mut() {
+            obj.entry("hub_url".to_string())
+                .or_insert_with(|| json!(normalized_hub));
+        }
+    }
+
+    let handle = creds_with_hub.get("handle").and_then(|v| v.as_str());
     let primary = token_file_path_in(dir, hub_url, handle);
     let fallback = token_file_path_in(dir, hub_url, None);
 
     let existing_primary = std::fs::read_to_string(&primary)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let merged_primary = merge_credentials_preserving_siblings(existing_primary, creds);
+    let merged_primary = merge_credentials_preserving_siblings(existing_primary, &creds_with_hub);
     let primary_bytes = serde_json::to_vec_pretty(&merged_primary).map_err(|e| e.to_string())?;
     atomic_write_private_file(dir, &primary, &primary_bytes)?;
 
@@ -399,10 +428,13 @@ pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
         }
     }
     for dir in [token_store_dir(), fallback_token_store_dir()] {
-        let path = token_file_path_in(&dir, hub_url, handle);
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(v) = serde_json::from_str(&raw) {
-                return Some(v);
+        let primary = token_file_path_in(&dir, hub_url, handle);
+        let legacy = legacy_token_file_path_in(&dir, hub_url, handle);
+        for path in [primary, legacy] {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str(&raw) {
+                    return Some(v);
+                }
             }
         }
     }

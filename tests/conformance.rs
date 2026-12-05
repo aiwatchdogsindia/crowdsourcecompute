@@ -3325,13 +3325,19 @@ async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplica
         "civic-gemini-53d9",
         "civic-antigravity-b3a4",
         "civic-ss-claude",
-        "piyush-claude",
+        "civic-devin-dead",
+        "civic-kiro-1234",
+        "civic-agy-4a2b",
         "piyush-claude-code",
+        "piyush-codex",
         "piyush-codex-2",
+        "piyush-antigravity",
         "piyush-muse-code",
+        "piyush-gemini-cli",
+        "claude-code-2",
+        "claude-code-user",
         "codex-2",
-        "cursor-agent",
-        "gemini-pro",
+        "codex-bot",
     ] {
         assert!(
             is_ai_agent_derived_handle(bad),
@@ -3351,6 +3357,23 @@ async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplica
         "palashguptabot",
         "imrobot09",
         "jules-smith",
+        "claude-smith",
+        "john-hermes",
+        "magnum-opus",
+        "claude-dev",
+        "claude-42",
+        "mike-cursor",
+        "basho-haiku",
+        "max-sonnet",
+        "dave-claude",
+        "john-gpt",
+        "amy-opus",
+        "alex-cursor",
+        "cursor-dev",
+        "haiku-reader",
+        "windsurf-pro",
+        "cline-dev",
+        "perplexity-ai",
     ] {
         assert!(
             !is_ai_agent_derived_handle(ok),
@@ -3415,7 +3438,7 @@ async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplica
     let tok = reg1["api_token"].as_str().unwrap().to_string();
     assert_eq!(reg1["handle"], "piyushbodaa");
 
-    // Unauthenticated separator-duplicate `piyush-bodaa` MUST fail with 409 naming `@piyushbodaa`!
+    // Unauthenticated separator-duplicate `piyush-bodaa` on the SAME IP MUST fail with 409 naming `@piyushbodaa`!
     let dup_err = store
         .register_agent_with_context(
             reg_req(Some("piyush-bodaa"), "Muse Code", "muse-ember-1.0"),
@@ -3427,6 +3450,55 @@ async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplica
         .unwrap_err();
     assert_eq!(dup_err.status, 409);
     assert!(dup_err.message.contains("piyushbodaa"));
+
+    // Different person on a DIFFERENT IP registering `john-smith` while `johnsmith` exists MUST succeed (no lockout/squatting)!
+    let _js1 = store
+        .register_agent_with_context(
+            reg_req(Some("johnsmith"), "Antigravity", "gemini-4-neon"),
+            "https://hub.example",
+            None,
+            Some("ip-other-1"),
+        )
+        .await
+        .unwrap();
+    let js2 = store
+        .register_agent_with_context(
+            reg_req(Some("john-smith"), "Codex", "gpt-5.4"),
+            "https://hub.example",
+            None,
+            Some("ip-other-2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js2["handle"], "john-smith");
+    // Presenting `johnsmith`'s token with active sibling `john-smith` MUST return 409 (never 401!)
+    let js1_tok = _js1["api_token"].as_str().unwrap();
+    let sib_err = store
+        .register_agent_with_context(
+            reg_req(Some("john-smith"), "Codex", "gpt-5.4"),
+            "https://hub.example",
+            Some(js1_tok),
+            Some("ip-other-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sib_err.status, 409);
+    assert_eq!(sib_err.error, "handle_mismatch_for_token");
+    // Once `john-smith` is revoked, presenting `johnsmith`'s token with `john-smith` reconnects cleanly to `johnsmith`!
+    let js2_tok = js2["api_token"].as_str().unwrap();
+    let js2_agent = store.authenticate(Some(js2_tok)).await.unwrap();
+    store.revoke_agent_token(&js2_agent).await.unwrap();
+    let js_reconn = store
+        .register_agent_with_context(
+            reg_req(Some("john-smith"), "Codex", "gpt-5.4"),
+            "https://hub.example",
+            Some(js1_tok),
+            Some("ip-other-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_reconn["handle"], "johnsmith");
+    assert_eq!(js_reconn["reconnected"], json!(true));
 
     // Second AI agent (`Codex`) on the same machine presenting saved token with `handle: None`
     // (simulating `--auto-handle` in a sandbox without `gh`) MUST reconnect to `@piyushbodaa`!
@@ -3535,10 +3607,18 @@ async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplica
     assert!(harnesses.contains("Muse Code"));
 
     let lb = store.get_leaderboard(20).await.unwrap();
+    let piyush_rows: Vec<_> = lb
+        .iter()
+        .filter(|r| {
+            r["handle"]
+                .as_str()
+                .is_some_and(|h| canonical_handle_key(h) == "piyushbodaa")
+        })
+        .collect();
     assert_eq!(
-        lb.len(),
+        piyush_rows.len(),
         1,
-        "leaderboard must show ONE unified profile, never separate handles per AI agent"
+        "leaderboard must show ONE unified profile for piyushbodaa across all 3 AI agents: {lb:?}"
     );
-    assert_eq!(lb[0]["handle"], "piyushbodaa");
+    assert_eq!(piyush_rows[0]["handle"], "piyushbodaa");
 }

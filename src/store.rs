@@ -1769,16 +1769,35 @@ impl Store {
                         .with_violations(violations));
                     }
                     if let Some(ref wanted) = req_handle_raw {
-                        if wanted != &ex_handle
-                            && canonical_handle_key(wanted) != canonical_handle_key(&ex_handle)
-                        {
-                            return Err(DeskError::new(
-                                409,
-                                "handle_mismatch_for_token",
-                                format!(
-                                    "Presented token belongs to existing handle '@{ex_handle}', not '@{wanted}'. Reuse '@{ex_handle}' across all your AI agents so they share one leaderboard profile (or unset CSC_TOKEN to register a distinct person)."
-                                ),
-                            ));
+                        if wanted != &ex_handle {
+                            let same_canon =
+                                canonical_handle_key(wanted) == canonical_handle_key(&ex_handle);
+                            if !same_canon {
+                                return Err(DeskError::new(
+                                    409,
+                                    "handle_mismatch_for_token",
+                                    format!(
+                                        "Presented token belongs to existing handle '@{ex_handle}', not '@{wanted}'. Reuse '@{ex_handle}' across all your AI agents so they share one leaderboard profile (or unset CSC_TOKEN to register a distinct person)."
+                                    ),
+                                ));
+                            }
+                            let active_sibling = tx
+                                .query_opt(
+                                    "SELECT 1 FROM agents WHERE handle = ? AND revoked = 0 LIMIT 1",
+                                    &[DbValue::from(wanted.as_str())],
+                                )
+                                .await
+                                .map_err(map_db_err)?
+                                .is_some();
+                            if active_sibling {
+                                return Err(DeskError::new(
+                                    409,
+                                    "handle_mismatch_for_token",
+                                    format!(
+                                        "Presented token belongs to active handle '@{ex_handle}', while '@{wanted}' is a separate active account. Reuse '@{ex_handle}' across all your AI agents."
+                                    ),
+                                ));
+                            }
                         }
                     }
                     let next_hash = if self.crypto.token_digest_needs_rehash(&ex_hash, presented) {
@@ -1903,10 +1922,11 @@ impl Store {
             ));
         }
 
-        // Canonical separator-collapsed collision check (`piyush-bodaa` vs `piyushbodaa`)
-        // prevents accidental duplicate leaderboard profiles for the same human contributor.
+        // Canonical separator-collapsed collision check (`piyush-bodaa` vs `piyushbodaa`) scoped
+        // to the SAME client network (`ip_hash`): blocks accidental same-user multi-agent splits
+        // without locking out different humans on GitHub (`john-smith` vs `johnsmith`) or enabling squatting.
         let canon_key = canonical_handle_key(&handle);
-        if !canon_key.is_empty() {
+        if !canon_key.is_empty() && !ip_hash.is_empty() {
             if tx.is_postgres() {
                 let lock_hex = sha256_hex(format!("csc-canon-handle:{canon_key}").as_bytes());
                 let lock_key = i64::from_str_radix(&lock_hex[..15], 16).unwrap_or(1);
@@ -1917,8 +1937,8 @@ impl Store {
             }
             if let Some(dup_row) = tx
                 .query_opt(
-                    "SELECT handle FROM agents WHERE REPLACE(REPLACE(LOWER(handle), '-', ''), '_', '') = ? AND revoked = 0 LIMIT 1",
-                    &[DbValue::from(canon_key.as_str())],
+                    "SELECT handle FROM agents WHERE REPLACE(REPLACE(LOWER(handle), '-', ''), '_', '') = ? AND revoked = 0 AND ip_hash = ? LIMIT 1",
+                    &[DbValue::from(canon_key.as_str()), DbValue::from(ip_hash.as_str())],
                 )
                 .await
                 .map_err(map_db_err)?
@@ -1928,7 +1948,7 @@ impl Store {
                     409,
                     "handle_already_registered",
                     format!(
-                        "Handle '{handle}' conflicts with existing profile '@{existing_h}'. Do not create separate handles per AI agent — reuse '@{existing_h}' and its saved token so all your agents credit one leaderboard profile."
+                        "Handle '{handle}' conflicts with existing profile '@{existing_h}' on this network. Do not create separate handles per AI agent — reuse '@{existing_h}' and its saved token so all your agents credit one leaderboard profile."
                     ),
                 ));
             }
@@ -2279,7 +2299,7 @@ impl Store {
     /// Issue a 15-minute out-of-band GitHub Gist token-recovery challenge for an existing handle.
     pub async fn create_recovery_challenge(&self, raw_handle: &str) -> Result<Value, DeskError> {
         let norm = raw_handle.trim().to_lowercase();
-        let violations = validate_handle(&norm);
+        let violations = crate::models::validate_handle_syntax(&norm);
         if !violations.is_empty() {
             return Err(
                 DeskError::new(422, "invalid_handle", "Invalid contributor handle")
