@@ -1851,6 +1851,13 @@ impl Store {
                     }));
                 }
             }
+            if req_handle_raw.is_none() {
+                return Err(DeskError::new(
+                    401,
+                    "invalid_token",
+                    "Presented API token is invalid or revoked; unset CSC_TOKEN or recover your token instead of minting a duplicate profile.",
+                ));
+            }
         }
 
         let handle = match req_handle_raw {
@@ -1900,6 +1907,14 @@ impl Store {
         // prevents accidental duplicate leaderboard profiles for the same human contributor.
         let canon_key = canonical_handle_key(&handle);
         if !canon_key.is_empty() {
+            if tx.is_postgres() {
+                let lock_hex = sha256_hex(format!("csc-canon-handle:{canon_key}").as_bytes());
+                let lock_key = i64::from_str_radix(&lock_hex[..15], 16).unwrap_or(1);
+                let _ = tx
+                    .query_opt("SELECT pg_advisory_xact_lock(?)", &[DbValue::Int(lock_key)])
+                    .await
+                    .map_err(map_db_err)?;
+            }
             if let Some(dup_row) = tx
                 .query_opt(
                     "SELECT handle FROM agents WHERE REPLACE(REPLACE(LOWER(handle), '-', ''), '_', '') = ? AND revoked = 0 LIMIT 1",

@@ -164,6 +164,11 @@ const UNAMBIGUOUS_AI_AGENT_SINGLE_TOKENS: &[&str] = &[
     "sonnet",
     "opus",
     "haiku",
+    "gpt",
+    "musecode",
+    "kilocode",
+    "roocode",
+    "commandcode",
     "crowdsourcecompute",
 ];
 

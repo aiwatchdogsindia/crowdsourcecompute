@@ -388,12 +388,14 @@ pub fn save_credentials(hub_url: &str, creds: &Value) -> Result<PathBuf, String>
 }
 
 pub fn load_credentials(hub_url: &str, handle: Option<&str>) -> Option<Value> {
-    if let Ok(env_tok) = std::env::var("CSC_TOKEN") {
-        if !env_tok.trim().is_empty() {
-            return Some(json!({
-                "api_token": env_tok.trim(),
-                "handle": handle.map(String::from).or_else(|| std::env::var("CSC_HANDLE").ok()).unwrap_or_default(),
-            }));
+    for env_var in ["CSC_TOKEN", "CSC_API_TOKEN"] {
+        if let Ok(env_tok) = std::env::var(env_var) {
+            if !env_tok.trim().is_empty() {
+                return Some(json!({
+                    "api_token": env_tok.trim(),
+                    "handle": handle.map(String::from).or_else(|| std::env::var("CSC_HANDLE").ok()).unwrap_or_default(),
+                }));
+            }
         }
     }
     for dir in [token_store_dir(), fallback_token_store_dir()] {

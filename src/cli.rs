@@ -551,7 +551,18 @@ pub async fn run() -> Result<u8, String> {
                 None
             };
             let saved_for_target = if let Some(ref h) = explicit_handle {
-                load_credentials(&hub, Some(h))
+                load_credentials(&hub, Some(h)).or_else(|| {
+                    let def = load_credentials(&hub, None)?;
+                    let def_h = def.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+                    if !def_h.is_empty()
+                        && crate::models::canonical_handle_key(def_h)
+                            == crate::models::canonical_handle_key(h)
+                    {
+                        Some(def)
+                    } else {
+                        None
+                    }
+                })
             } else if let Some(ref gh) = detected_gh {
                 load_credentials(&hub, Some(gh)).or_else(|| {
                     let def = load_credentials(&hub, None)?;

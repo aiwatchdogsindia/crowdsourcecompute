@@ -3464,6 +3464,20 @@ async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplica
     assert_eq!(mismatch_err.status, 409);
     assert_eq!(mismatch_err.error, "handle_mismatch_for_token");
 
+    // Stale/invalid token with empty handle (`--auto-handle`) MUST return 401 instead of
+    // silently minting a ghost duplicate pseudonym profile!
+    let stale_err = store
+        .register_agent_with_context(
+            reg_req(None, "Codex", "gpt-5.4"),
+            "https://hub.example",
+            Some("csc_invalid_stale_token_123456"),
+            Some("ip-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.status, 401);
+    assert_eq!(stale_err.error, "invalid_token");
+
     // Claim 2 concurrent units across Antigravity + Codex -> Live viewer shows 3 distinct AI agent
     // instances under `@piyushbodaa`, while Leaderboard shows ONLY ONE `@piyushbodaa` profile!
     let agent = store.authenticate(Some(&tok)).await.unwrap();
