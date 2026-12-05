@@ -79,11 +79,12 @@ pub const TRANSIENT_RELEASE_REASONS: &[&str] = &["source_unavailable", "out_of_t
 
 /// Deterministic unworkable-unit reasons that count toward multi-agent poison-pill
 /// auto-quarantine (once `poison_pill_distinct_agents` distinct agents confirm failure).
+/// Client-specific policy blocks (`policy_blocked`) are excluded so local runner rules
+/// never quarantine valid units for other contributors.
 pub const POISON_PILL_RELEASE_REASONS: &[&str] = &[
     "source_integrity_failed",
     "content_not_found",
     "invalid_unit",
-    "policy_blocked",
 ];
 
 pub const VERIFICATION_PROFILES: &[&str] = &[
@@ -96,18 +97,35 @@ pub const VERIFICATION_PROFILES: &[&str] = &[
 pub const RESERVED_PRODUCT_HANDLES: &[&str] = &[
     "claude",
     "claude-code",
+    "claudecode",
     "codex",
+    "codex-cli",
     "cursor",
     "gemini",
     "gemini-cli",
     "antigravity",
+    "agy",
     "copilot",
+    "github-copilot",
     "windsurf",
     "opencode",
     "cline",
+    "roo-code",
     "hermes",
+    "hermes-agent",
+    "muse-code",
+    "kilo-code",
+    "command-code",
+    "chatgpt",
+    "deepseek",
+    "qwen",
+    "grok",
+    "perplexity",
     "aider",
     "devin",
+    "kiro",
+    "amp",
+    "pi-agent",
     "rule-engine",
     "crowdsourcecompute",
     "crowdsourcecompute-cli",
@@ -119,6 +137,216 @@ pub const RESERVED_PRODUCT_HANDLES: &[&str] = &[
     "admin",
     "system",
 ];
+
+/// Strictly unambiguous AI coding-agent / LLM brand single tokens (never ordinary English
+/// words or common human names) used for Pattern B (`codex-2`, `codex-bot`) and Pattern C
+/// (`piyush-codex`, `piyush-antigravity`) without false positives on real human usernames.
+const STRICT_AI_AGENT_SINGLE_TOKENS: &[&str] = &[
+    "claudecode",
+    "codex",
+    "antigravity",
+    "opencode",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "qwen",
+    "musecode",
+    "kilocode",
+    "roocode",
+    "commandcode",
+    "crowdsourcecompute",
+];
+
+/// Broader AI-product tokens checked ONLY under explicit auto-fallback prefixes (`civic-*`,
+/// `agent-*`, `bot-*`, `ai-*`, `swarm-*`, `worker-*`, `node-*`) so handles like
+/// `civic-claude-code-ba4a`, `civic-gemini-53d9`, `civic-cursor-91a2`, `civic-devin-dead`
+/// are rejected while real human names (`john-hermes`, `magnum-opus`, `claude-dev`,
+/// `claude-42`, `mike-cursor`, `basho-haiku`, `max-sonnet`, `dave-claude`, `john-gpt`) pass.
+const FALLBACK_PREFIX_AI_TOKENS: &[&str] = &[
+    "claude",
+    "gemini",
+    "cursor",
+    "copilot",
+    "windsurf",
+    "cline",
+    "hermes",
+    "aider",
+    "grok",
+    "perplexity",
+    "gpt",
+    "devin",
+    "kiro",
+    "amp",
+    "agy",
+];
+
+const UNAMBIGUOUS_AI_AGENT_PAIR_TOKENS: &[&str] = &[
+    "claude-code",
+    "claude-agent",
+    "codex-cli",
+    "openai-codex",
+    "gemini-cli",
+    "github-copilot",
+    "hermes-agent",
+    "muse-code",
+    "kilo-code",
+    "command-code",
+    "roo-code",
+    "rule-engine",
+    "pi-agent",
+    "zed-ai",
+];
+
+const AI_HANDLE_FALLBACK_PREFIXES: &[&str] =
+    &["civic", "agent", "bot", "ai", "swarm", "worker", "node"];
+
+const AI_HANDLE_GENERIC_SUFFIXES: &[&str] = &[
+    "cli", "agent", "bot", "worker", "node", "user", "pro", "flash", "mini", "max", "code", "ai",
+    "dev", "run", "runner", "swarm", "audit", "auditor", "reader", "verifier", "checker",
+];
+
+/// Canonical separator-stripped handle key (`piyush-bodaa` -> `piyushbodaa`) used to detect
+/// accidental duplicate profiles for the same human contributor.
+pub fn canonical_handle_key(handle: &str) -> String {
+    handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect()
+}
+
+/// Normalize a Hub origin URL for consistent cross-CLI token keying (lowercased scheme/host,
+/// default `:80`/`:443` stripped, trailing slashes trimmed).
+pub fn normalize_hub_origin(url: &str) -> String {
+    let raw = url.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let candidate = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let Ok(parsed) = reqwest::Url::parse(&candidate) else {
+        return raw.trim_end_matches('/').to_ascii_lowercase();
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let Some(raw_host) = parsed.host_str() else {
+        return raw.trim_end_matches('/').to_ascii_lowercase();
+    };
+    let hostname = raw_host.to_ascii_lowercase();
+    let port = parsed.port();
+    let is_default_port =
+        (scheme == "https" && port == Some(443)) || (scheme == "http" && port == Some(80));
+    let host_fmt = if hostname.contains(':') && !hostname.starts_with('[') {
+        format!("[{hostname}]")
+    } else {
+        hostname
+    };
+    let netloc = match port {
+        Some(p) if !is_default_port => format!("{host_fmt}:{p}"),
+        _ => host_fmt,
+    };
+    let path = parsed.path().trim_end_matches('/');
+    format!("{scheme}://{netloc}{path}")
+}
+
+fn is_numeric_or_hex_suffix(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 8
+        && tok.bytes().all(|b| b.is_ascii_hexdigit())
+        && tok.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn is_strict_ai_token(tok: &str) -> bool {
+    STRICT_AI_AGENT_SINGLE_TOKENS.contains(&tok)
+}
+
+fn is_fallback_prefix_ai_token(tok: &str) -> bool {
+    STRICT_AI_AGENT_SINGLE_TOKENS.contains(&tok) || FALLBACK_PREFIX_AI_TOKENS.contains(&tok)
+}
+
+fn is_unambiguous_ai_pair(a: &str, b: &str) -> bool {
+    let pair = format!("{a}-{b}");
+    UNAMBIGUOUS_AI_AGENT_PAIR_TOKENS.contains(&pair.as_str())
+}
+
+/// Return `true` if `handle` is an exact reserved AI product handle OR a compound AI-agent-named
+/// handle (`civic-claude-code-ba4a`, `civic-codex-a4cf5e`, `piyush-codex`, `claude-code-2`, etc.).
+/// One contributor must keep a single personal/GitHub handle across all AI coding agents they run.
+pub fn is_ai_agent_derived_handle(handle: &str) -> bool {
+    let norm = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let collapsed = canonical_handle_key(&norm);
+    if RESERVED_PRODUCT_HANDLES.contains(&norm.as_str())
+        || RESERVED_PRODUCT_HANDLES
+            .iter()
+            .any(|r| canonical_handle_key(r) == collapsed)
+    {
+        return true;
+    }
+
+    let tokens: Vec<&str> = norm.split(['-', '_']).filter(|s| !s.is_empty()).collect();
+    if tokens.len() < 2 {
+        return false;
+    }
+
+    // Pattern A: auto-fallback prefix (`civic-*`, `agent-*`, `bot-*`, `ai-*`, `swarm-*`, `worker-*`, `node-*`)
+    // containing a coding-agent token or pair anywhere in the remaining segments.
+    if AI_HANDLE_FALLBACK_PREFIXES.contains(&tokens[0]) {
+        for i in 1..tokens.len() {
+            if is_fallback_prefix_ai_token(tokens[i]) {
+                return true;
+            }
+            if i + 1 < tokens.len() && is_unambiguous_ai_pair(tokens[i], tokens[i + 1]) {
+                return true;
+            }
+        }
+    }
+
+    // Pattern B: leading unambiguous AI coding-agent pair (`claude-code-*`, `gemini-cli-*`) or
+    // strict brand token (`codex-*`, `antigravity-*`) followed by digits/hex or agent role suffixes.
+    let rest_after_lead = if is_unambiguous_ai_pair(tokens[0], tokens[1]) {
+        Some(&tokens[2..])
+    } else if is_strict_ai_token(tokens[0]) {
+        Some(&tokens[1..])
+    } else {
+        None
+    };
+    if let Some(rest) = rest_after_lead {
+        if !rest.is_empty()
+            && rest.iter().all(|t| {
+                is_numeric_or_hex_suffix(t)
+                    || AI_HANDLE_GENERIC_SUFFIXES.contains(t)
+                    || (t.len() == 2 && t.starts_with('v') && t.as_bytes()[1].is_ascii_digit())
+            })
+        {
+            return true;
+        }
+    }
+
+    // Pattern C: `<person>-<strict-ai-agent>` or `<person>-<ai-agent-pair>`
+    // (optionally followed by a short numeric/hex suffix). Never blocks ambiguous human names/words.
+    let mut end = tokens.len();
+    while end > 1 && is_numeric_or_hex_suffix(tokens[end - 1]) {
+        end -= 1;
+    }
+    if end >= 2 {
+        if is_strict_ai_token(tokens[end - 1]) {
+            return true;
+        }
+        if end >= 3 && is_unambiguous_ai_pair(tokens[end - 2], tokens[end - 1]) {
+            return true;
+        }
+    }
+
+    false
+}
 
 pub const DEFAULT_FORBIDDEN_ACCUSATORY_TERMS: &[&str] = &[
     "scam",
@@ -971,7 +1199,8 @@ pub fn is_valid_unit_id(s: &str) -> bool {
         .is_match(s)
 }
 
-pub fn validate_handle(handle: &str) -> Vec<String> {
+/// Validate handle syntax only (without rejecting legacy reserved/AI-agent-derived handles).
+pub fn validate_handle_syntax(handle: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let mut violations = Vec::new();
     let norm = handle.trim().to_lowercase();
@@ -988,9 +1217,15 @@ pub fn validate_handle(handle: &str) -> Vec<String> {
                 .to_string(),
         );
     }
-    if RESERVED_PRODUCT_HANDLES.contains(&norm.as_str()) {
+    violations
+}
+
+pub fn validate_handle(handle: &str) -> Vec<String> {
+    let mut violations = validate_handle_syntax(handle);
+    let norm = handle.trim().to_lowercase();
+    if !norm.is_empty() && is_ai_agent_derived_handle(&norm) {
         violations.push(format!(
-            "handle '{norm}' is a reserved agent/product name; pass your coding agent in agent.harness instead"
+            "handle '{norm}' uses a reserved or AI-agent-derived name; use one personal/GitHub handle across all your AI agents and declare your coding agent in agent.harness instead"
         ));
     }
     violations

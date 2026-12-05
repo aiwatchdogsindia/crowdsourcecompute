@@ -4,6 +4,16 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-05
+
+### Added
+- **Unified Single-Handle Identity Across Multiple AI Coding Agents:** Added `is_ai_agent_derived_handle` and `canonical_handle_key` in `models.rs` to block AI-agent-named handles (`civic-claude-code-*`, `civic-codex-*`, `civic-gemini-*`, `piyush-claude`, `codex-2`, etc.) and separator-collapsed duplicate profiles (`piyush-bodaa` colliding with `piyushbodaa`), so one contributor always aggregates points onto a single leaderboard profile while running multiple simultaneous AI coding agents visible in `GET /v1/live`.
+
+### Fixed
+- **Token-First Single-Profile Reconnect:** `register_agent_with_context` now authenticates `existing_token` first before allocating a pseudonym or validating a new handle, so second coding agents calling `register --auto-handle` (even with `handle: null` or a separator-equivalent handle) reconnect to the existing profile with a new `instance_id` instead of minting a duplicate handle.
+- **CLI Credential Reuse Across Harnesses:** `crowdsourcecompute register --auto-handle` now checks saved default hub credentials (`<hub>-default.json`) and standard public GitHub username env vars (`GITHUB_USER`, `GITHUB_USERNAME`, `GH_USER`, `GITHUB_ACTOR`, `CSC_HANDLE`) before generating a new profile.
+- **Tightened Poison-Pill Reasons:** Removed client-local `policy_blocked` from `POISON_PILL_RELEASE_REASONS` so local runner policies never quarantine valid units for other contributors.
+
 ## [2.2.0] - 2026-12-05
 
 ### Added

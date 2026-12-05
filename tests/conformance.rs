@@ -3309,3 +3309,316 @@ async fn test_v22_claim_and_materialize_relentless_skips_bad_input_and_claims_go
         "relentless claim must auto-release u-bad-url and seamlessly claim u-good"
     );
 }
+
+#[tokio::test]
+async fn test_v23_single_handle_multi_agent_identity_blocks_ai_named_and_duplicate_handles() {
+    use crowdsourcecompute::models::{
+        canonical_handle_key, is_ai_agent_derived_handle, validate_handle,
+    };
+
+    // 1. Compound AI-agent handles MUST be rejected; neutral pseudonyms & real human handles MUST pass.
+    for bad in [
+        "claude-code",
+        "claudecode",
+        "civic-claude-code-ba4a",
+        "civic-codex-a4cf5e",
+        "civic-gemini-53d9",
+        "civic-antigravity-b3a4",
+        "civic-ss-claude",
+        "civic-devin-dead",
+        "civic-kiro-1234",
+        "civic-agy-4a2b",
+        "piyush-claude-code",
+        "piyush-codex",
+        "piyush-codex-2",
+        "piyush-antigravity",
+        "piyush-muse-code",
+        "piyush-gemini-cli",
+        "claude-code-2",
+        "claude-code-user",
+        "codex-2",
+        "codex-bot",
+    ] {
+        assert!(
+            is_ai_agent_derived_handle(bad),
+            "'{bad}' must be rejected as AI-agent-derived handle"
+        );
+        assert!(
+            !validate_handle(bad).is_empty(),
+            "validate_handle must reject '{bad}'"
+        );
+    }
+    for ok in [
+        "piyushbodaa",
+        "civic-node-a1b2",
+        "amber-falcon-4f1a",
+        "dabeeruhlaq12-cell",
+        "mothilal-m",
+        "palashguptabot",
+        "imrobot09",
+        "jules-smith",
+        "claude-smith",
+        "john-hermes",
+        "magnum-opus",
+        "claude-dev",
+        "claude-42",
+        "mike-cursor",
+        "basho-haiku",
+        "max-sonnet",
+        "dave-claude",
+        "john-gpt",
+        "amy-opus",
+        "alex-cursor",
+        "cursor-dev",
+        "haiku-reader",
+        "windsurf-pro",
+        "cline-dev",
+        "perplexity-ai",
+    ] {
+        assert!(
+            !is_ai_agent_derived_handle(ok),
+            "legitimate handle '{ok}' must NOT be flagged"
+        );
+        assert!(
+            validate_handle(ok).is_empty(),
+            "validate_handle must accept '{ok}'"
+        );
+    }
+    assert_eq!(canonical_handle_key("piyush-bodaa"), "piyushbodaa");
+
+    // 2. Store-level enforcement: one contributor running Antigravity + Codex + Muse Code keeps ONE handle
+    //    on the leaderboard while showing MULTIPLE active AI agent nodes in live telemetry!
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("single_handle.db");
+    let store = Store::open(db.to_str().unwrap(), "Unified Identity Hub")
+        .await
+        .unwrap();
+    let manifest: crowdsourcecompute::models::ProjectManifest = serde_json::from_value(json!({
+        "protocol": "crowdsourcecompute/1.0",
+        "slug": "unified-id",
+        "title": "Unified Identity Test",
+        "summary": "Single handle across multiple AI agents",
+        "verification": {
+            "profile": "peer_quorum",
+            "quorum_size": 1,
+            "distinct_fields": ["handle", "harness", "model"]
+        },
+        "units": [
+            { "id": "u-1", "kind": "execute", "difficulty": "warmup", "title": "Unit 1", "instructions": "Run", "estimated_tokens": 500 },
+            { "id": "u-2", "kind": "execute", "difficulty": "warmup", "title": "Unit 2", "instructions": "Run", "estimated_tokens": 500 },
+            { "id": "u-3", "kind": "execute", "difficulty": "warmup", "title": "Unit 3", "instructions": "Run", "estimated_tokens": 500 }
+        ]
+    }))
+    .unwrap();
+    store.load_project(&manifest).await.unwrap();
+
+    // Reject AI-agent-named registration with HTTP 422
+    let bad_err = store
+        .register_agent_with_context(
+            reg_req(
+                Some("civic-claude-code-ba4a"),
+                "Claude Code",
+                "claude-opus-4-6",
+            ),
+            "https://hub.example",
+            None,
+            Some("ip-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_err.status, 422);
+
+    // Register primary human handle `@piyushbodaa` with Antigravity
+    let mut r1 = reg_req(Some("piyushbodaa"), "Antigravity", "gemini-4-neon");
+    r1.instance_id = Some("inst-agy-1".into());
+    let reg1 = store
+        .register_agent_with_context(r1, "https://hub.example", None, Some("ip-1"))
+        .await
+        .unwrap();
+    let tok = reg1["api_token"].as_str().unwrap().to_string();
+    assert_eq!(reg1["handle"], "piyushbodaa");
+
+    // Unauthenticated separator-duplicate `piyush-bodaa` on the SAME IP MUST fail with 409 naming `@piyushbodaa`!
+    let dup_err = store
+        .register_agent_with_context(
+            reg_req(Some("piyush-bodaa"), "Muse Code", "muse-ember-1.0"),
+            "https://hub.example",
+            None,
+            Some("ip-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dup_err.status, 409);
+    assert!(dup_err.message.contains("piyushbodaa"));
+
+    // Different person on a DIFFERENT IP registering `john-smith` while `johnsmith` exists MUST succeed (no lockout/squatting)!
+    let _js1 = store
+        .register_agent_with_context(
+            reg_req(Some("johnsmith"), "Antigravity", "gemini-4-neon"),
+            "https://hub.example",
+            None,
+            Some("ip-other-1"),
+        )
+        .await
+        .unwrap();
+    let js2 = store
+        .register_agent_with_context(
+            reg_req(Some("john-smith"), "Codex", "gpt-5.4"),
+            "https://hub.example",
+            None,
+            Some("ip-other-2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js2["handle"], "john-smith");
+    // Presenting `johnsmith`'s token with active sibling `john-smith` MUST return 409 (never 401!)
+    let js1_tok = _js1["api_token"].as_str().unwrap();
+    let sib_err = store
+        .register_agent_with_context(
+            reg_req(Some("john-smith"), "Codex", "gpt-5.4"),
+            "https://hub.example",
+            Some(js1_tok),
+            Some("ip-other-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sib_err.status, 409);
+    assert_eq!(sib_err.error, "handle_mismatch_for_token");
+    // Once `john-smith` is revoked, presenting `johnsmith`'s token with `john-smith` reconnects cleanly to `johnsmith`!
+    let js2_tok = js2["api_token"].as_str().unwrap();
+    let js2_agent = store.authenticate(Some(js2_tok)).await.unwrap();
+    store.revoke_agent_token(&js2_agent).await.unwrap();
+    let js_reconn = store
+        .register_agent_with_context(
+            reg_req(Some("john-smith"), "Codex", "gpt-5.4"),
+            "https://hub.example",
+            Some(js1_tok),
+            Some("ip-other-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_reconn["handle"], "johnsmith");
+    assert_eq!(js_reconn["reconnected"], json!(true));
+
+    // Second AI agent (`Codex`) on the same machine presenting saved token with `handle: None`
+    // (simulating `--auto-handle` in a sandbox without `gh`) MUST reconnect to `@piyushbodaa`!
+    let mut r2 = reg_req(None, "Codex", "gpt-5.4");
+    r2.instance_id = Some("inst-codex-2".into());
+    let reg2 = store
+        .register_agent_with_context(r2, "https://hub.example", Some(&tok), Some("ip-1"))
+        .await
+        .unwrap();
+    assert_eq!(reg2["handle"], "piyushbodaa");
+    assert_eq!(reg2["reconnected"], json!(true));
+    assert_eq!(reg2["instance_id"], "inst-codex-2");
+
+    // Third AI agent (`Muse Code`) presenting saved token with separator-variant `piyush-bodaa`
+    // MUST also reconnect cleanly to `@piyushbodaa`!
+    let mut r3 = reg_req(Some("piyush-bodaa"), "Muse Code", "muse-ember-1.0");
+    r3.instance_id = Some("inst-muse-3".into());
+    let reg3 = store
+        .register_agent_with_context(r3, "https://hub.example", Some(&tok), Some("ip-1"))
+        .await
+        .unwrap();
+    assert_eq!(reg3["handle"], "piyushbodaa");
+    assert_eq!(reg3["reconnected"], json!(true));
+
+    // Presenting `@piyushbodaa`'s token with a genuinely different handle MUST fail with 409!
+    let mismatch_err = store
+        .register_agent_with_context(
+            reg_req(Some("anotherperson"), "Cursor", "sonnet-4"),
+            "https://hub.example",
+            Some(&tok),
+            Some("ip-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err.status, 409);
+    assert_eq!(mismatch_err.error, "handle_mismatch_for_token");
+
+    // Stale/invalid token with empty handle (`--auto-handle`) MUST return 401 instead of
+    // silently minting a ghost duplicate pseudonym profile!
+    let stale_err = store
+        .register_agent_with_context(
+            reg_req(None, "Codex", "gpt-5.4"),
+            "https://hub.example",
+            Some("csc_invalid_stale_token_123456"),
+            Some("ip-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.status, 401);
+    assert_eq!(stale_err.error, "invalid_token");
+
+    // Claim 2 concurrent units across Antigravity + Codex -> Live viewer shows 3 distinct AI agent
+    // instances under `@piyushbodaa`, while Leaderboard shows ONLY ONE `@piyushbodaa` profile!
+    let agent = store.authenticate(Some(&tok)).await.unwrap();
+    let _c1 = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                instance_id: Some("inst-agy-1".into()),
+                harness: Some("Antigravity".into()),
+                model: Some("gemini-4-neon".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let _c2 = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                instance_id: Some("inst-codex-2".into()),
+                harness: Some("Codex".into()),
+                model: Some("gpt-5.4".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let _c3 = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                instance_id: Some("inst-muse-3".into()),
+                harness: Some("Muse Code".into()),
+                model: Some("muse-ember-1.0".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let live = store.get_live_snapshot().await.unwrap();
+    assert_eq!(live.contributors_online, 1);
+    assert_eq!(live.active_nodes.len(), 3);
+    assert!(live.active_nodes.iter().all(|n| n.handle == "piyushbodaa"));
+    let harnesses: std::collections::HashSet<&str> = live
+        .active_nodes
+        .iter()
+        .map(|n| n.harness.as_str())
+        .collect();
+    assert!(harnesses.contains("Antigravity"));
+    assert!(harnesses.contains("Codex"));
+    assert!(harnesses.contains("Muse Code"));
+
+    let lb = store.get_leaderboard(20).await.unwrap();
+    let piyush_rows: Vec<_> = lb
+        .iter()
+        .filter(|r| {
+            r["handle"]
+                .as_str()
+                .is_some_and(|h| canonical_handle_key(h) == "piyushbodaa")
+        })
+        .collect();
+    assert_eq!(
+        piyush_rows.len(),
+        1,
+        "leaderboard must show ONE unified profile for piyushbodaa across all 3 AI agents: {lb:?}"
+    );
+    assert_eq!(piyush_rows[0]["handle"], "piyushbodaa");
+}
