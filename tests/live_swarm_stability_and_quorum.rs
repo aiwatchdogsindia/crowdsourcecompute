@@ -5,7 +5,7 @@ use crowdsourcecompute::models::{
     compute_escalated_cooldown_s, compute_unit_backoff_s, extract_public_source_hosts, iso_utc,
     utc_now, AgentDescriptor, ClaimRequest, DisconnectRequest, ProjectManifest, RegisterRequest,
     ReleaseRequest, SeedUnit, SubmitRequest, UnitInput, MAX_ESCALATED_TRANSIENT_COOLDOWN_S,
-    MAX_UNIT_BACKOFF_S,
+    MAX_SOURCE_HOST_BACKOFF_S, MAX_UNIT_BACKOFF_S, SOURCE_HOST_DECAY_WINDOW_S,
 };
 use crowdsourcecompute::quorum::{
     artifact_has_failing_substantive_checks, canonical_peer_verdict,
@@ -188,6 +188,23 @@ async fn test_quorum_substantive_dispute_and_split_vote_cannot_auto_verify_3_to_
         ),
         QuorumDecision::Reject
     );
+    // Unanimous 3/3 rejections settle as Reject even if already in split_vote/needs_adjudication
+    assert_eq!(
+        evaluate_peer_quorum(
+            &[pv_disp.clone(), pv_disp.clone(), pv_disp.clone()],
+            3,
+            "split_vote"
+        ),
+        QuorumDecision::Reject
+    );
+    assert_eq!(
+        evaluate_peer_quorum(
+            &[pv_disp.clone(), pv_plain_rej.clone(), pv_plain_rej.clone()],
+            3,
+            "needs_adjudication"
+        ),
+        QuorumDecision::Reject
+    );
 
     // 1b. End-to-end Store test reproducing fnd-eba22951cc90 (1 substantive dispute + 3 confirms)
     let store = Store::open(":memory:", "Quorum Dispute Hub").await.unwrap();
@@ -211,6 +228,20 @@ async fn test_quorum_substantive_dispute_and_split_vote_cannot_auto_verify_3_to_
         stage: None,
         program: "main".into(),
         title: "Second audit unit for split-vote adjudication confirm flow".into(),
+        instructions: "Run check and submit result".into(),
+        estimated_tokens: 10_000,
+        depends_on: vec![],
+        inputs: vec![],
+        constraints: json!({}),
+        payload: json!({}),
+    });
+    proj.units.push(SeedUnit {
+        id: "dispute-lock-audit-03".into(),
+        kind: "execute".into(),
+        difficulty: "solid".into(),
+        stage: None,
+        program: "main".into(),
+        title: "Third audit unit for unanimous substantive rejection settlement".into(),
         instructions: "Run check and submit result".into(),
         estimated_tokens: 10_000,
         depends_on: vec![],
@@ -372,6 +403,22 @@ async fn test_quorum_substantive_dispute_and_split_vote_cannot_auto_verify_3_to_
         "split_vote",
         "3 subsequent confirm votes MUST NOT bypass an unresolved substantive dispute"
     );
+    // Open adjudicate unit payload must have refreshed to reflect the latest 3 confirms / 1 reject tally!
+    let refreshed_adj_payload: Value = {
+        let reader = store.db.read().await;
+        let row = reader
+            .query_opt(
+                "SELECT payload_json FROM units WHERE unit_id = ?",
+                &[DbValue::from(adj_uid.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&row.get_str("payload_json")).unwrap()
+    };
+    assert_eq!(refreshed_adj_payload["confirms"], 3);
+    assert_eq!(refreshed_adj_payload["rejects"], 1);
+    assert_eq!(refreshed_adj_payload["substantive_disputes"], 1);
     let author_pts_before_adj: i64 = store.get_contributor("alice-author").await.unwrap()["points"]
         .as_i64()
         .unwrap();
@@ -476,6 +523,107 @@ async fn test_quorum_substantive_dispute_and_split_vote_cannot_auto_verify_3_to_
     assert_eq!(
         store.unit_status("dispute-lock-audit-02").await.unwrap()["state"],
         "accepted"
+    );
+
+    // 1d. Unanimous 3/3 substantive rejections:
+    //     Vote #1 enters split_vote + spawns adjudicate-*; Vote #2 refreshes open adjudicate payload
+    //     with BOTH dispute records; Vote #3 (3/3 reject, 0 confirm) settles directly as 'disputed'
+    //     without deadlocking on a 4th adjudicator AND withdraws the redundant open adjudicate unit!
+    let sub3 = store
+        .submit_work(
+            author.clone(),
+            submit_req("result", json!({ "summary": "Broken calculation" })),
+            None,
+            Some("dispute-lock-audit-03".into()),
+        )
+        .await
+        .unwrap();
+    let u3_v1 = sub3["spawned_units"][0].as_str().unwrap().to_string();
+    let u3_v2 = sub3["spawned_units"][1].as_str().unwrap().to_string();
+    let u3_v3 = sub3["spawned_units"][2].as_str().unwrap().to_string();
+
+    let r_u3_v1 = store
+        .submit_work(
+            codex.clone(),
+            submit_req(
+                "verification",
+                json!({
+                    "verdict": "dispute",
+                    "checks": { "metric_tolerance": "fail" },
+                    "notes": "Dispute #1: metric_tolerance fail"
+                }),
+            ),
+            None,
+            Some(u3_v1),
+        )
+        .await
+        .unwrap();
+    let adj3_uid = r_u3_v1["spawned_units"][0].as_str().unwrap().to_string();
+    assert_eq!(
+        store.unit_status("dispute-lock-audit-03").await.unwrap()["state"],
+        "split_vote"
+    );
+
+    let r_u3_v2 = store
+        .submit_work(
+            claude.clone(),
+            submit_req(
+                "verification",
+                json!({
+                    "verdict": "dispute",
+                    "checks": { "deterministic_reproduction": "fail" },
+                    "notes": "Dispute #2: deterministic_reproduction fail"
+                }),
+            ),
+            None,
+            Some(u3_v2),
+        )
+        .await
+        .unwrap();
+    assert!(r_u3_v2["spawned_units"].as_array().unwrap().is_empty());
+    assert_eq!(
+        store.unit_status("dispute-lock-audit-03").await.unwrap()["state"],
+        "split_vote"
+    );
+    // Open adjudicate unit payload MUST now contain BOTH peer disputes!
+    let adj3_payload: Value = {
+        let reader = store.db.read().await;
+        let row = reader
+            .query_opt(
+                "SELECT payload_json FROM units WHERE unit_id = ?",
+                &[DbValue::from(adj3_uid.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&row.get_str("payload_json")).unwrap()
+    };
+    assert_eq!(adj3_payload["rejects"], 2);
+    assert_eq!(adj3_payload["substantive_disputes"], 2);
+    assert_eq!(adj3_payload["disputes"].as_array().unwrap().len(), 2);
+
+    // Vote #3 (3/3 unanimous rejection) settles directly as 'disputed' & withdraws adjudicate-*!
+    store
+        .submit_work(
+            muse.clone(),
+            submit_req(
+                "verification",
+                json!({ "verdict": "reject", "notes": "Dispute #3 confirmed wrong" }),
+            ),
+            None,
+            Some(u3_v3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.unit_status("dispute-lock-audit-03").await.unwrap()["state"],
+        "disputed",
+        "3/3 unanimous rejections must settle directly as disputed without deadlocking in split_vote"
+    );
+    assert_eq!(
+        store.unit_status(&adj3_uid).await.unwrap()["state"],
+        "withdrawn",
+        "redundant open adjudicate unit must be withdrawn once 3/3 rejection settles target"
     );
 }
 
@@ -745,6 +893,80 @@ async fn test_progressive_exponential_cooldown_host_backoff_and_auto_quarantine(
         empty_host["diagnostics"]["hint"]
     );
 
+    // Verify decay window strictly exceeds MAX_SOURCE_HOST_BACKOFF_S so a retry right after a
+    // max 1h backoff expires preserves `failure_count` and does NOT reset to 0!
+    const {
+        assert!(SOURCE_HOST_DECAY_WINDOW_S > MAX_SOURCE_HOST_BACKOFF_S);
+    }
+    {
+        let expired_backoff = iso_utc(utc_now() - chrono::Duration::seconds(5));
+        let failed_just_over_1h_ago =
+            iso_utc(utc_now() - chrono::Duration::seconds(MAX_SOURCE_HOST_BACKOFF_S + 5));
+        let mut tx = store.db.tx().await.unwrap();
+        tx.execute(
+            "UPDATE source_host_cooldowns SET failure_count = 6, last_failed_at = ?, expires_at = ? WHERE agent_id = ? AND host = 'blocked.gov.in'",
+            &[
+                DbValue::from(failed_just_over_1h_ago),
+                DbValue::from(expired_backoff),
+                DbValue::from(agent.agent_id.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let reap_mid = store.reap_expired().await.unwrap();
+    assert_eq!(
+        reap_mid["pruned_host_cooldowns"], 0,
+        "reap_expired must not prune source_host_cooldowns inside the 2h decay window"
+    );
+    let c_h4_retry = store
+        .claim_unit(
+            &agent,
+            ClaimRequest {
+                unit_id: Some("u-host-4".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rel_h4_retry = store
+        .release_lease(
+            &agent,
+            c_h4_retry["lease"]["lease_id"].as_str().unwrap(),
+            ReleaseRequest {
+                reason: "source_unavailable".into(),
+                notes: "Still dead after 1h backoff".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: Some("inst-a".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rel_h4_retry["host_backoff_hosts"],
+        json!(["blocked.gov.in"]),
+        "retry right after 1h max backoff must immediately re-apply host backoff"
+    );
+    let preserved_fails: i64 = store
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT failure_count FROM source_host_cooldowns WHERE agent_id = ? AND host = 'blocked.gov.in'",
+            &[DbValue::from(agent.agent_id.as_str())],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("failure_count");
+    assert_eq!(
+        preserved_fails, 7,
+        "failure_count must increment 6 -> 7 rather than resetting after 1h backoff"
+    );
+
     // Submitting a unit on blocked.gov.in (e.g. via explicit claim) clears source_host_cooldowns!
     let c_h4 = store
         .claim_unit(
@@ -987,6 +1209,70 @@ async fn test_legacy_empty_attribution_diagnostics_vs_cooldown_vs_independent_pe
         .as_str()
         .unwrap()
         .contains("legacy-diag-audit-01"));
+
+    // 3b. MissingCandidateAttribution on a model-only project (same-handle caller missing harness)
+    //     MUST increment diag_missing_attribution and trigger 422 missing_agent_attribution rather
+    //     than being masked as independent_peer_blocked!
+    let store_m = Store::open(":memory:", "Model-Only Missing Attr Hub")
+        .await
+        .unwrap();
+    let mut m_proj = scaffold_manifest(
+        "peer-audit",
+        "model-only-attr",
+        "Model Only Attr Test",
+        "Verifies MissingCandidateAttribution surfaces 422 missing_agent_attribution.",
+        "",
+    )
+    .unwrap();
+    m_proj.verification.quorum_size = 1;
+    m_proj.verification.distinct_fields = vec!["model".into()];
+    m_proj.policies.require_benign_explanations = false;
+    m_proj.policies.neutral_language = false;
+    m_proj.policies.scrub_pii = false;
+    store_m.load_project(&m_proj).await.unwrap();
+
+    let rm = store_m
+        .register_agent(
+            reg_req(
+                "model-pilot",
+                "Antigravity",
+                "gemini-4-neon",
+                Some("inst-m1"),
+            ),
+            "",
+        )
+        .await
+        .unwrap();
+    let m_agent = store_m
+        .authenticate(rm["api_token"].as_str())
+        .await
+        .unwrap();
+    store_m
+        .submit_work(
+            m_agent.clone(),
+            submit_req("result", json!({ "summary": "Model-only primary" })),
+            None,
+            Some("model-only-attr-audit-01".into()),
+        )
+        .await
+        .unwrap();
+    // Simulate a legacy account row with empty harness and a distinct model attempting same-account verify
+    let mut empty_harness_agent = m_agent.clone();
+    empty_harness_agent.harness.clear();
+    empty_harness_agent.model = "claude-opus-4-6".into();
+    let missing_attr_err = store_m
+        .claim_unit(
+            &empty_harness_agent,
+            ClaimRequest {
+                kinds: Some(vec!["verify".into()]),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing_attr_err.status, 422);
+    assert_eq!(missing_attr_err.error, "missing_agent_attribution");
 }
 
 // ---------------------------------------------------------------------------

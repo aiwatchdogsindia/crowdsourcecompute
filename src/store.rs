@@ -20,7 +20,7 @@ use crate::models::{
     HOST_NETWORK_SKIP_REASONS, HOST_NETWORK_TRANSIENT_REASONS, MAX_ESCALATED_TRANSIENT_COOLDOWN_S,
     MAX_SOURCE_HOST_BACKOFF_S, MAX_UNIT_BACKOFF_S, PERMANENT_SKIP_RELEASE_REASONS,
     POISON_PILL_RELEASE_REASONS, RELEASE_REASONS, SOURCE_HOST_BACKOFF_THRESHOLD,
-    TERMINAL_UNIT_STATES, TRANSIENT_RELEASE_REASONS, UNIT_KINDS,
+    SOURCE_HOST_DECAY_WINDOW_S, TERMINAL_UNIT_STATES, TRANSIENT_RELEASE_REASONS, UNIT_KINDS,
 };
 use crate::quorum::{
     artifact_has_failing_substantive_checks, canonical_peer_verdict,
@@ -1145,14 +1145,14 @@ impl Store {
             )
             .await
             .unwrap_or(0);
-        let cutoff_1h = iso_utc(now_dt - Duration::hours(1));
+        let host_decay_cutoff = iso_utc(now_dt - Duration::seconds(SOURCE_HOST_DECAY_WINDOW_S));
         let pruned_host_cooldowns = tx
             .execute(
                 "DELETE FROM source_host_cooldowns WHERE (expires_at != '' AND expires_at <= ? AND last_failed_at <= ?) OR (expires_at = '' AND last_failed_at <= ?)",
                 &[
                     DbValue::from(now_s.as_str()),
-                    DbValue::from(cutoff_1h.as_str()),
-                    DbValue::from(cutoff_1h.as_str()),
+                    DbValue::from(host_decay_cutoff.as_str()),
+                    DbValue::from(host_decay_cutoff.as_str()),
                 ],
             )
             .await
@@ -4229,12 +4229,16 @@ impl Store {
                             &candidate_part,
                             &proj.verification.distinct_fields,
                         ) {
-                            diag_diversity_blocked += 1;
                             match block_kind {
+                                IndependenceBlockKind::MissingCandidateAttribution => {
+                                    diag_missing_attribution += 1;
+                                }
                                 IndependenceBlockKind::LegacyPriorAttribution => {
+                                    diag_diversity_blocked += 1;
                                     diag_legacy_attribution_blocked += 1;
                                 }
                                 _ => {
+                                    diag_diversity_blocked += 1;
                                     diag_independent_peer_blocked += 1;
                                     for f in &proj.verification.distinct_fields {
                                         diag_diversity_fields.insert(f.clone());
@@ -5132,7 +5136,8 @@ impl Store {
         // this account, pause claiming sibling units from that dead/WAF-blocked host.
         if HOST_BACKOFF_FAILURE_REASONS.contains(&req.reason.as_str()) {
             if let Some(ref u) = unit {
-                let host_window_cutoff = iso_utc(now_dt - Duration::hours(1));
+                let host_window_cutoff =
+                    iso_utc(now_dt - Duration::seconds(SOURCE_HOST_DECAY_WINDOW_S));
                 let host_base_s = proj.lease_defaults.transient_cooldown_s.clamp(60, 600);
                 for host in extract_public_source_hosts(&u.inputs_json) {
                     let prev_fails = tx
@@ -7450,16 +7455,25 @@ impl Store {
                     .await
                     .map_err(map_db_err)?
                 };
+                let adj_payload = json!({
+                    "target_unit_id": target_unit.unit_id,
+                    "target_submission_id": target_sub_id,
+                    "confirms": confirms,
+                    "rejects": rejects,
+                    "substantive_disputes": substantive_disputes,
+                    "disputes": dispute_records,
+                    "target_artifact": target_artifact,
+                });
+                let adj_title = format!(
+                    "Adjudicate {} ({confirms} confirm / {rejects} reject): {}",
+                    if substantive_disputes > 0 {
+                        "substantive dispute"
+                    } else {
+                        "split vote"
+                    },
+                    target_unit.title.chars().take(100).collect::<String>()
+                );
                 if split_updated == 1 {
-                    let adj_payload = json!({
-                        "target_unit_id": target_unit.unit_id,
-                        "target_submission_id": target_sub_id,
-                        "confirms": confirms,
-                        "rejects": rejects,
-                        "substantive_disputes": substantive_disputes,
-                        "disputes": dispute_records,
-                        "target_artifact": target_artifact,
-                    });
                     tx.execute(
                         "INSERT OR IGNORE INTO units (unit_id, project_slug, kind, difficulty, stage, program, title, instructions, estimated_tokens, depends_on_json, inputs_json, constraints_json, payload_json, state, target_submission_id, unlocks_count, priority_score, created_at, updated_at) VALUES (?, ?, 'adjudicate', ?, ?, ?, ?, ?, ?, '[]', ?, '{}', ?, 'open', ?, 0, ?, ?, ?)",
                         &[
@@ -7468,15 +7482,7 @@ impl Store {
                             DbValue::from(target_unit.difficulty.as_str()),
                             DbValue::from(target_unit.stage.as_deref()),
                             DbValue::from(target_unit.program.as_str()),
-                            DbValue::from(format!(
-                                "Adjudicate {} ({confirms} confirm / {rejects} reject): {}",
-                                if substantive_disputes > 0 {
-                                    "substantive dispute"
-                                } else {
-                                    "split vote"
-                                },
-                                target_unit.title.chars().take(100).collect::<String>()
-                            )),
+                            DbValue::from(adj_title),
                             DbValue::from("Peer verifiers raised a dispute or split vote on this submission. Independently re-verify against pinned sources and cast the deciding confirm/reject vote."),
                             DbValue::Int(target_unit.estimated_tokens.min(120_000)),
                             DbValue::from(target_unit.inputs_json.as_str()),
@@ -7523,6 +7529,20 @@ impl Store {
                         }
                     )
                 } else {
+                    // Refresh any still-open adjudicate unit so the adjudicator sees the latest
+                    // tally and all peer dispute records, not only vote #1.
+                    let _ = tx
+                        .execute(
+                            "UPDATE units SET title = ?, payload_json = ?, updated_at = ? \
+                             WHERE target_submission_id = ? AND kind = 'adjudicate' AND state = 'open'",
+                            &[
+                                DbValue::from(adj_title),
+                                DbValue::from(dumps_json(&adj_payload)),
+                                DbValue::from(now_s),
+                                DbValue::from(target_sub_id),
+                            ],
+                        )
+                        .await;
                     format!(
                         "Target {} remains awaiting adjudication ({confirms} confirm / {rejects} reject); peer vote recorded without auto-confirmation",
                         target_unit.unit_id

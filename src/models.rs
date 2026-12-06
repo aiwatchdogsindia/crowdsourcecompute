@@ -110,6 +110,10 @@ pub const MAX_UNIT_BACKOFF_S: i64 = 14_400;
 /// Upper cap (seconds) for per-account source-host backoff across dead/403 hosts (1h).
 pub const MAX_SOURCE_HOST_BACKOFF_S: i64 = 3_600;
 
+/// Failure-count decay window (seconds) for per-account source-host backoff (2h, strictly larger
+/// than [`MAX_SOURCE_HOST_BACKOFF_S`] so retries right after a max 1h backoff preserve escalation).
+pub const SOURCE_HOST_DECAY_WINDOW_S: i64 = MAX_SOURCE_HOST_BACKOFF_S * 2;
+
 /// Compute progressively escalated cooldown duration (`base_s * 2^(retry_count - 1)`),
 /// preserving `base_s` on the first failure (`retry_count <= 1`) and clamping to `max_cap_s.max(base_s)`.
 pub fn compute_escalated_cooldown_s(base_s: i64, retry_count: i64, max_cap_s: i64) -> i64 {

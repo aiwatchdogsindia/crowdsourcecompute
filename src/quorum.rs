@@ -135,6 +135,8 @@ pub fn peer_vote_from_artifact(artifact: &Value) -> Option<PeerVote> {
 ///
 /// 1. Once a target is in `"split_vote"` or `"needs_adjudication"`, regular peer votes can NEVER
 ///    auto-promote it to [`QuorumDecision::Confirm`] — explicit adjudication is required.
+///    However, if all `quorum_size` peer votes unanimously reject (zero confirms), the target
+///    settles directly as [`QuorumDecision::Reject`] so unanimous rejections never deadlock.
 /// 2. Any unresolved rejection/dispute prevents [`QuorumDecision::Confirm`] even if `confirms >= quorum_size`
 ///    (e.g. a 3-confirm vs 1-dispute tally can never silently bypass adjudication).
 /// 3. A substantive dispute (failed `metric_tolerance` / `deterministic_reproduction` / grounding check)
@@ -147,9 +149,7 @@ pub fn evaluate_peer_quorum(
 ) -> QuorumDecision {
     let required = quorum_size.max(1);
     let state_norm = current_state.trim().to_ascii_lowercase();
-    if matches!(state_norm.as_str(), "split_vote" | "needs_adjudication") {
-        return QuorumDecision::NeedsAdjudication;
-    }
+    let in_adjudication = matches!(state_norm.as_str(), "split_vote" | "needs_adjudication");
 
     let mut confirms = 0usize;
     let mut rejects = 0usize;
@@ -170,12 +170,22 @@ pub fn evaluate_peer_quorum(
         }
     }
     let total = confirms + rejects;
+    let unanimous_reject_quorum = confirms == 0 && rejects == total && rejects >= required;
+
+    if in_adjudication {
+        return if unanimous_reject_quorum {
+            QuorumDecision::Reject
+        } else {
+            QuorumDecision::NeedsAdjudication
+        };
+    }
 
     if has_substantive_dispute {
-        if confirms == 0 && rejects == total && rejects >= required {
-            return QuorumDecision::Reject;
-        }
-        return QuorumDecision::NeedsAdjudication;
+        return if unanimous_reject_quorum {
+            QuorumDecision::Reject
+        } else {
+            QuorumDecision::NeedsAdjudication
+        };
     }
 
     if total < required {
@@ -184,7 +194,7 @@ pub fn evaluate_peer_quorum(
 
     if rejects == 0 && confirms == total && confirms >= required {
         QuorumDecision::Confirm
-    } else if confirms == 0 && rejects == total && rejects >= required {
+    } else if unanimous_reject_quorum {
         QuorumDecision::Reject
     } else {
         QuorumDecision::NeedsAdjudication
