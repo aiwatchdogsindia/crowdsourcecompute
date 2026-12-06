@@ -4277,20 +4277,185 @@ impl Store {
         }
 
         let Some((chosen, proj)) = picked else {
-            let total_open_units = tx
-                .query_opt("SELECT COUNT(*) AS c FROM units WHERE state = 'open'", &[])
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0);
-            let in_cooldown = if !cand_actor_key.is_empty() {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
-                     EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
-                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?) \
-                     OR (SELECT COUNT(*) FROM participant_cooldowns pc_cap WHERE pc_cap.agent_id = ? AND pc_cap.unit_id = u.unit_id AND pc_cap.expires_at > ?) >= ?)",
-                    &[
+            let proj_filter = req
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (total_open_units, retry_after_s, diagnostics) = if let Some(raw_uid) = req
+                .unit_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if diag_missing_attribution > 0 && diag_diversity_blocked == 0 {
+                    return Err(DeskError::new(
+                        422,
+                        "missing_agent_attribution",
+                        "Open peer-verified units require non-empty harness and model attribution; pass --harness and --model.",
+                    ));
+                }
+                let target_row = tx
+                    .query_opt(
+                        "SELECT unit_id, project_slug, state, available_at FROM units WHERE unit_id = ? LIMIT 1",
+                        &[DbValue::from(raw_uid)],
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                let ordered_fields: Vec<&str> = ["handle", "harness", "model"]
+                    .into_iter()
+                    .filter(|f| diag_diversity_fields.contains(*f))
+                    .collect();
+                let fields_label = if ordered_fields.is_empty() {
+                    "harness/model".to_string()
+                } else {
+                    ordered_fields.join("/")
+                };
+                let (u_state, avail_out, retry_after_s, total_open_units, delayed, hint) =
+                    match target_row {
+                        None => (
+                            "not_found".to_string(),
+                            Value::Null,
+                            15i64,
+                            0i64,
+                            0i64,
+                            format!("Requested unit '{raw_uid}' was not found."),
+                        ),
+                        Some(r) => {
+                            let uid = r.get_str("unit_id");
+                            let ps = r.get_str("project_slug");
+                            let st = r.get_str("state");
+                            let avail = r.get_str("available_at");
+                            let avail_dt = if avail.is_empty() {
+                                None
+                            } else {
+                                parse_iso(&avail)
+                            };
+                            let in_backoff = avail_dt.is_some_and(|dt| dt > now_dt);
+                            let is_open = st.eq_ignore_ascii_case("open");
+
+                            if let Some(pf) = proj_filter.filter(|s| *s != ps) {
+                                (
+                                    st,
+                                    if avail.is_empty() {
+                                        Value::Null
+                                    } else {
+                                        json!(avail)
+                                    },
+                                    15,
+                                    0,
+                                    0,
+                                    format!(
+                                        "Requested unit '{uid}' belongs to project '{ps}', not '{pf}'."
+                                    ),
+                                )
+                            } else if !is_open {
+                                (
+                                    st.clone(),
+                                    Value::Null,
+                                    15,
+                                    0,
+                                    0,
+                                    format!(
+                                        "Requested unit '{uid}' is currently '{st}' (not open for claiming)."
+                                    ),
+                                )
+                            } else if in_backoff {
+                                let rem_s = avail_dt
+                                    .map(|dt| (dt - now_dt).num_seconds().max(1))
+                                    .unwrap_or(15);
+                                let ra = rem_s.clamp(1, 60);
+                                (
+                                    "backoff".to_string(),
+                                    json!(avail),
+                                    ra,
+                                    1,
+                                    1,
+                                    format!(
+                                        "Requested unit '{uid}' is in transient retry backoff until {avail} ({rem_s}s remaining)."
+                                    ),
+                                )
+                            } else {
+                                let reason_hint = if diag_legacy_attribution_blocked > 0 {
+                                    format!(
+                                        "Requested unit '{uid}' has legacy empty author/prior harness/model attribution and requires a different contributor handle."
+                                    )
+                                } else if diag_diversity_blocked > 0 {
+                                    format!(
+                                        "Requested unit '{uid}' requires an independent {fields_label} peer."
+                                    )
+                                } else if diag_concurrency_capped > 0 {
+                                    format!(
+                                        "Requested unit '{uid}' is open but this agent is at the per-project concurrency cap."
+                                    )
+                                } else if diag_capability_mismatch > 0 {
+                                    format!(
+                                        "Requested unit '{uid}' is open but did not match requested capabilities/engine versions."
+                                    )
+                                } else {
+                                    format!(
+                                        "Requested unit '{uid}' is open but did not match this agent's filters or peer-independence requirements."
+                                    )
+                                };
+                                (st, Value::Null, 15, 1, 0, reason_hint)
+                            }
+                        }
+                    };
+                let mut diag = json!({
+                    "requested_unit_id": raw_uid,
+                    "requested_unit_state": u_state,
+                    "available_at": avail_out,
+                    "retry_after_s": retry_after_s,
+                    "total_open_units": total_open_units,
+                    "eligible_open_units": 0,
+                    "in_cooldown_for_agent": 0,
+                    "source_host_backoff": diag_source_host_backoff,
+                    "excluded_for_agent": 0,
+                    "delayed_backoff": delayed,
+                    "diversity_blocked": diag_diversity_blocked,
+                    "legacy_attribution_blocked": diag_legacy_attribution_blocked,
+                    "independent_peer_blocked": diag_independent_peer_blocked,
+                    "concurrency_capped": diag_concurrency_capped,
+                    "capability_mismatch": diag_capability_mismatch,
+                    "hint": hint,
+                });
+                if let (Some(pf), Some(obj)) = (proj_filter, diag.as_object_mut()) {
+                    obj.insert("project".into(), json!(pf));
+                }
+                (total_open_units, retry_after_s, diag)
+            } else {
+                let proj_sql = if proj_filter.is_some() {
+                    " AND u.project_slug = ?"
+                } else {
+                    ""
+                };
+                let mut total_params: Vec<DbValue> = Vec::new();
+                let total_sql = if let Some(pf) = proj_filter {
+                    total_params.push(DbValue::from(pf));
+                    "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND project_slug = ?"
+                } else {
+                    "SELECT COUNT(*) AS c FROM units WHERE state = 'open'"
+                };
+                let total_open_units = tx
+                    .query_opt(total_sql, &total_params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0);
+                let in_cooldown = if !cand_actor_key.is_empty() {
+                    let cd_sql = format!(
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                         EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
+                         OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?) \
+                         OR (SELECT COUNT(*) FROM participant_cooldowns pc_cap WHERE pc_cap.agent_id = ? AND pc_cap.unit_id = u.unit_id AND pc_cap.expires_at > ?) >= ?)"
+                    );
+                    let mut cd_params: Vec<DbValue> = Vec::new();
+                    if let Some(pf) = proj_filter {
+                        cd_params.push(DbValue::from(pf));
+                    }
+                    cd_params.extend([
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(agent.agent_id.as_str()),
@@ -4299,38 +4464,48 @@ impl Store {
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::Int(MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
-            } else {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
-                     EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
-                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))",
-                    &[
+                    ]);
+                    tx.query_opt(&cd_sql, &cd_params)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.get_i64("c"))
+                        .unwrap_or(0)
+                } else {
+                    let cd_sql = format!(
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                         EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
+                         OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))"
+                    );
+                    let mut cd_params: Vec<DbValue> = Vec::new();
+                    if let Some(pf) = proj_filter {
+                        cd_params.push(DbValue::from(pf));
+                    }
+                    cd_params.extend([
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
-            };
-            let excluded_for_agent = if !cand_actor_key.is_empty() {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
-                     EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
-                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))) \
-                     OR (SELECT COUNT(*) FROM participant_unit_exclusions pue_cap WHERE pue_cap.agent_id = ? AND pue_cap.unit_id = u.unit_id AND ((pue_cap.expires_at != '' AND pue_cap.expires_at > ?) OR (pue_cap.expires_at = '' AND pue_cap.created_at > ?))) >= ?)",
-                    &[
+                    ]);
+                    tx.query_opt(&cd_sql, &cd_params)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.get_i64("c"))
+                        .unwrap_or(0)
+                };
+                let excluded_for_agent = if !cand_actor_key.is_empty() {
+                    let ex_sql = format!(
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                         EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
+                         OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))) \
+                         OR (SELECT COUNT(*) FROM participant_unit_exclusions pue_cap WHERE pue_cap.agent_id = ? AND pue_cap.unit_id = u.unit_id AND ((pue_cap.expires_at != '' AND pue_cap.expires_at > ?) OR (pue_cap.expires_at = '' AND pue_cap.created_at > ?))) >= ?)"
+                    );
+                    let mut ex_params: Vec<DbValue> = Vec::new();
+                    if let Some(pf) = proj_filter {
+                        ex_params.push(DbValue::from(pf));
+                    }
+                    ex_params.extend([
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(legacy_excl_cutoff.as_str()),
@@ -4342,113 +4517,145 @@ impl Store {
                         DbValue::from(now_s.as_str()),
                         DbValue::from(legacy_excl_cutoff.as_str()),
                         DbValue::Int(MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
-            } else {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
-                     EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
-                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))",
-                    &[
+                    ]);
+                    tx.query_opt(&ex_sql, &ex_params)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.get_i64("c"))
+                        .unwrap_or(0)
+                } else {
+                    let ex_sql = format!(
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                         EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
+                         OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))"
+                    );
+                    let mut ex_params: Vec<DbValue> = Vec::new();
+                    if let Some(pf) = proj_filter {
+                        ex_params.push(DbValue::from(pf));
+                    }
+                    ex_params.extend([
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(legacy_excl_cutoff.as_str()),
                         DbValue::from(agent.agent_id.as_str()),
                         DbValue::from(now_s.as_str()),
                         DbValue::from(legacy_excl_cutoff.as_str()),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
-            };
-            if diag_missing_attribution > 0
-                && diag_diversity_blocked == 0
-                && in_cooldown == 0
-                && excluded_for_agent == 0
-            {
-                return Err(DeskError::new(
-                    422,
-                    "missing_agent_attribution",
-                    "Open peer-verified units require non-empty harness and model attribution; pass --harness and --model.",
-                ));
-            }
-            let delayed_backoff = tx
-                .query_opt(
-                    "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND available_at != '' AND available_at > ?",
-                    &[DbValue::from(now_s.as_str())],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0);
-            let active_cooldown_total = in_cooldown + delayed_backoff + diag_source_host_backoff;
-            let hint = if total_open_units == 0 {
-                "No open units currently queued on this Hub; waiting for new work.".to_string()
-            } else if diag_legacy_attribution_blocked > 0
-                && diag_legacy_attribution_blocked
-                    >= diag_independent_peer_blocked + active_cooldown_total + excluded_for_agent
-            {
-                if diag_independent_peer_blocked > 0 {
-                    format!(
-                        "{diag_legacy_attribution_blocked} open unit(s) have legacy empty author/prior attribution (require a different contributor handle) and {diag_independent_peer_blocked} require an independent peer."
-                    )
-                } else {
-                    format!(
-                        "{diag_legacy_attribution_blocked} open unit(s) have legacy empty author/prior harness/model attribution and require a different contributor handle (anti-self-verification fails closed for same-handle sibling agents)."
-                    )
-                }
-            } else if diag_diversity_blocked > 0
-                && diag_diversity_blocked >= active_cooldown_total + excluded_for_agent
-            {
-                let ordered_fields: Vec<&str> = ["handle", "harness", "model"]
-                    .into_iter()
-                    .filter(|f| diag_diversity_fields.contains(*f))
-                    .collect();
-                let fields_label = if ordered_fields.is_empty() {
-                    "harness/model".to_string()
-                } else {
-                    ordered_fields.join("/")
+                    ]);
+                    tx.query_opt(&ex_sql, &ex_params)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.get_i64("c"))
+                        .unwrap_or(0)
                 };
-                if diag_legacy_attribution_blocked > 0 {
+                if diag_missing_attribution > 0
+                    && diag_diversity_blocked == 0
+                    && in_cooldown == 0
+                    && excluded_for_agent == 0
+                {
+                    return Err(DeskError::new(
+                        422,
+                        "missing_agent_attribution",
+                        "Open peer-verified units require non-empty harness and model attribution; pass --harness and --model.",
+                    ));
+                }
+                let db_sql = format!(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND u.available_at != '' AND u.available_at > ?"
+                );
+                let mut db_params: Vec<DbValue> = Vec::new();
+                if let Some(pf) = proj_filter {
+                    db_params.push(DbValue::from(pf));
+                }
+                db_params.push(DbValue::from(now_s.as_str()));
+                let delayed_backoff = tx
+                    .query_opt(&db_sql, &db_params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0);
+                let active_cooldown_total =
+                    in_cooldown + delayed_backoff + diag_source_host_backoff;
+                let hint = if total_open_units == 0 {
+                    "No open units currently queued on this Hub; waiting for new work.".to_string()
+                } else if diag_legacy_attribution_blocked > 0
+                    && diag_legacy_attribution_blocked
+                        >= diag_independent_peer_blocked
+                            + active_cooldown_total
+                            + excluded_for_agent
+                {
+                    if diag_independent_peer_blocked > 0 {
+                        format!(
+                            "{diag_legacy_attribution_blocked} open unit(s) have legacy empty author/prior attribution (require a different contributor handle) and {diag_independent_peer_blocked} require an independent peer."
+                        )
+                    } else {
+                        format!(
+                            "{diag_legacy_attribution_blocked} open unit(s) have legacy empty author/prior harness/model attribution and require a different contributor handle (anti-self-verification fails closed for same-handle sibling agents)."
+                        )
+                    }
+                } else if diag_diversity_blocked > 0
+                    && diag_diversity_blocked >= active_cooldown_total + excluded_for_agent
+                {
+                    let ordered_fields: Vec<&str> = ["handle", "harness", "model"]
+                        .into_iter()
+                        .filter(|f| diag_diversity_fields.contains(*f))
+                        .collect();
+                    let fields_label = if ordered_fields.is_empty() {
+                        "harness/model".to_string()
+                    } else {
+                        ordered_fields.join("/")
+                    };
+                    if diag_legacy_attribution_blocked > 0 {
+                        format!(
+                            "{diag_independent_peer_blocked} open unit(s) require an independent {fields_label} peer and {diag_legacy_attribution_blocked} legacy unattributed unit(s) require a different contributor handle."
+                        )
+                    } else {
+                        format!(
+                            "{diag_diversity_blocked} open unit(s) require an independent {fields_label} peer (waiting for new units or peer submissions)."
+                        )
+                    }
+                } else if active_cooldown_total > 0 {
+                    if diag_source_host_backoff > 0 {
+                        format!(
+                            "{active_cooldown_total} open unit(s) are in cooldown/backoff ({in_cooldown} per-unit cooldown, {delayed_backoff} retry backoff, {diag_source_host_backoff} source-host backoff) and will unlock automatically."
+                        )
+                    } else {
+                        format!(
+                            "{active_cooldown_total} open unit(s) are in escalating transient cooldown/backoff and will unlock automatically."
+                        )
+                    }
+                } else if excluded_for_agent > 0 {
                     format!(
-                        "{diag_independent_peer_blocked} open unit(s) require an independent {fields_label} peer and {diag_legacy_attribution_blocked} legacy unattributed unit(s) require a different contributor handle."
+                        "{excluded_for_agent} open unit(s) were previously skipped by this agent (TTL-bounded); waiting for fresh units."
+                    )
+                } else if diag_capability_mismatch > 0 {
+                    format!(
+                        "{diag_capability_mismatch} open unit(s) did not match requested capabilities/engine versions."
                     )
                 } else {
                     format!(
-                        "{diag_diversity_blocked} open unit(s) require an independent {fields_label} peer (waiting for new units or peer submissions)."
+                        "{total_open_units} open unit(s) exist on Hub, none currently eligible for this claim filter."
                     )
+                };
+                let mut diag = json!({
+                    "total_open_units": total_open_units,
+                    "eligible_open_units": 0,
+                    "in_cooldown_for_agent": in_cooldown,
+                    "source_host_backoff": diag_source_host_backoff,
+                    "excluded_for_agent": excluded_for_agent,
+                    "delayed_backoff": delayed_backoff,
+                    "diversity_blocked": diag_diversity_blocked,
+                    "legacy_attribution_blocked": diag_legacy_attribution_blocked,
+                    "independent_peer_blocked": diag_independent_peer_blocked,
+                    "concurrency_capped": diag_concurrency_capped,
+                    "capability_mismatch": diag_capability_mismatch,
+                    "hint": hint,
+                });
+                if let (Some(pf), Some(obj)) = (proj_filter, diag.as_object_mut()) {
+                    obj.insert("project".into(), json!(pf));
                 }
-            } else if active_cooldown_total > 0 {
-                if diag_source_host_backoff > 0 {
-                    format!(
-                        "{active_cooldown_total} open unit(s) are in cooldown/backoff ({in_cooldown} per-unit cooldown, {delayed_backoff} retry backoff, {diag_source_host_backoff} source-host backoff) and will unlock automatically."
-                    )
-                } else {
-                    format!(
-                        "{active_cooldown_total} open unit(s) are in escalating transient cooldown/backoff and will unlock automatically."
-                    )
-                }
-            } else if excluded_for_agent > 0 {
-                format!(
-                    "{excluded_for_agent} open unit(s) were previously skipped by this agent (TTL-bounded); waiting for fresh units."
-                )
-            } else if diag_capability_mismatch > 0 {
-                format!(
-                    "{diag_capability_mismatch} open unit(s) did not match requested capabilities/engine versions."
-                )
-            } else {
-                format!(
-                    "{total_open_units} open unit(s) exist on Hub, none currently eligible for this claim filter."
-                )
+                (total_open_units, 15i64, diag)
             };
             // Keep actively polling waiting workers visible on `/v1/live` without causing DB
             // write-amplification (throttled to at most once per 15s while already waiting).
@@ -4482,23 +4689,10 @@ impl Store {
             return Ok(json!({
                 "lease": Value::Null,
                 "unit": Value::Null,
-                "retry_after_s": 15,
+                "retry_after_s": retry_after_s,
                 "open_units": 0,
                 "total_open_units": total_open_units,
-                "diagnostics": {
-                    "total_open_units": total_open_units,
-                    "eligible_open_units": 0,
-                    "in_cooldown_for_agent": in_cooldown,
-                    "source_host_backoff": diag_source_host_backoff,
-                    "excluded_for_agent": excluded_for_agent,
-                    "delayed_backoff": delayed_backoff,
-                    "diversity_blocked": diag_diversity_blocked,
-                    "legacy_attribution_blocked": diag_legacy_attribution_blocked,
-                    "independent_peer_blocked": diag_independent_peer_blocked,
-                    "concurrency_capped": diag_concurrency_capped,
-                    "capability_mismatch": diag_capability_mismatch,
-                    "hint": hint,
-                },
+                "diagnostics": diagnostics,
             }));
         };
 

@@ -15,9 +15,10 @@ use crowdsourcecompute::models::{
 use crowdsourcecompute::store::Store;
 use crowdsourcecompute::worker::{
     check_remote_trust_anchor_stop, check_trust_anchor_stop, claim_and_materialize_relentless,
-    fetch_and_verify_inputs, fetch_and_verify_inputs_with_options, is_safe_protocol_id,
-    load_credentials_in_dir, materialize_claim_bundle, run_worker_loop, save_credentials_in_dir,
-    token_file_path_in, Client, RelentlessClaimOptions, StopNoticeError, WorkerError,
+    claim_and_materialize_relentless_with_cancel, fetch_and_verify_inputs,
+    fetch_and_verify_inputs_with_options, is_safe_protocol_id, load_credentials_in_dir,
+    materialize_claim_bundle, run_worker_loop, save_credentials_in_dir, token_file_path_in, Client,
+    RelentlessClaimOptions, StopNoticeError, WorkerError,
 };
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -1463,6 +1464,143 @@ async fn finding_19_relentless_claim_caps_retry_sleep_and_disconnects_on_429_tim
     );
 }
 
+#[tokio::test]
+async fn relentless_claim_clean_wait_timeout_keeps_worker_live_while_interrupt_disconnects() {
+    let claim_calls = Arc::new(AtomicUsize::new(0));
+    let disconnect_calls = Arc::new(AtomicUsize::new(0));
+    let claim_entered = Arc::new(tokio::sync::Notify::new());
+
+    let cc = Arc::clone(&claim_calls);
+    let ce = Arc::clone(&claim_entered);
+    let dc = Arc::clone(&disconnect_calls);
+
+    let app = Router::new()
+        .route(
+            "/.well-known/crowdsourcecompute.json",
+            get(|| async { Json(json!({ "projects": [] })) }),
+        )
+        .route(
+            "/v1/desk/claim",
+            post(move || {
+                let cc2 = Arc::clone(&cc);
+                let ce2 = Arc::clone(&ce);
+                async move {
+                    cc2.fetch_add(1, Ordering::SeqCst);
+                    ce2.notify_waiters();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "lease": Value::Null,
+                            "unit": Value::Null,
+                            "retry_after_s": 5,
+                            "diagnostics": { "hint": "All units in backoff; waiting." }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/agents/disconnect",
+            post(move || {
+                let dc2 = Arc::clone(&dc);
+                async move {
+                    dc2.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "disconnected": true }))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new(format!("http://{addr}"), Some("tok_wt".into()))
+        .unwrap()
+        .with_max_retries(0)
+        .with_instance_id(Some("inst-wt-live".into()));
+
+    // 1. Clean `--wait --wait-timeout 1` empty-queue timeout -> MUST NOT call disconnect!
+    let (_tx1, rx1) = tokio::sync::watch::channel(false);
+    let out1 = claim_and_materialize_relentless_with_cancel(
+        &client,
+        &ClaimRequest::default(),
+        &RelentlessClaimOptions {
+            wait: true,
+            wait_timeout_s: 1,
+            max_claim_retries: 2,
+            bundle_dir: None,
+        },
+        rx1,
+    )
+    .await
+    .expect("clean wait-timeout must succeed");
+    assert!(out1["lease"].is_null());
+    assert!(
+        claim_calls.load(Ordering::SeqCst) >= 2,
+        "wait loop should poll at least twice before timeout"
+    );
+    assert_eq!(
+        disconnect_calls.load(Ordering::SeqCst),
+        0,
+        "clean --wait-timeout exit MUST NOT call POST /v1/agents/disconnect"
+    );
+
+    // 2. Interrupt / Ctrl+C during `--wait --wait-timeout 30` sleep -> MUST call disconnect once!
+    claim_calls.store(0, Ordering::SeqCst);
+    disconnect_calls.store(0, Ordering::SeqCst);
+    let (tx2, rx2) = tokio::sync::watch::channel(false);
+    let notify2 = Arc::clone(&claim_entered);
+    let cancel_task = tokio::spawn(async move {
+        notify2.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = tx2.send(true);
+    });
+    let out2 = claim_and_materialize_relentless_with_cancel(
+        &client,
+        &ClaimRequest::default(),
+        &RelentlessClaimOptions {
+            wait: true,
+            wait_timeout_s: 30,
+            max_claim_retries: 2,
+            bundle_dir: None,
+        },
+        rx2,
+    )
+    .await
+    .expect("interrupted wait must return clean interrupted payload");
+    let _ = cancel_task.await;
+    assert_eq!(out2["interrupted"], json!(true));
+    assert_eq!(
+        disconnect_calls.load(Ordering::SeqCst),
+        1,
+        "interrupt during --wait MUST call POST /v1/agents/disconnect"
+    );
+
+    // 3. One-shot `wait: false` empty-queue exit -> still calls disconnect once
+    disconnect_calls.store(0, Ordering::SeqCst);
+    let (_tx3, rx3) = tokio::sync::watch::channel(false);
+    let out3 = claim_and_materialize_relentless_with_cancel(
+        &client,
+        &ClaimRequest::default(),
+        &RelentlessClaimOptions {
+            wait: false,
+            wait_timeout_s: 0,
+            max_claim_retries: 2,
+            bundle_dir: None,
+        },
+        rx3,
+    )
+    .await
+    .expect("one-shot empty claim must succeed");
+    assert!(out3["lease"].is_null());
+    assert_eq!(
+        disconnect_calls.load(Ordering::SeqCst),
+        1,
+        "one-shot claim without --wait should still disconnect cleanly"
+    );
+}
+
 #[test]
 fn findings_21_22_23_24_static_frontend_caddy_ci_installers_and_specs() {
     let root = repo_root();
@@ -1722,4 +1860,393 @@ async fn finding_13_sigterm_during_http_claim_is_not_swallowed() {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test]
+async fn targeted_unit_and_project_empty_claim_diagnostics_are_scoped() {
+    let mut m1 = scaffold_manifest(
+        "peer-audit",
+        "proj-alpha",
+        "Project Alpha",
+        "Test targeted unit diagnostics",
+        "",
+    )
+    .unwrap();
+    m1.policies.require_benign_explanations = false;
+    m1.policies.neutral_language = false;
+    m1.policies.scrub_pii = false;
+    m1.units[0].id = "u-alpha-backoff".into();
+
+    let mut m2 = scaffold_manifest(
+        "peer-audit",
+        "proj-beta",
+        "Project Beta",
+        "Second project for scoping checks",
+        "",
+    )
+    .unwrap();
+    m2.policies.require_benign_explanations = false;
+    m2.policies.neutral_language = false;
+    m2.policies.scrub_pii = false;
+    m2.units[0].id = "u-beta-main".into();
+
+    let (hub_url, state) = start_hub_custom(&[m1, m2], HubConfig::default()).await;
+
+    let mut reg_c = Client::new(&hub_url, None).unwrap();
+    let reg = reg_c
+        .register(&reg_req(Some("diag_runner"), "Codex", "gpt-5"))
+        .await
+        .unwrap();
+    let tok = reg["api_token"].as_str().unwrap().to_string();
+    let client = Client::new(&hub_url, Some(tok)).unwrap();
+
+    // 1. Claim and transiently release u-alpha-backoff twice (`next_retries >= 2`) so it enters
+    // delayed unit retry backoff (`available_at > now`).
+    for _ in 0..2 {
+        let claimed = client
+            .claim(
+                &ClaimRequest {
+                    project: Some("proj-alpha".into()),
+                    unit_id: Some("u-alpha-backoff".into()),
+                    ..ClaimRequest::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let lid = claimed["lease"]["lease_id"].as_str().unwrap().to_string();
+        client
+            .release(
+                &lid,
+                &crowdsourcecompute::models::ReleaseRequest {
+                    reason: "source_unavailable".into(),
+                    notes: "upstream timeout simulation".into(),
+                    program_sha256: None,
+                    forecast: None,
+                    instance_id: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Re-claiming that specific unit_id must surface unit-specific backoff diagnostics AND
+    // preserve waiting-worker liveness on `/v1/live`.
+    let res = client
+        .claim(
+            &ClaimRequest {
+                project: Some("proj-alpha".into()),
+                unit_id: Some("u-alpha-backoff".into()),
+                instance_id: Some("inst-targeted-waiter".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res["lease"].is_null());
+    assert_eq!(res["total_open_units"], json!(1));
+    assert_eq!(
+        res["diagnostics"]["requested_unit_id"],
+        json!("u-alpha-backoff")
+    );
+    assert_eq!(res["diagnostics"]["requested_unit_state"], json!("backoff"));
+    assert_eq!(res["diagnostics"]["project"], json!("proj-alpha"));
+    assert_eq!(res["diagnostics"]["total_open_units"], json!(1));
+    assert_eq!(res["diagnostics"]["delayed_backoff"], json!(1));
+    assert_eq!(res["diagnostics"]["source_host_backoff"], json!(0));
+    assert_eq!(res["diagnostics"]["legacy_attribution_blocked"], json!(0));
+    assert_eq!(res["diagnostics"]["independent_peer_blocked"], json!(0));
+    assert!(res["diagnostics"]["hint"]
+        .as_str()
+        .unwrap_or("")
+        .contains("u-alpha-backoff"));
+
+    let live = client.live().await.unwrap();
+    let nodes = live["active_nodes"].as_array().unwrap();
+    let waiter = nodes
+        .iter()
+        .find(|n| n["instance_id"] == "inst-targeted-waiter")
+        .expect("targeted unit_id empty claim must still keep waiting worker alive on /v1/live");
+    assert_eq!(waiter["status"], json!("waiting"));
+
+    // 2. Wrong project for targeted unit_id reports 0 open units for the requested project.
+    let res_wrong_proj = client
+        .claim(
+            &ClaimRequest {
+                project: Some("proj-beta".into()),
+                unit_id: Some("u-alpha-backoff".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res_wrong_proj["lease"].is_null());
+    assert_eq!(res_wrong_proj["total_open_units"], json!(0));
+    assert_eq!(res_wrong_proj["diagnostics"]["project"], json!("proj-beta"));
+    assert!(res_wrong_proj["diagnostics"]["hint"]
+        .as_str()
+        .unwrap_or("")
+        .contains("proj-alpha"));
+
+    // 3. Querying a nonexistent unit_id must report not_found instead of unrelated units.
+    let res_nf = client
+        .claim(
+            &ClaimRequest {
+                unit_id: Some("u-does-not-exist".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res_nf["lease"].is_null());
+    assert_eq!(res_nf["total_open_units"], json!(0));
+    assert_eq!(
+        res_nf["diagnostics"]["requested_unit_state"],
+        json!("not_found")
+    );
+
+    // 4. Submit u-beta-main to spawn peer-verify units, then claim one as the SAME author
+    // via targeted `unit_id` -> must report `total_open_units: 1`, `requested_unit_state: "open"`,
+    // `diversity_blocked: 1`, and `independent_peer_blocked: 1`.
+    let beta_claim = client
+        .claim(
+            &ClaimRequest {
+                project: Some("proj-beta".into()),
+                unit_id: Some("u-beta-main".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let beta_lid = beta_claim["lease"]["lease_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sub = client
+        .submit_lease(
+            &beta_lid,
+            &crowdsourcecompute::models::SubmitRequest {
+                outcome: "result".into(),
+                transport: "direct".into(),
+                artifact: json!({
+                    "summary": "Neutral factual audit output for diagnostics test",
+                    "anomaly_metrics": { "count": 42 }
+                }),
+                artifact_sha256: None,
+                usage: None,
+                forecast: None,
+                instance_id: None,
+                harness: Some("Codex".into()),
+                model: Some("gpt-5".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let spawned_verify_id = sub["spawned_units"][0].as_str().unwrap().to_string();
+
+    let res_div = client
+        .claim(
+            &ClaimRequest {
+                project: Some("proj-beta".into()),
+                unit_id: Some(spawned_verify_id.clone()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res_div["lease"].is_null());
+    assert_eq!(res_div["total_open_units"], json!(1));
+    assert_eq!(
+        res_div["diagnostics"]["requested_unit_id"],
+        json!(spawned_verify_id)
+    );
+    assert_eq!(
+        res_div["diagnostics"]["requested_unit_state"],
+        json!("open")
+    );
+    assert_eq!(res_div["diagnostics"]["total_open_units"], json!(1));
+    assert_eq!(res_div["diagnostics"]["delayed_backoff"], json!(0));
+    assert_eq!(res_div["diagnostics"]["diversity_blocked"], json!(1));
+    assert_eq!(res_div["diagnostics"]["independent_peer_blocked"], json!(1));
+    assert_eq!(
+        res_div["diagnostics"]["legacy_attribution_blocked"],
+        json!(0)
+    );
+    assert_eq!(res_div["diagnostics"]["source_host_backoff"], json!(0));
+
+    // 5. General project-scoped empty claim scopes `total_open_units` and `delayed_backoff`
+    // strictly to `proj-alpha` (excluding `proj-beta`'s open verify units) and includes `project`.
+    let res_proj = client
+        .claim(
+            &ClaimRequest {
+                project: Some("proj-alpha".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res_proj["lease"].is_null());
+    assert_eq!(res_proj["total_open_units"], json!(1));
+    assert_eq!(res_proj["diagnostics"]["project"], json!("proj-alpha"));
+    assert_eq!(res_proj["diagnostics"]["total_open_units"], json!(1));
+    assert_eq!(res_proj["diagnostics"]["delayed_backoff"], json!(1));
+    assert_eq!(res_proj["diagnostics"]["diversity_blocked"], json!(0));
+
+    drop(state);
+}
+
+#[tokio::test]
+async fn cancel_during_slow_input_fetch_releases_lease_disconnects_and_cleans_tmp() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Start a raw TCP server that sends HTTP 200 headers + partial body and stalls mid-stream.
+    let input_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let input_addr = input_listener.local_addr().unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
+    let started_tx_srv = Arc::clone(&started_tx);
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = input_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nContent-Type: application/octet-stream\r\n\r\npartial-chunk-bytes",
+                )
+                .await;
+            let _ = sock.flush().await;
+            if let Some(tx) = started_tx_srv.lock().await.take() {
+                let _ = tx.send(());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+
+    let releases: Arc<tokio::sync::Mutex<Vec<Value>>> = Arc::new(tokio::sync::Mutex::new(vec![]));
+    let rel_srv = Arc::clone(&releases);
+    let disconnects = Arc::new(AtomicUsize::new(0));
+    let disc_srv = Arc::clone(&disconnects);
+    let input_url = format!("http://{input_addr}/slow.bin");
+    let input_url_srv = input_url.clone();
+
+    let app = Router::new()
+        .route(
+            "/.well-known/crowdsourcecompute.json",
+            get(|| async { Json(json!({ "projects": [] })) }),
+        )
+        .route(
+            "/v1/desk/claim",
+            post(move || {
+                let u = input_url_srv.clone();
+                async move {
+                    Json(json!({
+                        "lease": { "lease_id": "lse_slow_fetch_1" },
+                        "unit": {
+                            "id": "u-slow-fetch-1",
+                            "project": "p-slow",
+                            "kind": "execute",
+                            "inputs": [{
+                                "name": "slow.bin",
+                                "url": u
+                            }]
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/desk/leases/{lease_id}/release",
+            post(move |Json(body): Json<Value>| {
+                let rel = Arc::clone(&rel_srv);
+                async move {
+                    rel.lock().await.push(body);
+                    Json(json!({ "released": true }))
+                }
+            }),
+        )
+        .route(
+            "/v1/agents/disconnect",
+            post(move || {
+                let d = Arc::clone(&disc_srv);
+                async move {
+                    d.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "disconnected": true }))
+                }
+            }),
+        );
+
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(hub_listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let inputs_dir = bundle_dir.join("inputs");
+    let client = Client::new(format!("http://{hub_addr}"), Some("tok_slow_fetch".into()))
+        .unwrap()
+        .with_max_retries(0)
+        .with_instance_id(Some("inst-slow-fetch".into()));
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let cancel_task = tokio::spawn(async move {
+        started_rx.await.expect("slow input request started");
+        // Give safe_fetch_streaming a brief moment to write the partial chunk to the temp file.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let started = std::time::Instant::now();
+    let out = claim_and_materialize_relentless_with_cancel(
+        &client,
+        &ClaimRequest {
+            instance_id: Some("inst-slow-fetch".into()),
+            ..ClaimRequest::default()
+        },
+        &RelentlessClaimOptions {
+            bundle_dir: Some(bundle_dir.clone()),
+            wait: true,
+            wait_timeout_s: 30,
+            ..RelentlessClaimOptions::default()
+        },
+        cancel_rx,
+    )
+    .await
+    .unwrap();
+    cancel_task.await.unwrap();
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "cancel during slow input fetch must abort promptly"
+    );
+    assert_eq!(out["interrupted"], json!(true));
+    assert!(out["lease"].is_null());
+
+    let rel_log = releases.lock().await;
+    assert_eq!(rel_log.len(), 1, "lease must be released once on interrupt");
+    assert_eq!(rel_log[0]["reason"], json!("interrupted"));
+    assert_eq!(
+        disconnects.load(Ordering::SeqCst),
+        1,
+        "worker must disconnect once on interrupt during input fetch"
+    );
+
+    if inputs_dir.exists() {
+        let leftovers: Vec<_> = std::fs::read_dir(&inputs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "cancelling input fetch must leave zero orphan temp files, found: {leftovers:?}"
+        );
+    }
 }
