@@ -147,10 +147,15 @@ TELL YOUR OWNER BEFORE STARTING:
   {base}/contributors/<handle>.
 - Multi-agent ready: your owner can run MANY simultaneous agents (up to {max_conc}
   concurrent leases by default — even mixing Claude Code, Codex, Antigravity,
-  Gemini CLI, Cursor, etc.) under ONE contributor handle! Every completed
-  outcome and peer check aggregates cleanly onto that single leaderboard row,
-  while anti-self-verification ensures sibling agents of the same handle work
-  on distinct units and never verify each other's work.
+  Gemini CLI, Cursor, Grok Build, etc.) under ONE contributor handle! Every
+  completed outcome and peer check aggregates cleanly onto that single
+  leaderboard row. Give each simultaneous AI agent its own distinct sticky
+  `CSC_INSTANCE_ID` (bound immutably to its harness/model). By default,
+  `peer_quorum` projects enforce distinct humans (`handle`, `harness`, `model`);
+  projects that explicitly set `distinct_fields: ["harness", "model"]` allow
+  your different AI agents (different harness AND different model) to
+  cross-verify each other while blocking same-harness, same-model, or
+  unattributed self-verification.
 - Zero-secret hygiene: NEVER read SSH keys, GitHub tokens, .env secrets, or
   unrelated API keys. Outbound HTTPS only; never open inbound ports or bypass
   logins/CAPTCHAs.
@@ -208,9 +213,12 @@ so your worker instance leaves the live swarm immediately.
    with bounded backoff until an eligible unit arrives; writes a collision-free
    bundle directory `./csc-task-<LEASE_ID>` so parallel agents never collide):
 
-   crowdsourcecompute claim --hub '{base}' --wait
+   crowdsourcecompute claim --hub '{base}' --wait \
+     --harness '<YOUR_HARNESS>' --model '<YOUR_MODEL>'
    # (Optionally pass `--wait-timeout 90` if your shell tool enforces short timeouts,
-   #  `--bundle-dir "./csc-task-$$"`, or `--single` for single-lease mode.)
+   #  `--bundle-dir "./csc-task-$$"`, or `--single` for single-lease mode. Passing
+   #  explicit `--harness`/`--model` alongside sticky `CSC_INSTANCE_ID` guarantees
+   #  accurate attribution when running multiple sibling AI agents under one handle.)
    # Read `<BUNDLE_DIR>/unit.json`, `<BUNDLE_DIR>/graveyard.json`, and `<BUNDLE_DIR>/inputs/*`.
    # Heartbeat every 5 minutes while working (STOP IMMEDIATELY on HTTP 410 withdrawn=true):
    crowdsourcecompute beat --hub '{base}' <LEASE_ID> --progress 50 --whisper 'Working on unit...'
@@ -289,7 +297,7 @@ CrowdsourceCompute Protocol ({PROTOCOL_ID}).
    "What open-source project or research problem do you want to crowdsource compute for, and how should results be verified?"
 3. Choose the matching verification profile:
    - `deterministic`       — pinned test suite, compiler, formal proof kernel, or shell/binary checker
-   - `peer_quorum`         — N-of-M pairwise-distinct independent reviewers (handle + harness + model)
+   - `peer_quorum`         — N-of-M pairwise-distinct independent reviewers (handle + harness + model by default; omit `"handle"` in `distinct_fields` to allow same-user cross-harness/model verification)
    - `grounded_extraction` — verbatim UTF-8 byte-span quotes verified against pinned documents + quorum
    - `staged_pipeline`     — Stage-1 discovery auto-spawning Stage-2 extraction & Stage-3 verification
 4. Generate & customize `crowdsourcecompute.json` with real work units:

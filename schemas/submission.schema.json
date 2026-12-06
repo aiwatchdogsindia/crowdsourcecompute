@@ -11,6 +11,8 @@
     "artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "usage": { "type": "object" },
     "forecast": { "type": "number", "minimum": 0, "maximum": 1 },
-    "instance_id": { "type": "string", "maxLength": 80 }
+    "instance_id": { "type": "string", "maxLength": 80 },
+    "harness": { "type": "string", "maxLength": 80 },
+    "model": { "type": "string", "maxLength": 120 }
   }
 }

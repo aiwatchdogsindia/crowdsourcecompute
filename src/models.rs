@@ -78,6 +78,17 @@ pub const PERMANENT_SKIP_RELEASE_REASONS: &[&str] = &[
     "statement_seems_false",
 ];
 
+/// Host/network-scoped permanent skip reasons (shared IP/egress or remote SHA-256 mismatch):
+/// scoped to the contributor account (`unit_exclusions`) so sibling agents on the same host
+/// do not immediately re-hammer dead/403/corrupt URLs.
+pub const HOST_NETWORK_SKIP_REASONS: &[&str] =
+    &["source_http_forbidden", "source_integrity_failed"];
+
+/// Host/network-scoped transient release reasons (upstream outage/DNS/timeout on this host):
+/// scoped to the contributor account (`cooldowns`) so sibling agents on the same machine
+/// respect the same brief backoff.
+pub const HOST_NETWORK_TRANSIENT_REASONS: &[&str] = &["source_unavailable", "source_unreachable"];
+
 /// Transient release reasons: apply a short per-agent cooldown (`transient_cooldown_s`,
 /// default 5m) rather than a long exclusion so temporary upstream/network glitches never
 /// permanently starve active contributors.
@@ -939,6 +950,18 @@ pub struct SubmitRequest {
     pub forecast: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    #[serde(
+        default,
+        alias = "coding_agent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub harness: Option<String>,
+    #[serde(
+        default,
+        alias = "coding_agent_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
 }
 
 fn default_direct_transport() -> String {

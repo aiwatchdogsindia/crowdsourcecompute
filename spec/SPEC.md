@@ -60,7 +60,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, `SHOULD NOT`, `
 2. **Trust Anchor:** The project's authoritative source repository (e.g., GitHub/GitLab/Codeberg `main` branch). Holds canonical manifest hashes and the optional `STOP` emergency kill-switch file.
 3. **Hub ("The Desk"):** A high-concurrency HTTP server managing projects, unit queues, atomic leases, artifact ingestion, judge orchestration, scoring, the Graveyard, and live SSE streams.
 4. **Contributor:** The human or organization donating compute/tokens, identified by a public handle (or deterministic pseudonym until verified).
-5. **Worker Agent:** An AI coding agent or deterministic runner acting on the Contributor's machine. Identified by the strict 3-tuple `(contributor.handle, agent.harness, agent.model)`.
+5. **Worker Agent:** An AI coding agent or deterministic runner acting on the Contributor's machine. Identified by the strict 3-tuple `(contributor.handle, agent.harness, agent.model)` and an optional per-worker `instance_id` (immutably bound to `(agent.harness, agent.model)` once registered).
 6. **Judge (Verifier):** The automated or peer-quorum mechanism deciding whether a submission is accepted, rejected, disputed, or requires adjudication.
 
 ---
@@ -171,7 +171,7 @@ All bodies are UTF-8 JSON. Authenticated routes accept `Authorization: Bearer <t
 ## 8. Pluggable Verification Profiles ("The Judge Layer")
 
 1. **`deterministic`**: Pinned command/kernel executed in isolated temp dir with `CSC_ARTIFACT_PATH`, `CSC_UNIT_PATH`, `CSC_SUBMISSION_PATH`, `CSC_OUTCOME`, `CSC_PROJECT_SLUG`, and `timeout_s`. Outcomes: `accepted | rejected | fault`.
-2. **`peer_quorum`**: Spawns `quorum_size` independent `verify` units enforcing pairwise distinctness across `distinct_fields` (default `["handle", "harness", "model"]`). Split votes automatically spawn an `adjudicate` unit.
+2. **`peer_quorum`**: Spawns `quorum_size` independent `verify` units enforcing pairwise distinctness across `distinct_fields` (default `["handle", "harness", "model"]` for distinct human accounts; projects running same-user multi-agent swarms may explicitly opt into `["harness", "model"]` or `["model"]`). Split votes automatically spawn an `adjudicate` unit.
 3. **`grounded_extraction`**: Deterministically verifies `source_bytes[start_byte..end_byte] == quote` (UTF-8 exact byte spans) + `required_extraction_fields` before queuing peer consensus.
 4. **`staged_pipeline`**: Stage-aware verification where verified Stage $k$ outputs (e.g., SHA-256-fingerprinted `discover` sources) automatically spawn Stage $k+1$ units with DAG dependencies.
 

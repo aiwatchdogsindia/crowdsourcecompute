@@ -122,18 +122,39 @@ pub fn norm_handle_key(raw: &str) -> String {
 }
 
 /// Enforce pairwise diversity across `distinct_fields` (`handle`, `harness`, `model`) using
-/// homoglyph-safe canonical independence keys, plus the same-network Sybil IP guard
-/// (with verified-NAT exemption for two independently verified contributors).
+/// homoglyph-safe canonical independence keys.
+///
+/// - When `"handle"` is included in `distinct_fields` (the safe default `["handle", "harness", "model"]`),
+///   distinct human accounts are enforced: same `agent_id` is rejected and the same-network Sybil IP
+///   guard blocks unverified accounts sharing an IP (with verified-NAT exemption for two independently
+///   verified contributors).
+/// - When a project explicitly omits `"handle"` (e.g. `distinct_fields: ["harness", "model"]`),
+///   sibling AI agents belonging to the same contributor/IP MAY cross-verify each other provided every
+///   configured distinct field is non-empty on both sides and pairwise distinct, and the same
+///   account never re-verifies with unattributed or identical `(harness, model)`.
+/// - Empty `distinct_fields` fails closed against same-account self-verification.
+/// - Legacy prior submissions with an empty `harness` or `model` do NOT permanently brick verification
+///   for a demonstrably different contributor (distinct `agent_id`, distinct `handle`, and not
+///   same-unverified-IP) carrying valid non-empty candidate attribution.
 pub fn check_pairwise_independence(
     existing: &[Participant],
     candidate: &Participant,
     distinct_fields: &[String],
 ) -> Result<(), String> {
+    let require_distinct_handle = distinct_fields.iter().any(|f| f == "handle");
+    let has_agent_distinct_field = distinct_fields
+        .iter()
+        .any(|f| matches!(f.as_str(), "harness" | "model"));
+
+    let cand_handle_key = norm_handle_key(&candidate.handle);
+    let cand_h = norm_harness_key(&candidate.harness);
+    let cand_m = norm_model_key(&candidate.model);
+
     for field in distinct_fields {
         let c_val = match field.as_str() {
-            "handle" => norm_handle_key(&candidate.handle),
-            "harness" => norm_harness_key(&candidate.harness),
-            "model" => norm_model_key(&candidate.model),
+            "handle" => cand_handle_key.clone(),
+            "harness" => cand_h.clone(),
+            "model" => cand_m.clone(),
             _ => continue,
         };
         if c_val.is_empty() {
@@ -142,34 +163,62 @@ pub fn check_pairwise_independence(
             ));
         }
     }
+
     for prior in existing {
-        if !candidate.agent_id.is_empty() && prior.agent_id == candidate.agent_id {
-            return Err("agent cannot verify or re-verify the same submission".to_string());
-        }
-        if !candidate.ip_hash.is_empty()
+        let same_agent = !candidate.agent_id.is_empty() && prior.agent_id == candidate.agent_id;
+        let prior_handle_key = norm_handle_key(&prior.handle);
+        let same_handle = !cand_handle_key.is_empty() && prior_handle_key == cand_handle_key;
+        let same_unverified_ip = !candidate.ip_hash.is_empty()
             && !prior.ip_hash.is_empty()
             && candidate.ip_hash == prior.ip_hash
-            && !(candidate.verified && prior.verified)
-        {
-            return Err(
-                "sybil guard: unverified agents sharing a network address cannot peer-verify the same submission; verify handle ownership first"
-                    .to_string(),
-            );
+            && !(candidate.verified && prior.verified);
+        let prior_h = norm_harness_key(&prior.harness);
+        let prior_m = norm_model_key(&prior.model);
+
+        if require_distinct_handle {
+            if same_agent {
+                return Err("agent cannot verify or re-verify the same submission".to_string());
+            }
+            if same_unverified_ip {
+                return Err(
+                    "sybil guard: unverified agents sharing a network address cannot peer-verify the same submission; verify handle ownership first"
+                        .to_string(),
+                );
+            }
+        } else {
+            if !has_agent_distinct_field && same_agent {
+                return Err("agent cannot verify or re-verify the same submission".to_string());
+            }
+            if same_agent {
+                if cand_h.is_empty()
+                    || cand_m.is_empty()
+                    || prior_h.is_empty()
+                    || prior_m.is_empty()
+                {
+                    return Err(
+                        "pairwise diversity violation: same-account peer verification requires non-empty harness and model attribution on both participants"
+                            .to_string(),
+                    );
+                }
+                if prior_h == cand_h && prior_m == cand_m {
+                    return Err(format!(
+                        "agent cannot verify or re-verify the same submission with identical harness/model ('{cand_h}' / '{cand_m}')"
+                    ));
+                }
+            }
         }
+
+        let demonstrably_distinct_contributor = !same_agent
+            && !same_handle
+            && !same_unverified_ip
+            && ((!prior_handle_key.is_empty() && !cand_handle_key.is_empty())
+                || (!prior.agent_id.is_empty() && !candidate.agent_id.is_empty()));
+
         for field in distinct_fields {
             let (p_val, c_val) = match field.as_str() {
-                "handle" => (
-                    norm_handle_key(&prior.handle),
-                    norm_handle_key(&candidate.handle),
-                ),
-                "harness" => (
-                    norm_harness_key(&prior.harness),
-                    norm_harness_key(&candidate.harness),
-                ),
-                "model" => (
-                    norm_model_key(&prior.model),
-                    norm_model_key(&candidate.model),
-                ),
+                "handle" => (prior_handle_key.clone(), cand_handle_key.clone()),
+                "harness" => (prior_h.clone(), cand_h.clone()),
+                "model" => (prior_m.clone(), cand_m.clone()),
                 _ => continue,
             };
             if c_val.is_empty() {
@@ -177,7 +226,20 @@ pub fn check_pairwise_independence(
                     "pairwise diversity violation on '{field}': candidate '{field}' has an empty canonical independence key"
                 ));
             }
-            if !p_val.is_empty() && p_val == c_val {
+            if p_val.is_empty() {
+                // Allow a genuinely different contributor with valid non-empty attribution to verify
+                // a legacy submission whose historical harness/model column was empty so it cannot
+                // deadlock permanently, while still blocking same-account/same-handle/same-IP reuse.
+                if matches!(field.as_str(), "harness" | "model")
+                    && demonstrably_distinct_contributor
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "pairwise diversity violation on '{field}': prior participant '{field}' has an empty canonical independence key"
+                ));
+            }
+            if p_val == c_val {
                 return Err(format!(
                     "pairwise diversity violation on '{field}': '{c_val}' already participated in this submission"
                 ));

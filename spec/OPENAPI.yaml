@@ -129,6 +129,8 @@ components:
         usage: { type: object }
         forecast: { type: number, minimum: 0, maximum: 1 }
         instance_id: { type: string, maxLength: 80 }
+        harness: { type: string, maxLength: 80 }
+        model: { type: string, maxLength: 120 }
 
     ReleaseRequest:
       type: object

@@ -12,9 +12,10 @@ use crate::store::Store;
 use crate::worker::{
     check_hub_trust_anchors_stop, claim_and_materialize_relentless, delete_credentials,
     detect_coding_agent_harness, detect_coding_agent_model, detect_public_github_handle,
-    load_credentials, max_fetch_bytes_from_env, resolve_explicit_or_session_instance_id,
-    resolve_instance_id, run_worker_loop_with_attribution, safe_fetch_streaming, save_credentials,
-    Client, RelentlessClaimOptions, StopNoticeError, WorkerError,
+    load_credentials, lookup_saved_instance_attribution, max_fetch_bytes_from_env,
+    resolve_explicit_or_session_instance_id, resolve_instance_id, run_worker_loop_with_attribution,
+    safe_fetch_streaming, save_credentials, Client, RelentlessClaimOptions, StopNoticeError,
+    WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -275,6 +276,12 @@ pub enum Commands {
         forecast: Option<f64>,
         #[arg(long, env = "CSC_INSTANCE_ID")]
         instance_id: Option<String>,
+        /// Coding-agent harness attribution for unleased submissions (auto-detected when omitted)
+        #[arg(long)]
+        harness: Option<String>,
+        /// Coding-agent model attribution for unleased submissions (auto-detected when omitted)
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Honestly release a lease with a typed reason
     Release {
@@ -361,6 +368,94 @@ pub enum Commands {
 
 fn jprint(val: &Value) {
     println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+}
+
+fn resolve_optional_instance_attribution(
+    hub: &str,
+    handle: Option<&str>,
+    explicit_harness: Option<String>,
+    explicit_model: Option<String>,
+    explicit_instance_id: Option<&str>,
+    allow_partial_env_harness: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    // Priority: 1) explicit CLI flags, 2) saved attribution immutably bound to `eff_inst`,
+    // 3) ambient shell env detection (never overriding a bound instance's harness/model, and
+    //    never injecting a harness-only ambient override without a model on claim/run/submit).
+    let had_explicit_harness = explicit_harness.is_some();
+    let mut eff_harness = explicit_harness;
+    let mut eff_model = explicit_model;
+    let eff_inst = resolve_explicit_or_session_instance_id(explicit_instance_id);
+    if (eff_harness.is_none() || eff_model.is_none()) && eff_inst.is_some() {
+        if let Some((saved_h, saved_m)) =
+            lookup_saved_instance_attribution(hub, handle, eff_inst.as_deref().unwrap_or(""))
+        {
+            if eff_harness.is_none() {
+                eff_harness = saved_h.clone();
+            }
+            if eff_model.is_none() {
+                let harness_matches = match (&eff_harness, &saved_h) {
+                    (Some(eh), Some(sh)) => {
+                        crate::quorum::norm_harness_key(eh) == crate::quorum::norm_harness_key(sh)
+                    }
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if harness_matches {
+                    eff_model = saved_m;
+                }
+            }
+        }
+    }
+    let env_h = detect_coding_agent_harness();
+    let env_m = detect_coding_agent_model();
+    if eff_harness.is_none() && eff_model.is_none() {
+        match (env_h, env_m) {
+            (Some(h), Some(m)) => {
+                eff_harness = Some(h);
+                eff_model = Some(m);
+            }
+            (Some(h), None) if allow_partial_env_harness => {
+                eff_harness = Some(h);
+            }
+            (None, Some(m)) => {
+                eff_model = Some(m);
+            }
+            _ => {}
+        }
+    } else if eff_harness.is_some() && eff_model.is_none() {
+        let env_matches = had_explicit_harness
+            || env_h.as_deref().is_none_or(|eh| {
+                crate::quorum::norm_harness_key(eh)
+                    == crate::quorum::norm_harness_key(eff_harness.as_deref().unwrap_or(""))
+            });
+        if env_matches {
+            eff_model = env_m;
+        }
+    } else if eff_harness.is_none() && eff_model.is_some() {
+        eff_harness = env_h;
+    }
+    (eff_harness, eff_model, eff_inst)
+}
+
+fn resolve_attribution_with_saved_instance(
+    hub: &str,
+    handle: Option<&str>,
+    explicit_harness: Option<String>,
+    explicit_model: Option<String>,
+    explicit_instance_id: Option<String>,
+    allow_partial_env_harness: bool,
+) -> (Option<String>, Option<String>, String) {
+    let (eff_harness, eff_model, eff_inst) = resolve_optional_instance_attribution(
+        hub,
+        handle,
+        explicit_harness,
+        explicit_model,
+        explicit_instance_id.as_deref(),
+        allow_partial_env_harness,
+    );
+    let eff_instance_id =
+        eff_inst.unwrap_or_else(|| resolve_instance_id(None, eff_harness.as_deref()));
+    (eff_harness, eff_model, eff_instance_id)
 }
 
 fn resolve_client(
@@ -644,15 +739,21 @@ pub async fn run() -> Result<u8, String> {
                     .map(String::from)
             });
             let resolved_handle = explicit_handle.or(saved_handle).or(detected_gh);
-            let resolved_harness = harness
-                .or_else(detect_coding_agent_harness)
-                .ok_or_else(|| {
-                    "Could not auto-detect coding-agent harness; pass --harness '<YOUR_HARNESS>' (e.g. 'Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Gemini CLI').".to_string()
-                })?;
-            let resolved_model = model.or_else(detect_coding_agent_model).ok_or_else(|| {
+            let (maybe_harness, maybe_model, eff_instance_id) =
+                resolve_attribution_with_saved_instance(
+                    &hub,
+                    resolved_handle.as_deref(),
+                    harness,
+                    model,
+                    instance_id,
+                    true,
+                );
+            let resolved_harness = maybe_harness.ok_or_else(|| {
+                "Could not auto-detect coding-agent harness; pass --harness '<YOUR_HARNESS>' (e.g. 'Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Gemini CLI').".to_string()
+            })?;
+            let resolved_model = maybe_model.ok_or_else(|| {
                 "Could not auto-detect model; pass --model '<YOUR_MODEL>'.".to_string()
             })?;
-            let eff_instance_id = resolve_instance_id(instance_id, Some(&resolved_harness));
             let mut client =
                 Client::new(&hub, existing_tok)?.with_instance_id(Some(eff_instance_id.clone()));
             let caps = capabilities.map(|c| c.split(',').map(String::from).collect());
@@ -826,9 +927,14 @@ pub async fn run() -> Result<u8, String> {
             wait_timeout,
             max_claim_retries,
         } => {
-            let eff_harness = harness.or_else(detect_coding_agent_harness);
-            let eff_model = model.or_else(detect_coding_agent_model);
-            let eff_instance_id = resolve_instance_id(instance_id, eff_harness.as_deref());
+            let (eff_harness, eff_model, eff_instance_id) = resolve_attribution_with_saved_instance(
+                &hub,
+                handle.as_deref(),
+                harness,
+                model,
+                instance_id,
+                false,
+            );
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(Some(eff_instance_id.clone()));
             let req = ClaimRequest {
@@ -930,8 +1036,17 @@ pub async fn run() -> Result<u8, String> {
             transport,
             forecast,
             instance_id,
+            harness,
+            model,
         } => {
-            let eff_inst = resolve_explicit_or_session_instance_id(instance_id.as_deref());
+            let (eff_harness, eff_model, eff_inst) = resolve_optional_instance_attribution(
+                &hub,
+                handle.as_deref(),
+                harness,
+                model,
+                instance_id.as_deref(),
+                false,
+            );
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(eff_inst.clone());
             // Check out-of-band Git Trust Anchor STOP kill switch before submitting.
@@ -968,6 +1083,8 @@ pub async fn run() -> Result<u8, String> {
                 usage: None,
                 forecast,
                 instance_id: eff_inst,
+                harness: eff_harness,
+                model: eff_model,
             };
             let res = if let Some(lid) = lease_id {
                 client.submit_lease(&lid, &req).await
@@ -1087,9 +1204,14 @@ pub async fn run() -> Result<u8, String> {
             harness,
             model,
         } => {
-            let eff_harness = harness.or_else(detect_coding_agent_harness);
-            let eff_model = model.or_else(detect_coding_agent_model);
-            let eff_instance_id = resolve_instance_id(instance_id, eff_harness.as_deref());
+            let (eff_harness, eff_model, eff_instance_id) = resolve_attribution_with_saved_instance(
+                &hub,
+                handle.as_deref(),
+                harness,
+                model,
+                instance_id,
+                false,
+            );
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(Some(eff_instance_id));
             match run_worker_loop_with_attribution(
