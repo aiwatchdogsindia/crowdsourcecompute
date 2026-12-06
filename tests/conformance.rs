@@ -4385,3 +4385,34 @@ async fn input_fetch_error_classification_and_hub_bundle_templates_v2_5_0() {
         "fingerprint must fail on HTTP 410 instead of hashing error body"
     );
 }
+
+#[tokio::test]
+async fn test_admin_console_page_serves_html_and_is_linked_from_dashboard() {
+    let m = load_manifest_file(&repo_root().join("examples/oss-bug-sweep/crowdsourcecompute.json"))
+        .unwrap();
+    let url = start_hub(&[m], 0).await;
+    let http = reqwest::Client::new();
+
+    let resp = http.get(format!("{url}/admin")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/html"));
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Load / replace project"));
+    assert!(body.contains("/v1/admin/projects"));
+    assert!(body.contains("CSC_ADMIN_TOKEN"));
+
+    let home = http
+        .get(format!("{url}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(home.contains("href=\"/admin\""));
+}
