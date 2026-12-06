@@ -1723,3 +1723,91 @@ async fn finding_13_sigterm_during_http_claim_is_not_swallowed() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[tokio::test]
+async fn targeted_unit_and_project_empty_claim_diagnostics_are_scoped() {
+    let mut m1 = scaffold_manifest(
+        "peer-audit",
+        "proj-alpha",
+        "Project Alpha",
+        "Test targeted unit diagnostics",
+        "",
+    )
+    .unwrap();
+    m1.units[0].id = "u-alpha-backoff".into();
+    let (hub_url, state) = start_hub_custom(&[m1], HubConfig::default()).await;
+
+    let mut reg_c = Client::new(&hub_url, None).unwrap();
+    let reg = reg_c
+        .register(&reg_req(Some("diag_runner"), "Codex", "gpt-5"))
+        .await
+        .unwrap();
+    let tok = reg["api_token"].as_str().unwrap().to_string();
+    let client = Client::new(&hub_url, Some(tok)).unwrap();
+
+    // Claim and transiently release u-alpha-backoff so it enters delayed backoff (`available_at > now`).
+    let claimed = client
+        .claim(
+            &ClaimRequest {
+                project: Some("proj-alpha".into()),
+                unit_id: Some("u-alpha-backoff".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let lid = claimed["lease"]["lease_id"].as_str().unwrap().to_string();
+    client
+        .release(
+            &lid,
+            &crowdsourcecompute::models::ReleaseRequest {
+                reason: "source_unavailable".into(),
+                notes: "upstream timeout simulation".into(),
+                program_sha256: None,
+                forecast: None,
+                instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Re-claiming that specific unit_id must surface unit-specific backoff diagnostics.
+    let res = client
+        .claim(
+            &ClaimRequest {
+                project: Some("proj-alpha".into()),
+                unit_id: Some("u-alpha-backoff".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res["lease"].is_null());
+    assert_eq!(res["diagnostics"]["requested_unit_id"], json!("u-alpha-backoff"));
+    assert_eq!(res["diagnostics"]["requested_unit_state"], json!("backoff"));
+    assert_eq!(res["diagnostics"]["delayed_backoff"], json!(1));
+    assert!(res["diagnostics"]["hint"]
+        .as_str()
+        .unwrap_or("")
+        .contains("u-alpha-backoff"));
+
+    // Querying a nonexistent unit_id must report not_found instead of unrelated units.
+    let res_nf = client
+        .claim(
+            &ClaimRequest {
+                unit_id: Some("u-does-not-exist".into()),
+                ..ClaimRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res_nf["lease"].is_null());
+    assert_eq!(
+        res_nf["diagnostics"]["requested_unit_state"],
+        json!("not_found")
+    );
+    drop(state);
+}

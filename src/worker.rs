@@ -66,6 +66,16 @@ pub fn max_fetch_bytes_from_env() -> usize {
         .unwrap_or(DEFAULT_MAX_FETCH_BYTES)
 }
 
+/// Resolve per-hop remote input fetch timeout (in seconds) from `CSC_INPUT_FETCH_TIMEOUT_S`,
+/// clamped to `5..=300` (default `60`).
+pub fn input_fetch_timeout_s_from_env() -> u64 {
+    std::env::var("CSC_INPUT_FETCH_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(5, 300))
+        .unwrap_or(60)
+}
+
 #[cfg(unix)]
 fn unix_o_nofollow_flag() -> i32 {
     #[cfg(any(
@@ -1957,15 +1967,34 @@ pub async fn safe_fetch_streaming(
             .port_or_known_default()
             .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
 
-        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_unbracketed, port))
+        let fetch_timeout_s = input_fetch_timeout_s_from_env();
+        let dns_timeout_s = fetch_timeout_s.min(15);
+        let connect_timeout_s = fetch_timeout_s.min(20);
+        let read_timeout_s = (fetch_timeout_s / 2).clamp(5, 30);
+
+        let resolved: Vec<SocketAddr> =
+            match tokio::time::timeout(
+                Duration::from_secs(dns_timeout_s),
+                tokio::net::lookup_host((host_unbracketed, port)),
+            )
             .await
-            .map_err(|e| {
-                WorkerError::InputFetch(InputFetchError {
-                    status: None,
-                    message: format!("DNS resolution failed for '{parsed}': {e}"),
-                })
-            })?
-            .collect();
+            {
+                Ok(Ok(addrs)) => addrs.collect(),
+                Ok(Err(e)) => {
+                    return Err(WorkerError::InputFetch(InputFetchError {
+                        status: None,
+                        message: format!("DNS resolution failed for '{parsed}': {e}"),
+                    }));
+                }
+                Err(_) => {
+                    return Err(WorkerError::InputFetch(InputFetchError {
+                        status: None,
+                        message: format!(
+                            "DNS resolution timed out after {dns_timeout_s}s for '{parsed}'"
+                        ),
+                    }));
+                }
+            };
         if resolved.is_empty() {
             return Err(WorkerError::InputFetch(InputFetchError {
                 status: None,
@@ -1989,8 +2018,9 @@ pub async fn safe_fetch_streaming(
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host_unbracketed, &resolved)
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(connect_timeout_s))
+            .read_timeout(Duration::from_secs(read_timeout_s))
+            .timeout(Duration::from_secs(fetch_timeout_s))
             .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
             .build()
             .map_err(|e| WorkerError::Other(e.to_string()))?;
@@ -2179,6 +2209,11 @@ pub async fn fetch_and_verify_inputs_with_options(
                     tmp_path.display()
                 ))
             })?;
+            let host_disp = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "remote".into());
+            eprintln!("[crowdsourcecompute] fetching input '{name}' from {host_disp}...");
             let fetch_res =
                 safe_fetch_streaming(url, allow_loopback, max_fetch_bytes, Some(&mut tmp_file))
                     .await;
@@ -3895,14 +3930,42 @@ pub async fn claim_and_materialize_relentless(
             }
         };
 
-        match materialize_claim_bundle_with_options(
-            &v,
-            &target_dir,
-            allow_loopback,
-            max_fetch_bytes,
-        )
-        .await
-        {
+        let input_count = v
+            .pointer("/unit/inputs")
+            .and_then(|x| x.as_array())
+            .map_or(0, |a| a.len());
+        if input_count > 0 {
+            eprintln!(
+                "[crowdsourcecompute] claimed {lease_id} ({unit_id}); fetching {input_count} input(s)..."
+            );
+        }
+
+        let mat_res = tokio::select! {
+            _ = shutdown.wait() => {
+                let _ = client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "interrupted".into(),
+                            notes: "Operator stopped claim cleanly while fetching inputs".into(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: req.instance_id.clone(),
+                        },
+                    )
+                    .await;
+                client.disconnect_best_effort(false).await;
+                return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+            }
+            res = materialize_claim_bundle_with_options(
+                &v,
+                &target_dir,
+                allow_loopback,
+                max_fetch_bytes,
+            ) => res,
+        };
+
+        match mat_res {
             Ok(bundle_info) => {
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("bundle".into(), bundle_info);

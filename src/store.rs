@@ -4277,97 +4277,250 @@ impl Store {
         }
 
         let Some((chosen, proj)) = picked else {
+            if let Some(raw_uid) = req
+                .unit_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let target_row = tx
+                    .query_opt(
+                        "SELECT unit_id, project_slug, state, available_at FROM units WHERE unit_id = ? LIMIT 1",
+                        &[DbValue::from(raw_uid)],
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                let (u_state, avail_out, retry_after_s, delayed, hint) = match target_row {
+                    None => (
+                        "not_found".to_string(),
+                        Value::Null,
+                        15i64,
+                        0i64,
+                        format!("Requested unit '{raw_uid}' was not found."),
+                    ),
+                    Some(r) => {
+                        let uid = r.get_str("unit_id");
+                        let ps = r.get_str("project_slug");
+                        let st = r.get_str("state");
+                        let avail = r.get_str("available_at");
+                        let avail_dt = if avail.is_empty() {
+                            None
+                        } else {
+                            parse_iso(&avail)
+                        };
+                        let in_backoff = avail_dt.is_some_and(|dt| dt > now_dt);
+
+                        if let Some(pf) = req
+                            .project
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != ps)
+                        {
+                            (
+                                st,
+                                if avail.is_empty() {
+                                    Value::Null
+                                } else {
+                                    json!(avail)
+                                },
+                                15,
+                                i64::from(in_backoff),
+                                format!(
+                                    "Requested unit '{uid}' belongs to project '{ps}', not '{pf}'."
+                                ),
+                            )
+                        } else if !st.eq_ignore_ascii_case("open") {
+                            (
+                                st.clone(),
+                                Value::Null,
+                                15,
+                                0,
+                                format!(
+                                    "Requested unit '{uid}' is currently '{st}' (not open for claiming)."
+                                ),
+                            )
+                        } else if in_backoff {
+                            let rem_s = avail_dt
+                                .map(|dt| (dt - now_dt).num_seconds().max(1))
+                                .unwrap_or(15);
+                            let ra = rem_s.clamp(1, 60);
+                            (
+                                "backoff".to_string(),
+                                json!(avail),
+                                ra,
+                                1,
+                                format!(
+                                    "Requested unit '{uid}' is in transient retry backoff until {avail} ({rem_s}s remaining)."
+                                ),
+                            )
+                        } else {
+                            (
+                                st,
+                                Value::Null,
+                                15,
+                                0,
+                                format!(
+                                    "Requested unit '{uid}' is open but did not match this agent's filters or peer-independence requirements."
+                                ),
+                            )
+                        }
+                    }
+                };
+                tx.set_bump_generation(false);
+                tx.commit().await.map_err(map_db_err)?;
+                return Ok(json!({
+                    "lease": Value::Null,
+                    "unit": Value::Null,
+                    "retry_after_s": retry_after_s,
+                    "open_units": 0,
+                    "total_open_units": delayed,
+                    "diagnostics": {
+                        "requested_unit_id": raw_uid,
+                        "requested_unit_state": u_state,
+                        "available_at": avail_out,
+                        "retry_after_s": retry_after_s,
+                        "total_open_units": delayed,
+                        "eligible_open_units": 0,
+                        "in_cooldown_for_agent": 0,
+                        "excluded_for_agent": 0,
+                        "delayed_backoff": delayed,
+                        "diversity_blocked": 0,
+                        "concurrency_capped": 0,
+                        "capability_mismatch": 0,
+                        "hint": hint,
+                    },
+                }));
+            }
+
+            let proj_filter = req
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let proj_sql = if proj_filter.is_some() {
+                " AND u.project_slug = ?"
+            } else {
+                ""
+            };
+            let mut total_params: Vec<DbValue> = Vec::new();
+            let total_sql = if let Some(pf) = proj_filter {
+                total_params.push(DbValue::from(pf));
+                "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND project_slug = ?"
+            } else {
+                "SELECT COUNT(*) AS c FROM units WHERE state = 'open'"
+            };
             let total_open_units = tx
-                .query_opt("SELECT COUNT(*) AS c FROM units WHERE state = 'open'", &[])
+                .query_opt(total_sql, &total_params)
                 .await
                 .ok()
                 .flatten()
                 .map(|r| r.get_i64("c"))
                 .unwrap_or(0);
             let in_cooldown = if !cand_actor_key.is_empty() {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                let cd_sql = format!(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
                      EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
                      OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?) \
-                     OR (SELECT COUNT(*) FROM participant_cooldowns pc_cap WHERE pc_cap.agent_id = ? AND pc_cap.unit_id = u.unit_id AND pc_cap.expires_at > ?) >= ?)",
-                    &[
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(cand_actor_key.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::Int(MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
+                     OR (SELECT COUNT(*) FROM participant_cooldowns pc_cap WHERE pc_cap.agent_id = ? AND pc_cap.unit_id = u.unit_id AND pc_cap.expires_at > ?) >= ?)"
+                );
+                let mut cd_params: Vec<DbValue> = Vec::new();
+                if let Some(pf) = proj_filter {
+                    cd_params.push(DbValue::from(pf));
+                }
+                cd_params.extend([
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(cand_actor_key.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::Int(MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT),
+                ]);
+                tx.query_opt(&cd_sql, &cd_params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0)
             } else {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                let cd_sql = format!(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
                      EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
-                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))",
-                    &[
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
+                     OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))"
+                );
+                let mut cd_params: Vec<DbValue> = Vec::new();
+                if let Some(pf) = proj_filter {
+                    cd_params.push(DbValue::from(pf));
+                }
+                cd_params.extend([
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                ]);
+                tx.query_opt(&cd_sql, &cd_params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0)
             };
             let excluded_for_agent = if !cand_actor_key.is_empty() {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                let ex_sql = format!(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
                      EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
                      OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))) \
-                     OR (SELECT COUNT(*) FROM participant_unit_exclusions pue_cap WHERE pue_cap.agent_id = ? AND pue_cap.unit_id = u.unit_id AND ((pue_cap.expires_at != '' AND pue_cap.expires_at > ?) OR (pue_cap.expires_at = '' AND pue_cap.created_at > ?))) >= ?)",
-                    &[
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(legacy_excl_cutoff.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(cand_actor_key.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(legacy_excl_cutoff.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(legacy_excl_cutoff.as_str()),
-                        DbValue::Int(MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
+                     OR (SELECT COUNT(*) FROM participant_unit_exclusions pue_cap WHERE pue_cap.agent_id = ? AND pue_cap.unit_id = u.unit_id AND ((pue_cap.expires_at != '' AND pue_cap.expires_at > ?) OR (pue_cap.expires_at = '' AND pue_cap.created_at > ?))) >= ?)"
+                );
+                let mut ex_params: Vec<DbValue> = Vec::new();
+                if let Some(pf) = proj_filter {
+                    ex_params.push(DbValue::from(pf));
+                }
+                ex_params.extend([
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(legacy_excl_cutoff.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(cand_actor_key.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(legacy_excl_cutoff.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(legacy_excl_cutoff.as_str()),
+                    DbValue::Int(MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT),
+                ]);
+                tx.query_opt(&ex_sql, &ex_params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0)
             } else {
-                tx.query_opt(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open' AND ( \
+                let ex_sql = format!(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
                      EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
-                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))",
-                    &[
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(legacy_excl_cutoff.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(legacy_excl_cutoff.as_str()),
-                    ],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
+                     OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))"
+                );
+                let mut ex_params: Vec<DbValue> = Vec::new();
+                if let Some(pf) = proj_filter {
+                    ex_params.push(DbValue::from(pf));
+                }
+                ex_params.extend([
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(legacy_excl_cutoff.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(legacy_excl_cutoff.as_str()),
+                ]);
+                tx.query_opt(&ex_sql, &ex_params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0)
             };
             if diag_missing_attribution > 0
                 && diag_diversity_blocked == 0
@@ -4380,11 +4533,16 @@ impl Store {
                     "Open peer-verified units require non-empty harness and model attribution; pass --harness and --model.",
                 ));
             }
+            let db_sql = format!(
+                "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND u.available_at != '' AND u.available_at > ?"
+            );
+            let mut db_params: Vec<DbValue> = Vec::new();
+            if let Some(pf) = proj_filter {
+                db_params.push(DbValue::from(pf));
+            }
+            db_params.push(DbValue::from(now_s.as_str()));
             let delayed_backoff = tx
-                .query_opt(
-                    "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND available_at != '' AND available_at > ?",
-                    &[DbValue::from(now_s.as_str())],
-                )
+                .query_opt(&db_sql, &db_params)
                 .await
                 .ok()
                 .flatten()
