@@ -2,7 +2,7 @@
 //! [`crate::db::Database`], fail-closed [`crate::crypto::CSC_CRYPTO`] token/IP hashing,
 //! [`crate::quorum`] Unicode-confusable-safe peer diversity, and [`crate::sse::SseBroker`].
 
-use crate::crypto::{validate_safe_http_url_opts, CryptoPolicy, CSC_CRYPTO};
+use crate::crypto::{is_public_ip, validate_safe_http_url_opts, CryptoPolicy, CSC_CRYPTO};
 use crate::db::{
     dumps_json, loads_json, Database, DbError, DbPolicy, DbRead, DbRow, DbTx, DbValue,
     CSC_DB_POLICY,
@@ -117,6 +117,11 @@ pub const WAITING_AGENT_WINDOW_SECONDS: i64 = 90;
 /// Minimum interval (seconds) between DB heartbeat writes for an already-`waiting` instance on
 /// repeated empty claim polls to prevent DB write-amplification.
 const CLAIM_POLL_HEARTBEAT_THROTTLE_SECONDS: i64 = 15;
+
+/// Minimum interval (seconds) between `agents.last_seen_at` writes during [`Store::authenticate`]
+/// when no token rehash is needed, preventing redundant SQLite/Postgres write transactions on
+/// back-to-back authenticated requests.
+const AUTH_LAST_SEEN_THROTTLE_SECONDS: i64 = 15;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -734,9 +739,64 @@ async fn fetch_streaming_capped_text_with_accept(
             DeskError::new(422, "invalid_proof_url", format!("Unsafe proof_url: {e}"))
         })?;
     }
+    let parsed = url::Url::parse(url.trim())
+        .map_err(|e| DeskError::new(422, "invalid_proof_url", format!("Invalid proof_url: {e}")))?;
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| DeskError::new(422, "invalid_proof_url", "proof_url missing host"))?;
+    let host_unbracketed = host_raw.trim_matches(['[', ']']);
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+    let resolved: Vec<std::net::SocketAddr> = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host_unbracketed, port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs.collect(),
+        Ok(Err(e)) => {
+            return Err(DeskError::new(
+                422,
+                "proof_fetch_failed",
+                format!("DNS resolution failed for proof_url: {e}"),
+            ));
+        }
+        Err(_) => {
+            return Err(DeskError::new(
+                422,
+                "proof_fetch_failed",
+                "DNS resolution timed out for proof_url",
+            ));
+        }
+    };
+    if resolved.is_empty() {
+        return Err(DeskError::new(
+            422,
+            "proof_fetch_failed",
+            "DNS resolution returned no addresses for proof_url",
+        ));
+    }
+    for sa in &resolved {
+        let ip = sa.ip();
+        let ip_allowed = if is_loopback {
+            ip.is_loopback()
+        } else {
+            is_public_ip(ip)
+        };
+        if !ip_allowed {
+            return Err(DeskError::new(
+                422,
+                "invalid_proof_url",
+                format!("Unsafe proof_url: resolved to disallowed IP {ip}"),
+            ));
+        }
+    }
     let http = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host_unbracketed, &resolved)
         .user_agent(format!("crowdsourcecompute-hub/{PROTOCOL_VERSION}"))
         .build()
         .map_err(|e| DeskError::new(500, "http_client_error", e.to_string()))?;
@@ -1979,8 +2039,8 @@ impl Store {
             for dep in &deps {
                 let st = tx
                     .query_opt(
-                        "SELECT state FROM units WHERE unit_id = ?",
-                        &[DbValue::from(dep.as_str())],
+                        "SELECT state FROM units WHERE unit_id = ? AND project_slug = ?",
+                        &[DbValue::from(dep.as_str()), DbValue::from(project_slug)],
                     )
                     .await
                     .map_err(map_db_err)?
@@ -1995,8 +2055,12 @@ impl Store {
             }
             if all_settled {
                 tx.execute(
-                    "UPDATE units SET state = 'open', updated_at = ? WHERE unit_id = ?",
-                    &[DbValue::from(now_s.as_str()), DbValue::from(uid.as_str())],
+                    "UPDATE units SET state = 'open', updated_at = ? WHERE unit_id = ? AND project_slug = ?",
+                    &[
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(uid.as_str()),
+                        DbValue::from(project_slug),
+                    ],
                 )
                 .await
                 .map_err(map_db_err)?;
@@ -2026,8 +2090,11 @@ impl Store {
         for dep_id in deps {
             let info = tx
                 .query_opt(
-                    "SELECT kind, difficulty, unlocks_count FROM units WHERE unit_id = ?",
-                    &[DbValue::from(dep_id.as_str())],
+                    "SELECT kind, difficulty, unlocks_count FROM units WHERE unit_id = ? AND project_slug = ?",
+                    &[
+                        DbValue::from(dep_id.as_str()),
+                        DbValue::from(proj.slug.as_str()),
+                    ],
                 )
                 .await
                 .map_err(map_db_err)?;
@@ -2037,11 +2104,12 @@ impl Store {
                 let new_unlocks = row.get_i64("unlocks_count") + 1;
                 let new_prio = compute_priority_for(proj, &kind, &diff, new_unlocks);
                 tx.execute(
-                    "UPDATE units SET unlocks_count = ?, priority_score = ? WHERE unit_id = ?",
+                    "UPDATE units SET unlocks_count = ?, priority_score = ? WHERE unit_id = ? AND project_slug = ?",
                     &[
                         DbValue::Int(new_unlocks),
                         DbValue::Int(new_prio),
                         DbValue::from(dep_id.as_str()),
+                        DbValue::from(proj.slug.as_str()),
                     ],
                 )
                 .await
@@ -2461,15 +2529,26 @@ impl Store {
     ) -> Result<usize, DeskError> {
         let mut inserted_units = Vec::new();
         for u in units {
-            let exists = tx
+            let existing = tx
                 .query_opt(
-                    "SELECT 1 AS ok FROM units WHERE unit_id = ?",
+                    "SELECT project_slug FROM units WHERE unit_id = ?",
                     &[DbValue::from(u.id.as_str())],
                 )
                 .await
                 .map_err(map_db_err)?;
-            if exists.is_some() {
-                continue;
+            if let Some(row) = existing {
+                let existing_slug = row.get_str("project_slug");
+                if existing_slug == proj.slug {
+                    continue;
+                }
+                return Err(DeskError::new(
+                    409,
+                    "unit_id_conflict",
+                    format!(
+                        "Unit '{}' already exists in project '{}'",
+                        u.id, existing_slug
+                    ),
+                ));
             }
             let state = if u.depends_on.is_empty() {
                 "open"
@@ -3174,11 +3253,11 @@ impl Store {
             .map_err(|e| DeskError::new(500, "crypto_config_error", e))?;
 
         let reader = self.db.read().await;
-        let mut found: Option<(AgentRecord, String)> = None;
+        let mut found: Option<(AgentRecord, String, String)> = None;
         for digest in &candidates {
             if let Some(row) = reader
                 .query_opt(
-                    "SELECT agent_id, handle, display_name, pseudonym, verified, verify_challenge, harness, model, last_forecast_at, ip_hash, token_hash FROM agents WHERE token_hash = ? AND revoked = 0",
+                    "SELECT agent_id, handle, display_name, pseudonym, verified, verify_challenge, harness, model, last_forecast_at, ip_hash, token_hash, last_seen_at FROM agents WHERE token_hash = ? AND revoked = 0",
                     &[DbValue::from(digest.as_str())],
                 )
                 .await
@@ -3186,43 +3265,55 @@ impl Store {
             {
                 let stored_hash = row.get_str("token_hash");
                 if self.crypto.verify_token_digest(tok, &stored_hash) {
-                    found = Some((db_row_to_agent(&row), stored_hash));
+                    found = Some((
+                        db_row_to_agent(&row),
+                        stored_hash,
+                        row.get_str("last_seen_at"),
+                    ));
                     break;
                 }
             }
         }
-        let (rec, stored_hash) = found.ok_or_else(|| {
+        let (rec, stored_hash, last_seen_at) = found.ok_or_else(|| {
             DeskError::new(401, "unauthorized", "Invalid or revoked agent API token")
         })?;
 
         if !self.db.is_read_only() {
             let needs_rehash = self.crypto.token_digest_needs_rehash(&stored_hash, tok);
-            if let Ok(mut tx) = self.db.tx_no_bump().await {
-                if needs_rehash {
-                    if let Ok(new_hash) = self.crypto.compute_token_digest(tok) {
+            let now_dt = utc_now();
+            let last_seen_fresh = !needs_rehash
+                && parse_iso(&last_seen_at).is_some_and(|dt| {
+                    (now_dt - dt).num_seconds() < AUTH_LAST_SEEN_THROTTLE_SECONDS
+                });
+            if !last_seen_fresh {
+                if let Ok(mut tx) = self.db.tx_no_bump().await {
+                    let now_s = iso_utc(now_dt);
+                    if needs_rehash {
+                        if let Ok(new_hash) = self.crypto.compute_token_digest(tok) {
+                            let _ = tx
+                                .execute(
+                                    "UPDATE agents SET token_hash = ?, last_seen_at = ? WHERE agent_id = ?",
+                                    &[
+                                        DbValue::from(new_hash),
+                                        DbValue::from(now_s.as_str()),
+                                        DbValue::from(rec.agent_id.as_str()),
+                                    ],
+                                )
+                                .await;
+                        }
+                    } else {
                         let _ = tx
                             .execute(
-                                "UPDATE agents SET token_hash = ?, last_seen_at = ? WHERE agent_id = ?",
+                                "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
                                 &[
-                                    DbValue::from(new_hash),
-                                    DbValue::from(iso_utc(utc_now())),
+                                    DbValue::from(now_s.as_str()),
                                     DbValue::from(rec.agent_id.as_str()),
                                 ],
                             )
                             .await;
                     }
-                } else {
-                    let _ = tx
-                        .execute(
-                            "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
-                            &[
-                                DbValue::from(iso_utc(utc_now())),
-                                DbValue::from(rec.agent_id.as_str()),
-                            ],
-                        )
-                        .await;
+                    let _ = tx.commit().await;
                 }
-                let _ = tx.commit().await;
             }
         }
         Ok(rec)
@@ -5414,12 +5505,46 @@ impl Store {
                 )
                 .with_withdrawn(true));
             }
-            points_awarded = ((lease.frozen_points as f64)
-                * proj.scoring.negative_result_multiplier)
+            Self::withdraw_other_leases(&mut tx, &lease.unit_id, Some(lease_id)).await;
+            Self::withdraw_superseded_reductions(&mut tx, &lease.unit_id, None, &now_s).await;
+            let base_pts = ((lease.frozen_points as f64) * proj.scoring.negative_result_multiplier)
                 .round() as i64;
             tx.execute(
                 "UPDATE agents SET points = points + ?, verified_outcomes = verified_outcomes + 1 WHERE agent_id = ?",
-                &[DbValue::Int(points_awarded), DbValue::from(agent.agent_id.as_str())],
+                &[DbValue::Int(base_pts), DbValue::from(agent.agent_id.as_str())],
+            )
+            .await
+            .map_err(map_db_err)?;
+            let forecast_pts =
+                Self::maybe_record_forecast(&mut tx, agent, &proj, req.forecast).await;
+            points_awarded = base_pts + forecast_pts;
+            let exh_sub_id = format!("sub-{}", rand_hex(6));
+            let exh_artifact = json!({ "program_sha256": prog_sha });
+            let exh_notes = if notes.is_empty() {
+                "Exhaustive deterministic search found no witness."
+            } else {
+                &notes
+            };
+            tx.execute(
+                "INSERT INTO submissions (submission_id, unit_id, project_slug, lease_id, agent_id, handle, harness, model, instance_id, outcome, transport, artifact_json, artifact_sha256, verdict, notes, points_awarded, usage_json, forecast, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'exhausted', 'direct', ?, ?, 'accepted', ?, ?, ?, ?, ?)",
+                &[
+                    DbValue::from(exh_sub_id.as_str()),
+                    DbValue::from(lease.unit_id.as_str()),
+                    DbValue::from(lease.project_slug.as_str()),
+                    DbValue::from(Some(lease.lease_id.as_str())),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(agent.handle.as_str()),
+                    DbValue::from(eff_lease_harness),
+                    DbValue::from(eff_lease_model),
+                    DbValue::from(lease.instance_id.as_str()),
+                    DbValue::from(dumps_json(&exh_artifact)),
+                    DbValue::from(prog_sha),
+                    DbValue::from(exh_notes),
+                    DbValue::Int(points_awarded),
+                    DbValue::Null,
+                    DbValue::from(req.forecast),
+                    DbValue::from(now_s.as_str()),
+                ],
             )
             .await
             .map_err(map_db_err)?;
@@ -5621,7 +5746,10 @@ impl Store {
             }
         }
 
-        points_awarded += Self::maybe_record_forecast(&mut tx, agent, &proj, req.forecast).await;
+        if !is_exhausted_search {
+            points_awarded +=
+                Self::maybe_record_forecast(&mut tx, agent, &proj, req.forecast).await;
+        }
         self.emit_event(
             &mut tx,
             "lease_released",
@@ -6620,6 +6748,12 @@ impl Store {
             }
         }
 
+        let db_verdict = if prep.body.outcome == "reduction" && verdict == "accepted" {
+            "in_review"
+        } else {
+            verdict.as_str()
+        };
+
         tx.execute(
             "INSERT INTO submissions (submission_id, unit_id, project_slug, lease_id, agent_id, handle, harness, model, instance_id, outcome, transport, artifact_json, artifact_sha256, verdict, notes, points_awarded, usage_json, forecast, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
@@ -6636,9 +6770,9 @@ impl Store {
                 DbValue::from(prep.body.transport.as_str()),
                 DbValue::from(dumps_json(&prep.body.artifact)),
                 DbValue::from(artifact_sha),
-                DbValue::from(verdict.as_str()),
+                DbValue::from(db_verdict),
                 DbValue::from(notes.as_str()),
-                DbValue::Int(points_awarded),
+                DbValue::Int(total_pts),
                 DbValue::from(prep.body.usage.as_ref().map(dumps_json)),
                 DbValue::from(prep.body.forecast),
                 DbValue::from(now_s.as_str()),
@@ -6723,7 +6857,7 @@ impl Store {
             }
             let active_reds = tx
                 .query_all(
-                    "SELECT reduction_id, sub_unit_ids_json FROM reductions WHERE parent_unit_id = ? AND status = 'active'",
+                    "SELECT reduction_id, submission_id, sub_unit_ids_json FROM reductions WHERE parent_unit_id = ? AND status = 'active'",
                     &[DbValue::from(cur_parent.as_str())],
                 )
                 .await
@@ -6734,12 +6868,22 @@ impl Store {
                 {
                     continue;
                 }
-                let _ = tx
+                let red_updated = tx
                     .execute(
                         "UPDATE reductions SET status = 'superseded' WHERE reduction_id = ? AND status = 'active'",
                         &[DbValue::from(rid.as_str())],
                     )
-                    .await;
+                    .await
+                    .unwrap_or(0);
+                let sub_id = row.get_str("submission_id");
+                if red_updated > 0 && !sub_id.is_empty() {
+                    let _ = tx
+                        .execute(
+                            "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
+                            &[DbValue::from(sub_id.as_str())],
+                        )
+                        .await;
+                }
                 let sub_ids: Vec<String> =
                     serde_json::from_str(&row.get_str("sub_unit_ids_json")).unwrap_or_default();
                 for sid in sub_ids {
@@ -7243,7 +7387,7 @@ impl Store {
             }
             let Some(red) = tx
                 .query_opt(
-                    "SELECT parent_unit_id, project_slug, agent_id, handle, sub_unit_ids_json, points_potential FROM reductions WHERE reduction_id = ? AND status = 'active'",
+                    "SELECT parent_unit_id, project_slug, submission_id, agent_id, handle, sub_unit_ids_json, points_potential FROM reductions WHERE reduction_id = ? AND status = 'active'",
                     &[DbValue::from(cur_red_id.as_str())],
                 )
                 .await
@@ -7253,6 +7397,7 @@ impl Store {
             };
             let parent_id = red.get_str("parent_unit_id");
             let project_slug = red.get_str("project_slug");
+            let submission_id = red.get_str("submission_id");
             let agent_id = red.get_str("agent_id");
             let handle = red.get_str("handle");
             let sub_ids: Vec<String> =
@@ -7306,6 +7451,14 @@ impl Store {
                         &[DbValue::from(cur_red_id.as_str())],
                     )
                     .await;
+                if !submission_id.is_empty() {
+                    let _ = tx
+                        .execute(
+                            "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
+                            &[DbValue::from(submission_id.as_str())],
+                        )
+                        .await;
+                }
                 break;
             }
 
@@ -7336,6 +7489,14 @@ impl Store {
                         &[DbValue::from(cur_red_id.as_str())],
                     )
                     .await;
+                if !submission_id.is_empty() {
+                    let _ = tx
+                        .execute(
+                            "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
+                            &[DbValue::from(submission_id.as_str())],
+                        )
+                        .await;
+                }
                 break;
             }
 
@@ -7350,6 +7511,14 @@ impl Store {
             )
             .await
             .map_err(map_db_err)?;
+            if !submission_id.is_empty() {
+                tx.execute(
+                    "UPDATE submissions SET verdict = 'accepted', points_awarded = points_awarded + ? WHERE submission_id = ?",
+                    &[DbValue::Int(red_pts), DbValue::from(submission_id.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
+            }
             spawned_units.extend(Self::unlock_ready_units(tx, &project_slug).await?);
             self.emit_event(
                 tx,
@@ -7820,7 +7989,7 @@ impl Store {
             )
             .await?;
             tx.execute(
-                "UPDATE submissions SET verdict = 'accepted', points_awarded = ?, notes = ? WHERE submission_id = ?",
+                "UPDATE submissions SET verdict = 'accepted', points_awarded = points_awarded + ?, notes = ? WHERE submission_id = ?",
                 &[
                     DbValue::Int(author_pts),
                     DbValue::from(reason),

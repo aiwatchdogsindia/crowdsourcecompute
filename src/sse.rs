@@ -24,6 +24,8 @@ pub const DEFAULT_RESERVED_AUTH_SLOTS_PCT: usize = 20;
 pub const DEFAULT_MAX_OPENS_PER_MIN: usize = 12;
 pub const DEFAULT_DB_POLL_SECONDS: f64 = 2.0;
 pub const MAX_PUBLIC_LIMIT: usize = 500;
+const DB_POLL_PAGE_SIZE: usize = 100;
+const MAX_DB_POLL_PAGES_PER_SWEEP: usize = 50;
 const MAX_SEEN_IDS: usize = 2000;
 const MAX_PENDING_GAPS: usize = 500;
 const DEFAULT_GAP_TTL_SECONDS: f64 = 360.0;
@@ -102,6 +104,27 @@ impl GapTracker {
 
     pub fn has_gaps(&self) -> bool {
         !self.intervals.is_empty()
+    }
+
+    pub fn gap_ranges(&self) -> Vec<(i64, i64)> {
+        self.intervals.iter().map(|iv| (iv.lo, iv.hi)).collect()
+    }
+
+    /// Return `true` when `ev_id` has not yet passed the tracker (either above `high_water`
+    /// or inside an active unresolved gap interval).
+    pub fn expects(&self, ev_id: i64) -> bool {
+        if ev_id <= 0 {
+            return false;
+        }
+        if ev_id > self.high_water {
+            return true;
+        }
+        if ev_id <= self.contiguous_id {
+            return false;
+        }
+        self.intervals
+            .iter()
+            .any(|iv| ev_id >= iv.lo && ev_id <= iv.hi)
     }
 
     fn recompute_contiguous(&mut self) {
@@ -466,23 +489,6 @@ impl SseBroker {
             if tx.is_closed() {
                 return;
             }
-            let mut seen_order: VecDeque<i64> = VecDeque::new();
-            let mut seen_set: HashSet<i64> = HashSet::new();
-            let empty_suppressed = HashSet::new();
-
-            let record_seen =
-                |set: &mut HashSet<i64>, order: &mut VecDeque<i64>, eid: i64| -> bool {
-                    if eid <= 0 || !set.insert(eid) {
-                        return false;
-                    }
-                    order.push_back(eid);
-                    while order.len() > MAX_SEEN_IDS {
-                        if let Some(old) = order.pop_front() {
-                            set.remove(&old);
-                        }
-                    }
-                    true
-                };
 
             let initial = broker
                 .fetch_events_after(start_after, if start_after > 0 { 100 } else { 15 })
@@ -491,35 +497,13 @@ impl SseBroker {
                 return;
             }
 
-            // For fresh subscribers (`start_after == 0`), initialize GapTracker at the first
-            // replayed event's ID so we never synthesize a permanent bogus `[1..first-1]` gap
-            // that pins `contiguous_id = 0` and replays stale events out of order.
-            let initial_floor = if start_after > 0 {
-                start_after
-            } else {
-                initial
-                    .first()
-                    .and_then(|ev| ev.get("event_id"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-            };
-            let mut tracker = GapTracker::new(
-                initial_floor,
-                Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
-            );
-
+            // For fresh subscribers (`start_after == 0`), `StreamEvalState` initializes
+            // `GapTracker` on the first valid delivered event (`eid >= 1`) so we never synthesize
+            // a permanent bogus `[1..first-1]` gap that pins `contiguous_id = 0`.
+            let mut eval = StreamEvalState::new(start_after);
             for ev in initial {
-                let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                if record_seen(&mut seen_set, &mut seen_order, eid) {
-                    tracker.observe(eid, Instant::now(), &empty_suppressed);
-                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                    if tx
-                        .send(Ok(Event::default().id(eid.to_string()).data(data)))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                if !eval.process_event(ev, &tx).await {
+                    return;
                 }
             }
 
@@ -533,96 +517,167 @@ impl SseBroker {
                     recv = rx.recv() => {
                         match recv {
                             Ok(ev) => {
-                                let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                                if record_seen(&mut seen_set, &mut seen_order, eid) {
-                                    if start_after == 0 && tracker.high_water == 0 && eid > 1 {
-                                        tracker = GapTracker::new(
-                                            eid,
-                                            Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
-                                        );
-                                    } else {
-                                        tracker.observe(eid, Instant::now(), &empty_suppressed);
-                                    }
-                                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                                    if tx.send(Ok(Event::default().id(eid.to_string()).data(data))).await.is_err() {
-                                        return;
-                                    }
+                                if !eval.process_event(ev, &tx).await {
+                                    return;
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                if tx.is_closed() {
+                                if !eval.sweep_pending(&broker, &tx).await {
                                     return;
-                                }
-                                tracker.expire(Instant::now(), &empty_suppressed);
-                                // Catch up from DB on lag
-                                let missed = broker.fetch_events_after(tracker.contiguous_id, 100).await;
-                                if tx.is_closed() {
-                                    return;
-                                }
-                                if start_after == 0 && tracker.high_water == 0 {
-                                    if let Some(first_eid) = missed
-                                        .first()
-                                        .and_then(|ev| ev.get("event_id"))
-                                        .and_then(Value::as_i64)
-                                        .filter(|&id| id > 0)
-                                    {
-                                        tracker = GapTracker::new(
-                                            first_eid,
-                                            Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
-                                        );
-                                    }
-                                }
-                                for ev in missed {
-                                    let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                                    if record_seen(&mut seen_set, &mut seen_order, eid) {
-                                        tracker.observe(eid, Instant::now(), &empty_suppressed);
-                                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                                        if tx.send(Ok(Event::default().id(eid.to_string()).data(data))).await.is_err() {
-                                            return;
-                                        }
-                                    }
                                 }
                             }
                             Err(broadcast::error::RecvError::Closed) => return,
                         }
                     }
                     _ = poll_tick.tick() => {
-                        if tx.is_closed() {
+                        if !eval.sweep_pending(&broker, &tx).await {
                             return;
-                        }
-                        tracker.expire(Instant::now(), &empty_suppressed);
-                        let cursor = tracker.contiguous_id;
-                        let rows = broker.fetch_events_after(cursor, 100).await;
-                        if tx.is_closed() {
-                            return;
-                        }
-                        if start_after == 0 && tracker.high_water == 0 {
-                            if let Some(first_eid) = rows
-                                .first()
-                                .and_then(|ev| ev.get("event_id"))
-                                .and_then(Value::as_i64)
-                                .filter(|&id| id > 0)
-                            {
-                                tracker = GapTracker::new(
-                                    first_eid,
-                                    Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
-                                );
-                            }
-                        }
-                        for ev in rows {
-                            let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
-                            if record_seen(&mut seen_set, &mut seen_order, eid) {
-                                tracker.observe(eid, Instant::now(), &empty_suppressed);
-                                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                                if tx.send(Ok(Event::default().id(eid.to_string()).data(data))).await.is_err() {
-                                    return;
-                                }
-                            }
                         }
                     }
                 }
             }
         })
+    }
+}
+
+struct StreamEvalState {
+    start_after: i64,
+    tracker: GapTracker,
+    seen_set: HashSet<i64>,
+    seen_order: VecDeque<i64>,
+    empty_suppressed: HashSet<i64>,
+}
+
+impl StreamEvalState {
+    fn new(start_after: i64) -> Self {
+        Self {
+            start_after,
+            tracker: GapTracker::new(
+                start_after,
+                Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
+            ),
+            seen_set: HashSet::new(),
+            seen_order: VecDeque::new(),
+            empty_suppressed: HashSet::new(),
+        }
+    }
+
+    fn record_seen(&mut self, eid: i64) -> bool {
+        if eid <= 0 || !self.seen_set.insert(eid) {
+            return false;
+        }
+        self.seen_order.push_back(eid);
+        while self.seen_order.len() > MAX_SEEN_IDS {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_set.remove(&old);
+            }
+        }
+        true
+    }
+
+    async fn process_event(
+        &mut self,
+        ev: Value,
+        tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    ) -> bool {
+        let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
+        if eid <= 0 || !self.tracker.expects(eid) || !self.record_seen(eid) {
+            return true;
+        }
+        if self.start_after == 0 && self.tracker.high_water == 0 {
+            self.tracker = GapTracker::new(eid, Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS));
+        } else {
+            self.tracker
+                .observe(eid, Instant::now(), &self.empty_suppressed);
+        }
+        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+        tx.send(Ok(Event::default().id(eid.to_string()).data(data)))
+            .await
+            .is_ok()
+    }
+
+    async fn sweep_pending(
+        &mut self,
+        broker: &SseBroker,
+        tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    ) -> bool {
+        self.tracker.expire(Instant::now(), &self.empty_suppressed);
+
+        // 1. Check any currently open gaps without re-scanning already-delivered
+        //    events between `contiguous_id` and `high_water`.
+        let gaps = self.tracker.gap_ranges();
+        for (gap_start, gap_end) in gaps {
+            let mut gap_cursor = gap_start.saturating_sub(1);
+            let mut pages = 0usize;
+            while gap_cursor < gap_end && pages < MAX_DB_POLL_PAGES_PER_SWEEP {
+                if tx.is_closed() {
+                    return false;
+                }
+                pages += 1;
+                let rows = broker
+                    .fetch_events_after(gap_cursor, DB_POLL_PAGE_SIZE as i64)
+                    .await;
+                if tx.is_closed() {
+                    return false;
+                }
+                if rows.is_empty() {
+                    break;
+                }
+                let first_eid = rows[0].get("event_id").and_then(Value::as_i64).unwrap_or(0);
+                if first_eid > gap_end {
+                    break;
+                }
+                let row_count = rows.len();
+                let mut max_eid_in_batch = gap_cursor;
+                for ev in rows {
+                    let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
+                    if eid > max_eid_in_batch {
+                        max_eid_in_batch = eid;
+                    }
+                    if eid <= gap_end && !self.process_event(ev, tx).await {
+                        return false;
+                    }
+                }
+                if row_count < DB_POLL_PAGE_SIZE
+                    || max_eid_in_batch >= gap_end
+                    || max_eid_in_batch <= gap_cursor
+                {
+                    break;
+                }
+                gap_cursor = max_eid_in_batch;
+            }
+        }
+
+        // 2. Poll forward monotonically from `high_water` (which starts at `contiguous_id`
+        //    when no gaps exist and advances as unseen events arrive).
+        let mut cursor = self.tracker.high_water;
+        for _ in 0..MAX_DB_POLL_PAGES_PER_SWEEP {
+            if tx.is_closed() {
+                return false;
+            }
+            let rows = broker
+                .fetch_events_after(cursor, DB_POLL_PAGE_SIZE as i64)
+                .await;
+            if tx.is_closed() {
+                return false;
+            }
+            let row_count = rows.len();
+            let mut max_eid_in_batch = cursor;
+            for ev in rows {
+                let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
+                if eid > max_eid_in_batch {
+                    max_eid_in_batch = eid;
+                }
+                if !self.process_event(ev, tx).await {
+                    return false;
+                }
+            }
+            if row_count < DB_POLL_PAGE_SIZE || max_eid_in_batch <= cursor {
+                break;
+            }
+            cursor = max_eid_in_batch;
+        }
+        true
     }
 }
 
@@ -636,4 +691,269 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(producer(tx));
     tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use futures_util::StreamExt;
+
+    async fn insert_event_with_id(db: &Database, eid: i64) {
+        let mut tx = db.tx().await.unwrap();
+        tx.execute(
+            "INSERT INTO events (event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at) VALUES (?, 'unit_spawned', 'p', ?, 'h', 's', '{}', '2026-01-01T00:00:00Z')",
+            &[DbValue::Int(eid), DbValue::from(format!("u-{eid}"))],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    fn fast_poll_broker(store: &Store) -> SseBroker {
+        let mut broker = store.sse.clone();
+        broker.db_poll_interval = Duration::from_millis(50);
+        broker
+    }
+
+    #[test]
+    fn gap_tracker_expects_tracks_gaps_and_high_water() {
+        let now = Instant::now();
+        let empty = HashSet::new();
+        let mut tracker = GapTracker::new(10, Duration::from_secs(360));
+        assert!(!tracker.expects(0));
+        assert!(!tracker.expects(10));
+        assert!(tracker.expects(11));
+
+        tracker.observe(13, now, &empty);
+        assert_eq!(tracker.contiguous_id, 10);
+        assert_eq!(tracker.high_water, 13);
+        assert!(tracker.expects(11));
+        assert!(tracker.expects(12));
+        assert!(!tracker.expects(13));
+        assert!(tracker.expects(14));
+
+        tracker.observe(11, now, &empty);
+        assert_eq!(tracker.contiguous_id, 11);
+        assert!(!tracker.expects(11));
+        assert!(tracker.expects(12));
+        assert!(!tracker.expects(13));
+    }
+
+    #[tokio::test]
+    async fn cc007_poll_tick_paginates_past_rolled_back_gap_and_delivers_late_commits() {
+        let store = Store::open(":memory:", "SSE CC007 Hub").await.unwrap();
+        let broker = fast_poll_broker(&store);
+
+        // Seed event 1..=2, leave event 3 as a gap (uncommitted/rolled back), then seed 4..=150.
+        insert_event_with_id(&store.db, 1).await;
+        insert_event_with_id(&store.db, 2).await;
+        for eid in 4..=150 {
+            insert_event_with_id(&store.db, eid).await;
+        }
+
+        let guard = broker.acquire_slot("127.0.0.1", false).unwrap();
+        let mut stream = Box::pin(broker.stream(guard, Some(2)));
+
+        // Initial fetch delivers 100 events (4..=103), leaving 3 as a gap (contiguous_id = 2)
+        // and 104..=150 still undelivered.
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            let item = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("initial event timely")
+                .expect("stream item")
+                .unwrap();
+            received.push(format!("{item:?}"));
+        }
+        assert!(received[0].contains("id: 4"));
+        assert!(received[99].contains("id: 103"));
+
+        // Now insert 151..=230 directly in DB (simulating another Postgres replica without local broadcast).
+        // Even with gap at 3 (> 100 events behind), poll_tick must paginate past 4..=103 and deliver 104..=230.
+        for eid in 151..=230 {
+            insert_event_with_id(&store.db, eid).await;
+        }
+
+        let mut caught_up = Vec::new();
+        for _ in 104..=230 {
+            let item = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("paginated poll event timely")
+                .expect("stream item")
+                .unwrap();
+            caught_up.push(format!("{item:?}"));
+        }
+        assert!(caught_up[0].contains("id: 104"));
+        assert!(caught_up.last().unwrap().contains("id: 230"));
+
+        // Now simulate an out-of-order Postgres commit filling gap 3!
+        // Because poll_tick sweeps from tracker.contiguous_id (2), it must still deliver 3.
+        insert_event_with_id(&store.db, 3).await;
+        let late = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("late out-of-order commit timely")
+            .expect("stream item")
+            .unwrap();
+        assert!(format!("{late:?}").contains("id: 3"));
+    }
+
+    #[tokio::test]
+    async fn cc007_no_duplicate_replay_when_seen_set_evicts_past_gap() {
+        let store = Store::open(":memory:", "SSE Evict Hub").await.unwrap();
+        let broker = fast_poll_broker(&store);
+
+        insert_event_with_id(&store.db, 1).await;
+        let guard = broker.acquire_slot("127.0.0.2", false).unwrap();
+        let mut stream = Box::pin(broker.stream(guard, Some(1)));
+
+        // Leave event 2 as a permanent gap, then publish 2050 events (> MAX_SEEN_IDS = 2000)
+        // via DB + broadcast so events 3..=52 are evicted from seen_set while gap 2 remains open.
+        {
+            let mut tx = store.db.tx().await.unwrap();
+            for eid in 3..=2052 {
+                tx.execute(
+                    "INSERT INTO events (event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at) VALUES (?, 'unit_spawned', 'p', ?, 'h', 's', '{}', '2026-01-01T00:00:00Z')",
+                    &[DbValue::Int(eid), DbValue::from(format!("u-{eid}"))],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+
+        for expected in 3..=2052 {
+            let item = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                .await
+                .expect("catch-up event timely")
+                .expect("stream item")
+                .unwrap();
+            let dbg = format!("{item:?}");
+            assert!(
+                dbg.contains(&format!("id: {expected}")),
+                "expected id {expected}, got {dbg}"
+            );
+        }
+
+        // Wait past multiple poll ticks: evicted IDs 3..=52 MUST NOT be re-emitted as duplicates.
+        let dup = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
+        assert!(
+            dup.is_err(),
+            "must not re-emit already delivered events after seen_set eviction"
+        );
+    }
+
+    #[tokio::test]
+    async fn cc007_fresh_stream_syncs_gap_tracker_on_first_broadcast_eid_one_and_lagged_sweep() {
+        let store = Store::open(":memory:", "SSE Fresh Hub").await.unwrap();
+        let mut broker = store.sse.clone();
+        // Long poll interval ensures recovery below proves RecvError::Lagged pagination.
+        broker.db_poll_interval = Duration::from_secs(60);
+
+        // Fresh subscriber with empty DB (start_after == 0, high_water == 0).
+        let guard = broker.acquire_slot("127.0.0.3", false).unwrap();
+        let mut stream = Box::pin(broker.stream(guard, None));
+
+        // First broadcast event arrives with eid == 1.
+        broker.publish(json!({
+            "event_id": 1,
+            "event_type": "unit_spawned",
+            "summary": "first"
+        }));
+        let first = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("first event timely")
+            .expect("stream item")
+            .unwrap();
+        assert!(format!("{first:?}").contains("id: 1"));
+
+        // Flood broadcast channel (> 2048) while also writing 150 events to DB (with gap at 2)
+        // to trigger RecvError::Lagged and verify paginated catch-up past 100 rows.
+        {
+            let mut tx = store.db.tx().await.unwrap();
+            for eid in 3..=152 {
+                tx.execute(
+                    "INSERT INTO events (event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at) VALUES (?, 'unit_spawned', 'p', ?, 'h', 's', '{}', '2026-01-01T00:00:00Z')",
+                    &[DbValue::Int(eid), DbValue::from(format!("u-{eid}"))],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        for i in 0..2100 {
+            broker.publish(json!({
+                "event_id": 1,
+                "event_type": "unit_spawned",
+                "summary": format!("lag-{i}")
+            }));
+        }
+
+        let mut recovered = Vec::new();
+        for _ in 3..=152 {
+            let item = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("lagged recovery event timely")
+                .expect("stream item")
+                .unwrap();
+            recovered.push(format!("{item:?}"));
+        }
+        assert!(recovered[0].contains("id: 3"));
+        assert!(recovered.last().unwrap().contains("id: 152"));
+    }
+
+    #[tokio::test]
+    async fn cc007_delivers_more_than_one_sweep_batch_behind_open_gap_and_late_commit() {
+        let store = Store::open(":memory:", "SSE Large Batch Gap Hub")
+            .await
+            .unwrap();
+        let broker = fast_poll_broker(&store);
+
+        insert_event_with_id(&store.db, 1).await;
+        let guard = broker.acquire_slot("127.0.0.4", false).unwrap();
+        let mut stream = Box::pin(broker.stream(guard, Some(1)));
+
+        // Leave event 2 as an open/rolled-back gap and insert 5200 events (3..=5202),
+        // exceeding MAX_DB_POLL_PAGES_PER_SWEEP * DB_POLL_PAGE_SIZE (5000).
+        {
+            let mut tx = store.db.tx().await.unwrap();
+            for eid in 3..=5202 {
+                tx.execute(
+                    "INSERT INTO events (event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at) VALUES (?, 'unit_spawned', 'p', ?, 'h', 's', '{}', '2026-01-01T00:00:00Z')",
+                    &[DbValue::Int(eid), DbValue::from(format!("u-{eid}"))],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+
+        for expected in 3..=5202 {
+            let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("event beyond 5000-row sweep cap must not stall")
+                .expect("stream item")
+                .unwrap();
+            let dbg = format!("{item:?}");
+            assert!(
+                dbg.contains(&format!("id: {expected}")),
+                "expected id {expected}, got {dbg}"
+            );
+        }
+
+        // Now commit the late event 2 and verify it arrives without any duplicate replays.
+        insert_event_with_id(&store.db, 2).await;
+        let late = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("late commit for gap 2 timely")
+            .expect("stream item")
+            .unwrap();
+        assert!(format!("{late:?}").contains("id: 2"));
+
+        let dup = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
+        assert!(
+            dup.is_err(),
+            "must not emit duplicate events after delivering 5200 events and late gap commit"
+        );
+    }
 }

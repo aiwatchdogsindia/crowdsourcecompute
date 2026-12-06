@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 use std::sync::OnceLock;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
@@ -336,6 +337,36 @@ pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
     }
 }
 
+/// Parse a bracketed IPv6 literal (`[addr]` or `[addr]:port`) via `IpAddr::from_str`,
+/// rejecting zone IDs (`%`), IPv4-in-brackets, and malformed ports.
+fn parse_bracketed_ipv6_host_port(input: &str) -> Option<(&str, Option<&str>)> {
+    let rest = input.strip_prefix('[')?;
+    let close_idx = rest.find(']')?;
+    let addr_str = &rest[..close_idx];
+    if addr_str.is_empty() || addr_str.contains('%') {
+        return None;
+    }
+    match IpAddr::from_str(addr_str) {
+        Ok(IpAddr::V6(_)) => {}
+        _ => return None,
+    }
+    let bracketed = &input[..close_idx + 2];
+    let after = &rest[close_idx + 1..];
+    if after.is_empty() {
+        Some((bracketed, None))
+    } else if let Some(port_str) = after.strip_prefix(':') {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().is_err()
+        {
+            return None;
+        }
+        Some((bracketed, Some(port_str)))
+    } else {
+        None
+    }
+}
+
 /// Strictly validate and normalize a Hub origin URL before shell/HTML/Markdown template interpolation.
 /// Rejects shell metacharacters, credentials, whitespace, control characters, and malformed hosts.
 pub fn normalize_public_url(base_url: &str, fallback: &str) -> String {
@@ -391,7 +422,12 @@ pub fn normalize_public_url(base_url: &str, fallback: &str) -> String {
         return fallback.trim_end_matches('/').to_string();
     };
     let host = host_raw.to_ascii_lowercase();
-    if !safe_host_re().is_match(&host) {
+    let valid_host = if host.starts_with('[') {
+        matches!(parse_bracketed_ipv6_host_port(&host), Some((_, None)))
+    } else {
+        safe_host_re().is_match(&host)
+    };
+    if !valid_host {
         return fallback.trim_end_matches('/').to_string();
     }
     let path = parsed.path().trim_end_matches('/');
@@ -414,13 +450,24 @@ pub fn validate_host_header(raw_host: &str, allowed_hosts: &[String]) -> Option<
     if cleaned.is_empty() || cleaned.len() > 255 {
         return None;
     }
-    let (host_only, port_opt) = match cleaned.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h, Some(p)),
-        _ => (cleaned.as_str(), None),
+    let (host_only, port_opt) = if cleaned.starts_with('[') {
+        parse_bracketed_ipv6_host_port(&cleaned)?
+    } else {
+        let (h, p_opt) = match cleaned.rsplit_once(':') {
+            Some((h, p))
+                if !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().is_ok() =>
+            {
+                (h, Some(p))
+            }
+            _ => (cleaned.as_str(), None),
+        };
+        if !safe_host_re().is_match(h) {
+            return None;
+        }
+        (h, p_opt)
     };
-    if !safe_host_re().is_match(host_only) {
-        return None;
-    }
     if !allowed_hosts.is_empty()
         && !allowed_hosts
             .iter()
@@ -724,6 +771,71 @@ pub fn apply_security_headers(headers: &mut HeaderMap, is_https: bool, csp: &str
             headers,
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=63072000; includeSubDomains; preload"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_normalize_public_url_and_validate_host_header() {
+        assert_eq!(
+            normalize_public_url("http://[::1]:8787/", "http://127.0.0.1:8787"),
+            "http://[::1]:8787"
+        );
+        assert_eq!(
+            normalize_public_url("https://[2001:DB8::1]:443/hub/", "http://127.0.0.1:8787"),
+            "https://[2001:db8::1]/hub"
+        );
+        assert_eq!(
+            normalize_public_url("http://[::1]:80/", "http://127.0.0.1:8787"),
+            "http://[::1]"
+        );
+        assert_eq!(
+            normalize_public_url("http://[::1%25eth0]:8787", "http://127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_public_url("http://[127.0.0.1]:8787", "http://127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+
+        assert_eq!(
+            validate_host_header("[::1]", &[]),
+            Some("[::1]".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[::1]:8787", &[]),
+            Some("[::1]:8787".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[2001:DB8::1]:443", &["[2001:db8::1]".to_string()]),
+            Some("[2001:db8::1]:443".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[::1]:8787", &["[::1]:8787".to_string()]),
+            Some("[::1]:8787".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[::1]:8787", &["trusted.example.org".to_string()]),
+            None
+        );
+
+        // Reject zone IDs, malformed ports, IPv4-in-brackets, unbracketed IPv6, and header injection.
+        assert_eq!(validate_host_header("[::1%eth0]", &[]), None);
+        assert_eq!(validate_host_header("[::1%25eth0]:8787", &[]), None);
+        assert_eq!(validate_host_header("[::1]:99999", &[]), None);
+        assert_eq!(validate_host_header("[::1]:", &[]), None);
+        assert_eq!(validate_host_header("[::1]:+80", &[]), None);
+        assert_eq!(validate_host_header("[::1]evil", &[]), None);
+        assert_eq!(validate_host_header("[127.0.0.1]", &[]), None);
+        assert_eq!(validate_host_header("::1", &[]), None);
+        assert_eq!(validate_host_header("example.com:+80", &[]), None);
+        assert_eq!(
+            validate_host_header("example.com:8080", &["example.com".to_string()]),
+            Some("example.com:8080".to_string())
         );
     }
 }
