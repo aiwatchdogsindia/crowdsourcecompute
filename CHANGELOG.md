@@ -4,6 +4,15 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-06
+
+### Added
+- **Input Fetch Timeouts, Progress Logging & Cancellation Hygiene (`worker.rs`):** Added `CSC_INPUT_FETCH_TIMEOUT_S` (DNS, connect, read, and total request timeouts), sanitized stderr download progress logs, immediate `tokio::select!` lease release (`reason: "interrupted"`) and disconnect on SIGTERM/Ctrl+C during input download, and an RAII `TempFileGuard` so cancelled fetches leave zero orphan `.tmp` files.
+
+### Fixed
+- **Clean `--wait-timeout` Liveness (`worker.rs`):** `claim_and_materialize_relentless` no longer sends `POST /v1/agents/disconnect` on clean `--wait-timeout` exits (empty queue or consecutive bad inputs), keeping looping workers live on `/v1/live` across shell turns via the Hub idle window while preserving immediate disconnect on Ctrl+C/SIGTERM interrupts, one-shot `!wait`, `STOP`, and 429/5xx error timeouts.
+- **Scoped Empty-Claim Diagnostics & Targeted Waiting Liveness (`store.rs`):** Scoped empty-claim diagnostics by `unit_id` and `project` (including the `project` field in diagnostics, preserving `touch_agent_instance_waiting_tx` liveness on `/v1/live` for targeted `--unit-id` polls, and reporting accurate `total_open_units`, `diversity_blocked`, `legacy_attribution_blocked`, `independent_peer_blocked`, `source_host_backoff`, `concurrency_capped`, and `capability_mismatch`).
+
 ## [2.7.0] - 2026-12-06
 
 ### Added
