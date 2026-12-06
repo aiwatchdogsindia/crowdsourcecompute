@@ -3198,7 +3198,7 @@ async fn test_v2_to_v3_schema_upgrade_additive_migration() {
     let store = Store::open(db_path.to_str().unwrap(), "Upgraded Hub")
         .await
         .unwrap();
-    assert_eq!(store.db.schema_version().await, 5);
+    assert_eq!(store.db.schema_version().await, 6);
     let live = store.get_live_snapshot().await.unwrap();
     assert_eq!(live.working_now, 1);
     assert_eq!(live.contributors_online, 1);

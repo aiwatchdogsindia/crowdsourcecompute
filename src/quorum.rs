@@ -3,12 +3,203 @@
 
 use crate::models::Participant;
 use regex::Regex;
+use serde_json::Value;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
 pub const DEFAULT_REQUIRED_QUORUM: usize = 3;
 pub const TASK_PROGRESS_WEIGHT: f64 = 70.0;
 pub const REVIEW_PROGRESS_WEIGHT: f64 = 30.0;
+
+/// Structured reason why a candidate peer failed pairwise independence against existing participants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndependenceBlockKind {
+    /// A prior participant has legacy empty `harness` or `model` attribution (fails closed for
+    /// same-account/same-handle/same-unverified-IP peers; requires a different contributor handle).
+    LegacyPriorAttribution,
+    /// The candidate itself is missing a required non-empty attribution field.
+    MissingCandidateAttribution,
+    /// Blocked by the same-network Sybil guard (unverified accounts sharing an IP `/64`).
+    SybilSameNetwork,
+    /// Candidate already participated or collides on a configured `distinct_fields` dimension.
+    DuplicateParticipant,
+}
+
+/// Normalized peer verification vote used by [`evaluate_peer_quorum`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerVote {
+    /// Canonical verdict (`"confirm"` or `"reject"`).
+    pub verdict: String,
+    /// True when the peer reported a substantive verification failure (e.g. failed deterministic
+    /// reproduction, metric tolerance, or source grounding check).
+    pub substantive_dispute: bool,
+}
+
+/// Domain-neutral quorum outcome for a submission under peer review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuorumDecision {
+    /// Keep collecting peer votes until `quorum_size` is reached.
+    Pending,
+    /// Unanimous confirmations with zero rejections/disputes and no active adjudication lock.
+    Confirm,
+    /// Unanimous rejections/disputes reaching `quorum_size`.
+    Reject,
+    /// Split vote, substantive dispute, or already locked in `split_vote`/`needs_adjudication`:
+    /// MUST NOT auto-confirm without explicit adjudication resolution.
+    NeedsAdjudication,
+}
+
+/// Normalize a peer verification verdict string (`"confirm"` -> `Some("confirm")`,
+/// `"reject"` | `"dispute"` -> `Some("reject")`).
+pub fn canonical_peer_verdict(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "confirm" => Some("confirm"),
+        "reject" | "dispute" => Some("reject"),
+        _ => None,
+    }
+}
+
+const SUBSTANTIVE_CHECK_KEYS: &[&str] = &[
+    "metric_tolerance",
+    "deterministic_reproduction",
+    "source_grounding",
+    "exact_span_grounding",
+    "numerical_accuracy",
+    "reproduction",
+    "reproduced",
+    "grounding",
+    "verification_passed",
+];
+
+fn value_indicates_check_failure(v: &Value) -> bool {
+    match v {
+        Value::Bool(false) => true,
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "fail" | "failed" | "false" | "mismatch" | "invalid" | "disputed" | "rejected"
+        ),
+        Value::Object(map) => {
+            if let Some(status) = map.get("status").or_else(|| map.get("result")) {
+                if value_indicates_check_failure(status) {
+                    return true;
+                }
+            }
+            map.get("passed").and_then(|x| x.as_bool()) == Some(false)
+                || map.get("ok").and_then(|x| x.as_bool()) == Some(false)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when a verification artifact reports failing core reproduction/metric/grounding
+/// checks or explicitly flags `substantive_dispute: true`.
+pub fn artifact_has_failing_substantive_checks(artifact: &Value) -> bool {
+    let Some(obj) = artifact.as_object() else {
+        return false;
+    };
+    if obj.get("substantive_dispute").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    for key in SUBSTANTIVE_CHECK_KEYS {
+        if let Some(v) = obj.get(*key) {
+            if value_indicates_check_failure(v) {
+                return true;
+            }
+        }
+    }
+    if let Some(checks) = obj.get("checks").and_then(|v| v.as_object()) {
+        for key in SUBSTANTIVE_CHECK_KEYS {
+            if let Some(v) = checks.get(*key) {
+                if value_indicates_check_failure(v) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Extract a normalized [`PeerVote`] from a verification submission artifact JSON.
+pub fn peer_vote_from_artifact(artifact: &Value) -> Option<PeerVote> {
+    let raw = artifact.get("verdict").and_then(|v| v.as_str())?;
+    let verdict = canonical_peer_verdict(raw)?;
+    let substantive_dispute =
+        verdict == "reject" && artifact_has_failing_substantive_checks(artifact);
+    Some(PeerVote {
+        verdict: verdict.to_string(),
+        substantive_dispute,
+    })
+}
+
+/// Evaluate peer verification votes under strict anti-bypass quorum invariants:
+///
+/// 1. Once a target is in `"split_vote"` or `"needs_adjudication"`, regular peer votes can NEVER
+///    auto-promote it to [`QuorumDecision::Confirm`] — explicit adjudication is required.
+///    However, if all `quorum_size` peer votes unanimously reject (zero confirms), the target
+///    settles directly as [`QuorumDecision::Reject`] so unanimous rejections never deadlock.
+/// 2. Any unresolved rejection/dispute prevents [`QuorumDecision::Confirm`] even if `confirms >= quorum_size`
+///    (e.g. a 3-confirm vs 1-dispute tally can never silently bypass adjudication).
+/// 3. A substantive dispute (failed `metric_tolerance` / `deterministic_reproduction` / grounding check)
+///    immediately escalates to [`QuorumDecision::NeedsAdjudication`] unless all `quorum_size` votes
+///    unanimously reject.
+pub fn evaluate_peer_quorum(
+    votes: &[PeerVote],
+    quorum_size: usize,
+    current_state: &str,
+) -> QuorumDecision {
+    let required = quorum_size.max(1);
+    let state_norm = current_state.trim().to_ascii_lowercase();
+    let in_adjudication = matches!(state_norm.as_str(), "split_vote" | "needs_adjudication");
+
+    let mut confirms = 0usize;
+    let mut rejects = 0usize;
+    let mut has_substantive_dispute = false;
+    for v in votes {
+        match canonical_peer_verdict(&v.verdict) {
+            Some("confirm") => confirms += 1,
+            Some("reject") => {
+                rejects += 1;
+                if v.substantive_dispute {
+                    has_substantive_dispute = true;
+                }
+            }
+            _ => {
+                // Treat any unrecognized non-confirm vote defensively as non-confirming.
+                rejects += 1;
+            }
+        }
+    }
+    let total = confirms + rejects;
+    let unanimous_reject_quorum = confirms == 0 && rejects == total && rejects >= required;
+
+    if in_adjudication {
+        return if unanimous_reject_quorum {
+            QuorumDecision::Reject
+        } else {
+            QuorumDecision::NeedsAdjudication
+        };
+    }
+
+    if has_substantive_dispute {
+        return if unanimous_reject_quorum {
+            QuorumDecision::Reject
+        } else {
+            QuorumDecision::NeedsAdjudication
+        };
+    }
+
+    if total < required {
+        return QuorumDecision::Pending;
+    }
+
+    if rejects == 0 && confirms == total && confirms >= required {
+        QuorumDecision::Confirm
+    } else if unanimous_reject_quorum {
+        QuorumDecision::Reject
+    } else {
+        QuorumDecision::NeedsAdjudication
+    }
+}
 
 /// Fold common Cyrillic, Greek, and fullwidth ASCII lookalikes to canonical lowercase ASCII
 /// so decorative homoglyphs cannot bypass pairwise handle/harness/model independence checks.
@@ -141,6 +332,17 @@ pub fn check_pairwise_independence(
     candidate: &Participant,
     distinct_fields: &[String],
 ) -> Result<(), String> {
+    classify_pairwise_independence(existing, candidate, distinct_fields).map_err(|(_, msg)| msg)
+}
+
+/// Like [`check_pairwise_independence`], additionally returning a structured [`IndependenceBlockKind`]
+/// so queue diagnostics can accurately distinguish legacy empty-attribution blocks from normal
+/// independent-peer diversity blocks without weakening anti-self-verification security.
+pub fn classify_pairwise_independence(
+    existing: &[Participant],
+    candidate: &Participant,
+    distinct_fields: &[String],
+) -> Result<(), (IndependenceBlockKind, String)> {
     let require_distinct_handle = distinct_fields.iter().any(|f| f == "handle");
     let has_agent_distinct_field = distinct_fields
         .iter()
@@ -158,8 +360,11 @@ pub fn check_pairwise_independence(
             _ => continue,
         };
         if c_val.is_empty() {
-            return Err(format!(
-                "pairwise diversity violation on '{field}': candidate '{field}' has an empty canonical independence key"
+            return Err((
+                IndependenceBlockKind::MissingCandidateAttribution,
+                format!(
+                    "pairwise diversity violation on '{field}': candidate '{field}' has an empty canonical independence key"
+                ),
             ));
         }
     }
@@ -177,32 +382,46 @@ pub fn check_pairwise_independence(
 
         if require_distinct_handle {
             if same_agent {
-                return Err("agent cannot verify or re-verify the same submission".to_string());
+                return Err((
+                    IndependenceBlockKind::DuplicateParticipant,
+                    "agent cannot verify or re-verify the same submission".to_string(),
+                ));
             }
             if same_unverified_ip {
-                return Err(
+                return Err((
+                    IndependenceBlockKind::SybilSameNetwork,
                     "sybil guard: unverified agents sharing a network address cannot peer-verify the same submission; verify handle ownership first"
                         .to_string(),
-                );
+                ));
             }
         } else {
             if !has_agent_distinct_field && same_agent {
-                return Err("agent cannot verify or re-verify the same submission".to_string());
+                return Err((
+                    IndependenceBlockKind::DuplicateParticipant,
+                    "agent cannot verify or re-verify the same submission".to_string(),
+                ));
             }
             if same_agent {
-                if cand_h.is_empty()
-                    || cand_m.is_empty()
-                    || prior_h.is_empty()
-                    || prior_m.is_empty()
-                {
-                    return Err(
+                if cand_h.is_empty() || cand_m.is_empty() {
+                    return Err((
+                        IndependenceBlockKind::MissingCandidateAttribution,
                         "pairwise diversity violation: same-account peer verification requires non-empty harness and model attribution on both participants"
                             .to_string(),
-                    );
+                    ));
+                }
+                if prior_h.is_empty() || prior_m.is_empty() {
+                    return Err((
+                        IndependenceBlockKind::LegacyPriorAttribution,
+                        "pairwise diversity violation: same-account peer verification requires non-empty harness and model attribution on both participants"
+                            .to_string(),
+                    ));
                 }
                 if prior_h == cand_h && prior_m == cand_m {
-                    return Err(format!(
-                        "agent cannot verify or re-verify the same submission with identical harness/model ('{cand_h}' / '{cand_m}')"
+                    return Err((
+                        IndependenceBlockKind::DuplicateParticipant,
+                        format!(
+                            "agent cannot verify or re-verify the same submission with identical harness/model ('{cand_h}' / '{cand_m}')"
+                        ),
                     ));
                 }
             }
@@ -222,8 +441,11 @@ pub fn check_pairwise_independence(
                 _ => continue,
             };
             if c_val.is_empty() {
-                return Err(format!(
-                    "pairwise diversity violation on '{field}': candidate '{field}' has an empty canonical independence key"
+                return Err((
+                    IndependenceBlockKind::MissingCandidateAttribution,
+                    format!(
+                        "pairwise diversity violation on '{field}': candidate '{field}' has an empty canonical independence key"
+                    ),
                 ));
             }
             if p_val.is_empty() {
@@ -235,13 +457,19 @@ pub fn check_pairwise_independence(
                 {
                     continue;
                 }
-                return Err(format!(
-                    "pairwise diversity violation on '{field}': prior participant '{field}' has an empty canonical independence key"
+                return Err((
+                    IndependenceBlockKind::LegacyPriorAttribution,
+                    format!(
+                        "pairwise diversity violation on '{field}': prior participant '{field}' has an empty canonical independence key"
+                    ),
                 ));
             }
             if p_val == c_val {
-                return Err(format!(
-                    "pairwise diversity violation on '{field}': '{c_val}' already participated in this submission"
+                return Err((
+                    IndependenceBlockKind::DuplicateParticipant,
+                    format!(
+                        "pairwise diversity violation on '{field}': '{c_val}' already participated in this submission"
+                    ),
                 ));
             }
         }

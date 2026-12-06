@@ -9,17 +9,24 @@ use crate::db::{
 };
 use crate::models::{
     canonical_handle_key, canonical_json_bytes, check_submission_policies_with_context,
-    effective_max_concurrent_per_agent, is_disconnect_release_reason, is_safe_fetch_url,
-    is_valid_sha256, is_valid_unit_id, iso_utc, make_pseudonym, normalize_harness,
-    normalize_instance_id, normalize_model, parse_iso, sanitize_terminal_text, sha256_hex, utc_now,
+    compute_escalated_cooldown_s, compute_unit_backoff_s, effective_max_concurrent_per_agent,
+    extract_public_source_hosts, is_disconnect_release_reason, is_safe_fetch_url, is_valid_sha256,
+    is_valid_unit_id, iso_utc, make_pseudonym, normalize_harness, normalize_instance_id,
+    normalize_model, parse_iso, sanitize_terminal_text, sha256_hex, utc_now,
     validate_agent_descriptor, validate_handle, AgentRecord, BeatRequest, ClaimRequest,
     DisconnectRequest, HubEvent, LiveAgentInstance, LiveSnapshot, ModelUsageSummary, Participant,
     ProjectManifest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput,
-    UsageReportRequest, VerifyHandleRequest, DIFFICULTIES, HOST_NETWORK_SKIP_REASONS,
-    HOST_NETWORK_TRANSIENT_REASONS, PERMANENT_SKIP_RELEASE_REASONS, POISON_PILL_RELEASE_REASONS,
-    RELEASE_REASONS, TERMINAL_UNIT_STATES, TRANSIENT_RELEASE_REASONS, UNIT_KINDS,
+    UsageReportRequest, VerifyHandleRequest, DIFFICULTIES, HOST_BACKOFF_FAILURE_REASONS,
+    HOST_NETWORK_SKIP_REASONS, HOST_NETWORK_TRANSIENT_REASONS, MAX_ESCALATED_TRANSIENT_COOLDOWN_S,
+    MAX_SOURCE_HOST_BACKOFF_S, MAX_UNIT_BACKOFF_S, PERMANENT_SKIP_RELEASE_REASONS,
+    POISON_PILL_RELEASE_REASONS, RELEASE_REASONS, SOURCE_HOST_BACKOFF_THRESHOLD,
+    SOURCE_HOST_DECAY_WINDOW_S, TERMINAL_UNIT_STATES, TRANSIENT_RELEASE_REASONS, UNIT_KINDS,
 };
-use crate::quorum::{norm_harness_key, norm_model_key};
+use crate::quorum::{
+    artifact_has_failing_substantive_checks, canonical_peer_verdict,
+    classify_pairwise_independence, evaluate_peer_quorum, norm_harness_key, norm_model_key,
+    peer_vote_from_artifact, IndependenceBlockKind, PeerVote, QuorumDecision,
+};
 use crate::sse::SseBroker;
 use crate::verifiers::{
     check_pairwise_diversity, is_safe_input_name, run_deterministic_verifier,
@@ -98,9 +105,18 @@ impl DeskError {
 }
 
 const PG_CSC_SCHEMA_ADVISORY_LOCK_KEY: i64 = 74_829_101;
-const CSC_SCHEMA_VERSION: i64 = 5;
+const CSC_SCHEMA_VERSION: i64 = 6;
 const MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT: i64 = 3;
 const MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT: i64 = 2;
+
+/// Live visibility window (seconds) for actively polling waiting instances (`status = 'waiting'`).
+/// Exceeds `claim --wait` max backoff (60s) so polling agents stay visible continuously, while
+/// silently crashed workers age out automatically within 90s.
+pub const WAITING_AGENT_WINDOW_SECONDS: i64 = 90;
+
+/// Minimum interval (seconds) between DB heartbeat writes for an already-`waiting` instance on
+/// repeated empty claim polls to prevent DB write-amplification.
+const CLAIM_POLL_HEARTBEAT_THROTTLE_SECONDS: i64 = 15;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -331,6 +347,17 @@ CREATE TABLE IF NOT EXISTS participant_unit_exclusions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_participant_exclusions_exp ON participant_unit_exclusions(expires_at);
+
+CREATE TABLE IF NOT EXISTS source_host_cooldowns (
+    agent_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    failure_count INTEGER NOT NULL DEFAULT 1,
+    last_failed_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (agent_id, host)
+);
+
+CREATE INDEX IF NOT EXISTS idx_source_host_cooldowns_exp ON source_host_cooldowns(expires_at);
 
 CREATE TABLE IF NOT EXISTS recovery_challenges (
     handle TEXT PRIMARY KEY,
@@ -974,6 +1001,13 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS idx_units_state_prio ON units(state, priority_score DESC, created_at ASC)",
             "CREATE INDEX IF NOT EXISTS idx_leases_instance ON leases(instance_id, status)",
             "CREATE INDEX IF NOT EXISTS idx_unit_exclusions_exp ON unit_exclusions(expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_agents_ip_revoked ON agents(ip_hash, revoked)",
+            "CREATE INDEX IF NOT EXISTS idx_agents_leaderboard ON agents(points DESC, verified_outcomes DESC, created_at ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_submissions_verdict_agent ON submissions(verdict, agent_id, harness, model)",
+            "CREATE INDEX IF NOT EXISTS idx_agent_instances_status_hb ON agent_instances(status, last_heartbeat_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_participant_cooldowns_agent_unit ON participant_cooldowns(agent_id, unit_id, expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_participant_exclusions_agent_unit ON participant_unit_exclusions(agent_id, unit_id, expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_source_host_cooldowns_exp ON source_host_cooldowns(expires_at)",
         ] {
             let _ = tx.execute(idx_sql, &[]).await;
         }
@@ -982,7 +1016,7 @@ impl Store {
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
             &[
                 DbValue::Int(CSC_SCHEMA_VERSION),
-                DbValue::from("crowdsourcecompute_v5_participant_scoped_cooldowns"),
+                DbValue::from("crowdsourcecompute_v6_host_backoff_and_perf_indexes"),
                 DbValue::from(now_s),
             ],
         )
@@ -1111,11 +1145,37 @@ impl Store {
             )
             .await
             .unwrap_or(0);
+        let host_decay_cutoff = iso_utc(now_dt - Duration::seconds(SOURCE_HOST_DECAY_WINDOW_S));
+        let pruned_host_cooldowns = tx
+            .execute(
+                "DELETE FROM source_host_cooldowns WHERE (expires_at != '' AND expires_at <= ? AND last_failed_at <= ?) OR (expires_at = '' AND last_failed_at <= ?)",
+                &[
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(host_decay_cutoff.as_str()),
+                    DbValue::from(host_decay_cutoff.as_str()),
+                ],
+            )
+            .await
+            .unwrap_or(0);
+        let waiting_cutoff = iso_utc(now_dt - Duration::seconds(WAITING_AGENT_WINDOW_SECONDS));
+        let retired_waiting = tx
+            .execute(
+                "UPDATE agent_instances SET status = 'offline' \
+                 WHERE status = 'waiting' AND current_lease_id IS NULL AND last_heartbeat_at <= ?",
+                &[DbValue::from(waiting_cutoff.as_str())],
+            )
+            .await
+            .unwrap_or(0);
+        if retired_waiting > 0 {
+            tx.mark_mutated();
+        }
         tx.commit().await.map_err(map_db_err)?;
         Ok(json!({
             "expired_leases": expired_leases,
             "pruned_cooldowns": pruned_cooldowns,
             "pruned_exclusions": pruned_exclusions,
+            "pruned_host_cooldowns": pruned_host_cooldowns,
+            "retired_waiting_instances": retired_waiting,
             "pruned_idempotency_keys": pruned_idem,
             "pruned_recovery_challenges": pruned_rec,
             "pruned_rate_limit_buckets": pruned_rl,
@@ -1521,6 +1581,140 @@ impl Store {
         Ok(target_iid)
     }
 
+    /// Lightweight, throttled heartbeat refresh for authenticated workers polling `claim` with no
+    /// eligible unit ready (HTTP 204 / empty claim). Keeps active `--wait` pollers visible in
+    /// `/v1/live` as `status = 'waiting'` without causing DB write amplification or clobbering
+    /// instances that currently hold an active lease (`status = 'working'`).
+    #[allow(clippy::too_many_arguments)]
+    async fn touch_agent_instance_waiting_tx(
+        tx: &mut DbTx<'_>,
+        instance_id: &str,
+        agent_id: &str,
+        handle: &str,
+        harness: &str,
+        model: &str,
+        now_dt: chrono::DateTime<chrono::Utc>,
+        now_s: &str,
+    ) -> Result<bool, DeskError> {
+        if instance_id.is_empty() {
+            return Ok(false);
+        }
+        let existing = tx
+            .query_opt(
+                "SELECT status, current_lease_id, last_heartbeat_at FROM agent_instances WHERE instance_id = ? AND agent_id = ?",
+                &[DbValue::from(instance_id), DbValue::from(agent_id)],
+            )
+            .await
+            .map_err(map_db_err)?;
+
+        if let Some(row) = existing {
+            let status = row.get_str("status");
+            let has_lease = row
+                .get_opt_str("current_lease_id")
+                .is_some_and(|s| !s.is_empty());
+            let recent_hb = parse_iso(&row.get_str("last_heartbeat_at")).is_some_and(|hb| {
+                (now_dt - hb).num_seconds() < CLAIM_POLL_HEARTBEAT_THROTTLE_SECONDS
+            });
+            if recent_hb && (has_lease || status == "waiting") {
+                return Ok(false);
+            }
+            if has_lease {
+                let _ = tx
+                    .execute(
+                        "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ?",
+                        &[
+                            DbValue::from(now_s),
+                            DbValue::from(instance_id),
+                            DbValue::from(agent_id),
+                        ],
+                    )
+                    .await;
+            } else {
+                let _ = tx
+                    .execute(
+                        "UPDATE agent_instances SET handle = ?, harness = ?, model = ?, status = 'waiting', last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ? AND current_lease_id IS NULL",
+                        &[
+                            DbValue::from(handle),
+                            DbValue::from(harness),
+                            DbValue::from(model),
+                            DbValue::from(now_s),
+                            DbValue::from(instance_id),
+                            DbValue::from(agent_id),
+                        ],
+                    )
+                    .await;
+                if status != "waiting" {
+                    Self::retire_superseded_idle_instances_tx(
+                        tx,
+                        agent_id,
+                        instance_id,
+                        harness,
+                        model,
+                    )
+                    .await;
+                }
+            }
+            let _ = tx
+                .execute(
+                    "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+                    &[DbValue::from(now_s), DbValue::from(agent_id)],
+                )
+                .await;
+            return Ok(true);
+        }
+
+        let mut target_iid = instance_id.to_string();
+        let affected = tx
+            .execute(
+                "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'waiting', ?, ?) \
+                 ON CONFLICT (instance_id) DO UPDATE SET handle = excluded.handle, harness = excluded.harness, model = excluded.model, \
+                 status = CASE WHEN agent_instances.current_lease_id IS NULL THEN 'waiting' ELSE agent_instances.status END, \
+                 last_heartbeat_at = excluded.last_heartbeat_at \
+                 WHERE agent_instances.agent_id = excluded.agent_id",
+                &[
+                    DbValue::from(target_iid.as_str()),
+                    DbValue::from(agent_id),
+                    DbValue::from(handle),
+                    DbValue::from(harness),
+                    DbValue::from(model),
+                    DbValue::from(now_s),
+                    DbValue::from(now_s),
+                ],
+            )
+            .await
+            .map_err(map_db_err)?;
+        if affected == 0 {
+            let hashed = sha256_hex(format!("{agent_id}:{instance_id}").as_bytes());
+            target_iid = format!("inst-{}", &hashed[..20]);
+            tx.execute(
+                "INSERT INTO agent_instances (instance_id, agent_id, handle, harness, model, current_lease_id, current_unit_id, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'waiting', ?, ?) \
+                 ON CONFLICT (instance_id) DO UPDATE SET handle = excluded.handle, harness = excluded.harness, model = excluded.model, \
+                 status = CASE WHEN agent_instances.current_lease_id IS NULL THEN 'waiting' ELSE agent_instances.status END, \
+                 last_heartbeat_at = excluded.last_heartbeat_at \
+                 WHERE agent_instances.agent_id = excluded.agent_id",
+                &[
+                    DbValue::from(target_iid.as_str()),
+                    DbValue::from(agent_id),
+                    DbValue::from(handle),
+                    DbValue::from(harness),
+                    DbValue::from(model),
+                    DbValue::from(now_s),
+                    DbValue::from(now_s),
+                ],
+            )
+            .await
+            .map_err(map_db_err)?;
+        }
+        Self::retire_superseded_idle_instances_tx(tx, agent_id, &target_iid, harness, model).await;
+        let _ = tx
+            .execute(
+                "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+                &[DbValue::from(now_s), DbValue::from(agent_id)],
+            )
+            .await;
+        Ok(true)
+    }
+
     async fn expire_stale_leases(tx: &mut DbTx<'_>) -> Result<usize, DeskError> {
         let now_dt = utc_now();
         let now_s = iso_utc(now_dt);
@@ -1570,11 +1764,35 @@ impl Store {
                 })
                 .unwrap_or((300, 15));
 
-            // Put the timed-out participant (or legacy account if unattributed) into a bounded
-            // cooldown so a crashing/stalling worker cannot re-claim in a tight loop while
+            let unit_select_sql = if tx.is_postgres() {
+                "SELECT retry_count, available_at, program, title FROM units WHERE unit_id = ? FOR UPDATE"
+            } else {
+                "SELECT retry_count, available_at, program, title FROM units WHERE unit_id = ?"
+            };
+            let unit_meta = tx
+                .query_opt(unit_select_sql, &[DbValue::from(uid.as_str())])
+                .await
+                .ok()
+                .flatten();
+            let next_retries = unit_meta
+                .as_ref()
+                .map(|r| r.get_i64("retry_count") + 1)
+                .unwrap_or(1);
+            let prev_available_at = unit_meta
+                .as_ref()
+                .map(|r| r.get_str("available_at"))
+                .unwrap_or_default();
+
+            // Put the timed-out participant (or legacy account if unattributed) into a progressively
+            // escalating cooldown so a crashing/stalling worker cannot re-claim in a tight loop while
             // sibling (harness, model) agents under the same handle stay unblocked.
-            if !aid.is_empty() && transient_cd_s > 0 {
-                let cd_exp = iso_utc(now_dt + Duration::seconds(transient_cd_s));
+            let escalated_cd_s = compute_escalated_cooldown_s(
+                transient_cd_s,
+                next_retries,
+                MAX_ESCALATED_TRANSIENT_COOLDOWN_S,
+            );
+            if !aid.is_empty() && escalated_cd_s > 0 {
+                let cd_exp = iso_utc(now_dt + Duration::seconds(escalated_cd_s));
                 let actor_key = participant_actor_key(&lease_harness, &lease_model);
                 if !actor_key.is_empty() {
                     let _ = tx
@@ -1601,21 +1819,6 @@ impl Store {
                         .await;
                 }
             }
-
-            let unit_select_sql = if tx.is_postgres() {
-                "SELECT retry_count, program, title FROM units WHERE unit_id = ? FOR UPDATE"
-            } else {
-                "SELECT retry_count, program, title FROM units WHERE unit_id = ?"
-            };
-            let unit_meta = tx
-                .query_opt(unit_select_sql, &[DbValue::from(uid.as_str())])
-                .await
-                .ok()
-                .flatten();
-            let next_retries = unit_meta
-                .as_ref()
-                .map(|r| r.get_i64("retry_count") + 1)
-                .unwrap_or(1);
 
             if next_retries >= max_retries {
                 let affected = tx
@@ -1659,11 +1862,22 @@ impl Store {
                         .await;
                 }
             } else {
-                let next_available_at = if next_retries >= 3 {
-                    let delay_s = (30i64 * (1i64 << (next_retries - 3).min(5))).min(900);
+                let computed_available_at = if next_retries >= 3 {
+                    let delay_s = compute_unit_backoff_s(
+                        transient_cd_s.clamp(60, 600),
+                        next_retries - 3,
+                        MAX_UNIT_BACKOFF_S,
+                    );
                     iso_utc(now_dt + Duration::seconds(delay_s))
                 } else {
                     String::new()
+                };
+                let next_available_at = if prev_available_at > computed_available_at
+                    && prev_available_at.as_str() > now_s.as_str()
+                {
+                    prev_available_at
+                } else {
+                    computed_available_at
                 };
                 tx.execute(
                     "UPDATE units SET state = 'open', retry_count = ?, available_at = ?, updated_at = ? \
@@ -1878,7 +2092,8 @@ impl Store {
         let mut out = Vec::new();
         if let Ok(Some(r)) = tx
             .query_opt(
-                "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0) AS verified, COALESCE(a.ip_hash, '') AS ip_hash FROM submissions s LEFT JOIN agents a ON s.agent_id = a.agent_id WHERE s.submission_id = ?",
+                "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0) AS verified, COALESCE(a.ip_hash, '') AS ip_hash \
+                 FROM submissions s LEFT JOIN agents a ON s.agent_id = a.agent_id WHERE s.submission_id = ?",
                 &[DbValue::from(target_sub_id)],
             )
             .await
@@ -1893,76 +2108,86 @@ impl Store {
             });
         }
 
-        let review_rows = tx
-            .query_all(
-                "SELECT unit_id FROM units WHERE target_submission_id = ?",
-                &[DbValue::from(target_sub_id)],
+        let (sub_sql, sub_params) = if let Some(ex) = exclude_unit_id {
+            (
+                "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0) AS verified, COALESCE(a.ip_hash, '') AS ip_hash \
+                 FROM units u \
+                 JOIN submissions s ON s.unit_id = u.unit_id \
+                 LEFT JOIN agents a ON s.agent_id = a.agent_id \
+                 WHERE u.target_submission_id = ? AND u.unit_id != ?",
+                vec![DbValue::from(target_sub_id), DbValue::from(ex)],
             )
-            .await
-            .unwrap_or_default();
-
-        for rr in review_rows {
-            let ruid = rr.get_str("unit_id");
-            if exclude_unit_id.is_some_and(|ex| ex == ruid) {
-                continue;
+        } else {
+            (
+                "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0) AS verified, COALESCE(a.ip_hash, '') AS ip_hash \
+                 FROM units u \
+                 JOIN submissions s ON s.unit_id = u.unit_id \
+                 LEFT JOIN agents a ON s.agent_id = a.agent_id \
+                 WHERE u.target_submission_id = ?",
+                vec![DbValue::from(target_sub_id)],
+            )
+        };
+        if let Ok(sub_rows) = tx.query_all(sub_sql, &sub_params).await {
+            for r in sub_rows {
+                out.push(Participant {
+                    agent_id: r.get_str("agent_id"),
+                    handle: r.get_str("handle"),
+                    harness: r.get_str("harness"),
+                    model: r.get_str("model"),
+                    verified: r.get_bool("verified"),
+                    ip_hash: r.get_str("ip_hash"),
+                });
             }
-            if let Ok(sub_rows) = tx
-                .query_all(
-                    "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0) AS verified, COALESCE(a.ip_hash, '') AS ip_hash FROM submissions s LEFT JOIN agents a ON s.agent_id = a.agent_id WHERE s.unit_id = ?",
-                    &[DbValue::from(ruid.as_str())],
+        }
+
+        if include_active_leases {
+            let (lease_sql, lease_params) = if let Some(ex) = exclude_unit_id {
+                (
+                    "SELECT a.agent_id, a.handle, l.harness AS lease_harness, l.model AS lease_model, \
+                     a.harness AS agent_harness, a.model AS agent_model, a.verified, a.ip_hash \
+                     FROM units u \
+                     JOIN leases l ON l.unit_id = u.unit_id AND l.status = 'active' \
+                     JOIN agents a ON l.agent_id = a.agent_id \
+                     WHERE u.target_submission_id = ? AND u.unit_id != ?",
+                    vec![DbValue::from(target_sub_id), DbValue::from(ex)],
                 )
-                .await
-            {
-                for r in sub_rows {
+            } else {
+                (
+                    "SELECT a.agent_id, a.handle, l.harness AS lease_harness, l.model AS lease_model, \
+                     a.harness AS agent_harness, a.model AS agent_model, a.verified, a.ip_hash \
+                     FROM units u \
+                     JOIN leases l ON l.unit_id = u.unit_id AND l.status = 'active' \
+                     JOIN agents a ON l.agent_id = a.agent_id \
+                     WHERE u.target_submission_id = ?",
+                    vec![DbValue::from(target_sub_id)],
+                )
+            };
+            if let Ok(lease_rows) = tx.query_all(lease_sql, &lease_params).await {
+                for r in lease_rows {
+                    let l_h = r.get_str("lease_harness");
+                    let l_m = r.get_str("lease_model");
+                    let a_h = r.get_str("agent_harness");
+                    let a_m = r.get_str("agent_model");
+                    let eff_h = if !l_h.is_empty() {
+                        l_h.clone()
+                    } else {
+                        a_h.clone()
+                    };
+                    let eff_m = if !l_m.is_empty() {
+                        l_m
+                    } else if l_h.is_empty() || norm_harness_key(&l_h) == norm_harness_key(&a_h) {
+                        a_m
+                    } else {
+                        String::new()
+                    };
                     out.push(Participant {
                         agent_id: r.get_str("agent_id"),
                         handle: r.get_str("handle"),
-                        harness: r.get_str("harness"),
-                        model: r.get_str("model"),
+                        harness: eff_h,
+                        model: eff_m,
                         verified: r.get_bool("verified"),
                         ip_hash: r.get_str("ip_hash"),
                     });
-                }
-            }
-            if include_active_leases {
-                if let Ok(lease_rows) = tx
-                    .query_all(
-                        "SELECT a.agent_id, a.handle, l.harness AS lease_harness, l.model AS lease_model, \
-                         a.harness AS agent_harness, a.model AS agent_model, a.verified, a.ip_hash \
-                         FROM leases l JOIN agents a ON l.agent_id = a.agent_id \
-                         WHERE l.unit_id = ? AND l.status = 'active'",
-                        &[DbValue::from(ruid.as_str())],
-                    )
-                    .await
-                {
-                    for r in lease_rows {
-                        let l_h = r.get_str("lease_harness");
-                        let l_m = r.get_str("lease_model");
-                        let a_h = r.get_str("agent_harness");
-                        let a_m = r.get_str("agent_model");
-                        let eff_h = if !l_h.is_empty() {
-                            l_h.clone()
-                        } else {
-                            a_h.clone()
-                        };
-                        let eff_m = if !l_m.is_empty() {
-                            l_m
-                        } else if l_h.is_empty()
-                            || norm_harness_key(&l_h) == norm_harness_key(&a_h)
-                        {
-                            a_m
-                        } else {
-                            String::new()
-                        };
-                        out.push(Participant {
-                            agent_id: r.get_str("agent_id"),
-                            handle: r.get_str("handle"),
-                            harness: eff_h,
-                            model: eff_m,
-                            verified: r.get_bool("verified"),
-                            ip_hash: r.get_str("ip_hash"),
-                        });
-                    }
                 }
             }
         }
@@ -3819,11 +4044,30 @@ impl Store {
         // Keyset-paginated scan so >64 ineligible verify/filtered units never starve eligible work.
         const CLAIM_BATCH_SIZE: i64 = 120;
         const MAX_CLAIM_SCAN_BATCHES: usize = 250;
+        let backed_off_hosts: HashSet<String> = if req.unit_id.is_none() {
+            tx.query_all(
+                "SELECT host FROM source_host_cooldowns WHERE agent_id = ? AND expires_at != '' AND expires_at > ?",
+                &[
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                ],
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.get_str("host"))
+            .collect()
+        } else {
+            HashSet::new()
+        };
         let mut cursor: Option<(i64, i64, String, String)> = None;
         let mut picked: Option<(UnitRow, ProjectManifest)> = None;
         let mut diag_concurrency_capped: i64 = 0;
         let mut diag_capability_mismatch: i64 = 0;
+        let mut diag_source_host_backoff: i64 = 0;
         let mut diag_diversity_blocked: i64 = 0;
+        let mut diag_legacy_attribution_blocked: i64 = 0;
+        let mut diag_independent_peer_blocked: i64 = 0;
         let mut diag_missing_attribution: i64 = 0;
         let mut diag_diversity_fields: BTreeSet<String> = BTreeSet::new();
 
@@ -3963,6 +4207,15 @@ impl Store {
                     }
                 }
 
+                if !backed_off_hosts.is_empty()
+                    && extract_public_source_hosts(&u.inputs_json)
+                        .iter()
+                        .any(|h| backed_off_hosts.contains(h))
+                {
+                    diag_source_host_backoff += 1;
+                    continue;
+                }
+
                 if matches!(u.kind.as_str(), "verify" | "adjudicate") {
                     if let Some(ref target_sub) = u.target_submission_id {
                         tx.pg_advisory_xact_lock("target_sub", target_sub)
@@ -3971,16 +4224,26 @@ impl Store {
                         let participants =
                             Self::get_submission_participants(&mut tx, target_sub, None, true)
                                 .await;
-                        if check_pairwise_diversity(
+                        if let Err((block_kind, _)) = classify_pairwise_independence(
                             &participants,
                             &candidate_part,
                             &proj.verification.distinct_fields,
-                        )
-                        .is_err()
-                        {
-                            diag_diversity_blocked += 1;
-                            for f in &proj.verification.distinct_fields {
-                                diag_diversity_fields.insert(f.clone());
+                        ) {
+                            match block_kind {
+                                IndependenceBlockKind::MissingCandidateAttribution => {
+                                    diag_missing_attribution += 1;
+                                }
+                                IndependenceBlockKind::LegacyPriorAttribution => {
+                                    diag_diversity_blocked += 1;
+                                    diag_legacy_attribution_blocked += 1;
+                                }
+                                _ => {
+                                    diag_diversity_blocked += 1;
+                                    diag_independent_peer_blocked += 1;
+                                    for f in &proj.verification.distinct_fields {
+                                        diag_diversity_fields.insert(f.clone());
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -4127,10 +4390,24 @@ impl Store {
                 .flatten()
                 .map(|r| r.get_i64("c"))
                 .unwrap_or(0);
+            let active_cooldown_total = in_cooldown + delayed_backoff + diag_source_host_backoff;
             let hint = if total_open_units == 0 {
                 "No open units currently queued on this Hub; waiting for new work.".to_string()
+            } else if diag_legacy_attribution_blocked > 0
+                && diag_legacy_attribution_blocked
+                    >= diag_independent_peer_blocked + active_cooldown_total + excluded_for_agent
+            {
+                if diag_independent_peer_blocked > 0 {
+                    format!(
+                        "{diag_legacy_attribution_blocked} open unit(s) have legacy empty author/prior attribution (require a different contributor handle) and {diag_independent_peer_blocked} require an independent peer."
+                    )
+                } else {
+                    format!(
+                        "{diag_legacy_attribution_blocked} open unit(s) have legacy empty author/prior harness/model attribution and require a different contributor handle (anti-self-verification fails closed for same-handle sibling agents)."
+                    )
+                }
             } else if diag_diversity_blocked > 0
-                && diag_diversity_blocked >= in_cooldown + excluded_for_agent
+                && diag_diversity_blocked >= active_cooldown_total + excluded_for_agent
             {
                 let ordered_fields: Vec<&str> = ["handle", "harness", "model"]
                     .into_iter()
@@ -4141,14 +4418,25 @@ impl Store {
                 } else {
                     ordered_fields.join("/")
                 };
-                format!(
-                    "{diag_diversity_blocked} open unit(s) require an independent {fields_label} peer (waiting for new units or peer submissions)."
-                )
-            } else if in_cooldown > 0 || delayed_backoff > 0 {
-                format!(
-                    "{} open unit(s) are in brief transient cooldown/backoff and will unlock automatically.",
-                    in_cooldown + delayed_backoff
-                )
+                if diag_legacy_attribution_blocked > 0 {
+                    format!(
+                        "{diag_independent_peer_blocked} open unit(s) require an independent {fields_label} peer and {diag_legacy_attribution_blocked} legacy unattributed unit(s) require a different contributor handle."
+                    )
+                } else {
+                    format!(
+                        "{diag_diversity_blocked} open unit(s) require an independent {fields_label} peer (waiting for new units or peer submissions)."
+                    )
+                }
+            } else if active_cooldown_total > 0 {
+                if diag_source_host_backoff > 0 {
+                    format!(
+                        "{active_cooldown_total} open unit(s) are in cooldown/backoff ({in_cooldown} per-unit cooldown, {delayed_backoff} retry backoff, {diag_source_host_backoff} source-host backoff) and will unlock automatically."
+                    )
+                } else {
+                    format!(
+                        "{active_cooldown_total} open unit(s) are in escalating transient cooldown/backoff and will unlock automatically."
+                    )
+                }
             } else if excluded_for_agent > 0 {
                 format!(
                     "{excluded_for_agent} open unit(s) were previously skipped by this agent (TTL-bounded); waiting for fresh units."
@@ -4162,7 +4450,34 @@ impl Store {
                     "{total_open_units} open unit(s) exist on Hub, none currently eligible for this claim filter."
                 )
             };
-            tx.set_bump_generation(false);
+            // Keep actively polling waiting workers visible on `/v1/live` without causing DB
+            // write-amplification (throttled to at most once per 15s while already waiting).
+            let poll_iid = if let Some(iid) = explicit_inst {
+                iid
+            } else {
+                Self::resolve_scoped_instance_id(
+                    &mut tx,
+                    &agent.agent_id,
+                    None,
+                    &eff_harness,
+                    &eff_model,
+                )
+                .await?
+            };
+            let touched_waiting = Self::touch_agent_instance_waiting_tx(
+                &mut tx,
+                &poll_iid,
+                &agent.agent_id,
+                &agent.handle,
+                &eff_harness,
+                &eff_model,
+                now_dt,
+                &now_s,
+            )
+            .await?;
+            if !touched_waiting {
+                tx.set_bump_generation(false);
+            }
             tx.commit().await.map_err(map_db_err)?;
             return Ok(json!({
                 "lease": Value::Null,
@@ -4174,9 +4489,12 @@ impl Store {
                     "total_open_units": total_open_units,
                     "eligible_open_units": 0,
                     "in_cooldown_for_agent": in_cooldown,
+                    "source_host_backoff": diag_source_host_backoff,
                     "excluded_for_agent": excluded_for_agent,
                     "delayed_backoff": delayed_backoff,
                     "diversity_blocked": diag_diversity_blocked,
+                    "legacy_attribution_blocked": diag_legacy_attribution_blocked,
+                    "independent_peer_blocked": diag_independent_peer_blocked,
                     "concurrency_capped": diag_concurrency_capped,
                     "capability_mismatch": diag_capability_mismatch,
                     "hint": hint,
@@ -4680,6 +4998,11 @@ impl Store {
 
         let permanent_skip = PERMANENT_SKIP_RELEASE_REASONS.contains(&req.reason.as_str());
         let poison_reason = POISON_PILL_RELEASE_REASONS.contains(&req.reason.as_str());
+        let counts_as_failure = permanent_skip
+            || matches!(
+                req.reason.as_str(),
+                "source_unavailable" | "source_unreachable"
+            );
         let legacy_excl_cutoff = iso_utc(now_dt - Duration::hours(24));
         let eff_lease_harness = if !lease.harness.is_empty() {
             lease.harness.as_str()
@@ -4698,7 +5021,34 @@ impl Store {
         let lease_actor_key = participant_actor_key(eff_lease_harness, eff_lease_model);
         let host_network_skip = HOST_NETWORK_SKIP_REASONS.contains(&req.reason.as_str());
         let host_network_transient = HOST_NETWORK_TRANSIENT_REASONS.contains(&req.reason.as_str());
-        if permanent_skip {
+        let is_exhausted_search =
+            req.reason == "exhausted" && unit.as_ref().map(|u| u.kind == "search").unwrap_or(false);
+
+        let (prev_retries, prev_available_at) = if is_exhausted_search {
+            (0i64, String::new())
+        } else {
+            let prev_retries_sql = if tx.is_postgres() {
+                "SELECT retry_count, available_at FROM units WHERE unit_id = ? FOR UPDATE"
+            } else {
+                "SELECT retry_count, available_at FROM units WHERE unit_id = ?"
+            };
+            tx.query_opt(prev_retries_sql, &[DbValue::from(lease.unit_id.as_str())])
+                .await
+                .ok()
+                .flatten()
+                .map(|r| (r.get_i64("retry_count"), r.get_str("available_at")))
+                .unwrap_or((0, String::new()))
+        };
+        let next_retries = if !is_exhausted_search && counts_as_failure {
+            prev_retries + 1
+        } else {
+            prev_retries
+        };
+
+        let mut applied_available_at = String::new();
+        let mut host_backoff_hosts: Vec<String> = Vec::new();
+
+        let applied_cooldown_s = if permanent_skip {
             let excl_ttl_s = proj.lease_defaults.exclusion_ttl_s.max(60);
             let excl_exp = iso_utc(now_dt + Duration::seconds(excl_ttl_s));
             if !lease_actor_key.is_empty() && !host_network_skip {
@@ -4729,8 +5079,9 @@ impl Store {
                     )
                     .await;
             }
+            excl_ttl_s
         } else {
-            let cd_s = if is_disconnect {
+            let base_cd_s = if is_disconnect {
                 0
             } else if TRANSIENT_RELEASE_REASONS.contains(&req.reason.as_str()) {
                 proj.lease_defaults.transient_cooldown_s.max(0)
@@ -4738,6 +5089,17 @@ impl Store {
                 proj.lease_defaults.release_cooldown_s
             } else {
                 proj.lease_defaults.transient_cooldown_s.max(0)
+            };
+            let cd_s = if base_cd_s <= 0 {
+                0
+            } else if counts_as_failure {
+                compute_escalated_cooldown_s(
+                    base_cd_s,
+                    next_retries,
+                    MAX_ESCALATED_TRANSIENT_COOLDOWN_S,
+                )
+            } else {
+                base_cd_s
             };
             if cd_s > 0 {
                 let cd_exp = iso_utc(now_dt + Duration::seconds(cd_s));
@@ -4766,11 +5128,69 @@ impl Store {
                         .await;
                 }
             }
+            cd_s
+        };
+
+        // Source-host backoff: after repeated host-level failures (`source_unavailable`,
+        // `source_unreachable`, `source_http_forbidden`) on the same public source hostname for
+        // this account, pause claiming sibling units from that dead/WAF-blocked host.
+        if HOST_BACKOFF_FAILURE_REASONS.contains(&req.reason.as_str()) {
+            if let Some(ref u) = unit {
+                let host_window_cutoff =
+                    iso_utc(now_dt - Duration::seconds(SOURCE_HOST_DECAY_WINDOW_S));
+                let host_base_s = proj.lease_defaults.transient_cooldown_s.clamp(60, 600);
+                for host in extract_public_source_hosts(&u.inputs_json) {
+                    let prev_fails = tx
+                        .query_opt(
+                            "SELECT failure_count, last_failed_at FROM source_host_cooldowns WHERE agent_id = ? AND host = ?",
+                            &[
+                                DbValue::from(agent.agent_id.as_str()),
+                                DbValue::from(host.as_str()),
+                            ],
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| {
+                            if r.get_str("last_failed_at").as_str() >= host_window_cutoff.as_str() {
+                                r.get_i64("failure_count")
+                            } else {
+                                0
+                            }
+                        })
+                        .unwrap_or(0);
+                    let new_fails = prev_fails + 1;
+                    let host_exp = if new_fails >= SOURCE_HOST_BACKOFF_THRESHOLD {
+                        let host_cd_s = compute_escalated_cooldown_s(
+                            host_base_s,
+                            new_fails - SOURCE_HOST_BACKOFF_THRESHOLD + 1,
+                            MAX_SOURCE_HOST_BACKOFF_S,
+                        );
+                        host_backoff_hosts.push(host.clone());
+                        iso_utc(now_dt + Duration::seconds(host_cd_s))
+                    } else {
+                        String::new()
+                    };
+                    let _ = tx
+                        .execute(
+                            "INSERT INTO source_host_cooldowns (agent_id, host, failure_count, last_failed_at, expires_at) VALUES (?, ?, ?, ?, ?) \
+                             ON CONFLICT (agent_id, host) DO UPDATE SET failure_count = excluded.failure_count, last_failed_at = excluded.last_failed_at, expires_at = excluded.expires_at",
+                            &[
+                                DbValue::from(agent.agent_id.as_str()),
+                                DbValue::from(host.as_str()),
+                                DbValue::Int(new_fails),
+                                DbValue::from(now_s.as_str()),
+                                DbValue::from(host_exp),
+                            ],
+                        )
+                        .await;
+                }
+            }
         }
 
         let mut points_awarded = 0i64;
         let mut quarantined_unit = false;
-        if req.reason == "exhausted" && unit.as_ref().map(|u| u.kind == "search").unwrap_or(false) {
+        if is_exhausted_search {
             let prog_sha = req
                 .program_sha256
                 .as_deref()
@@ -4828,29 +5248,6 @@ impl Store {
             }
             Self::unlock_ready_units(&mut tx, &lease.project_slug).await?;
         } else {
-            let prev_retries_sql = if tx.is_postgres() {
-                "SELECT retry_count FROM units WHERE unit_id = ? FOR UPDATE"
-            } else {
-                "SELECT retry_count FROM units WHERE unit_id = ?"
-            };
-            let prev_retries = tx
-                .query_opt(prev_retries_sql, &[DbValue::from(lease.unit_id.as_str())])
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get_i64("retry_count"))
-                .unwrap_or(0);
-            let counts_as_failure = permanent_skip
-                || matches!(
-                    req.reason.as_str(),
-                    "source_unavailable" | "source_unreachable"
-                );
-            let next_retries = if counts_as_failure {
-                prev_retries + 1
-            } else {
-                prev_retries
-            };
-
             // Poison-pill auto-quarantine: count ONLY active non-expired exclusions across
             // distinct human contributor accounts (`agent_id`) so one user running multiple
             // sibling models cannot solo-quarantine valid units, and stale exclusions never count.
@@ -4963,13 +5360,36 @@ impl Store {
             } else {
                 let backoff_threshold =
                     (proj.lease_defaults.poison_pill_distinct_agents as i64).max(3) + 1;
-                let next_available_at = if counts_as_failure && next_retries >= backoff_threshold {
-                    let delay_s =
-                        (30i64 * (1i64 << (next_retries - backoff_threshold).min(5))).min(900);
-                    iso_utc(now_dt + Duration::seconds(delay_s))
+                let base_unit_delay = proj.lease_defaults.transient_cooldown_s.clamp(60, 600);
+                let computed_available_at = if counts_as_failure {
+                    if host_network_transient && next_retries >= 2 {
+                        let delay_s = compute_unit_backoff_s(
+                            base_unit_delay,
+                            next_retries - 2,
+                            MAX_UNIT_BACKOFF_S,
+                        );
+                        iso_utc(now_dt + Duration::seconds(delay_s))
+                    } else if next_retries >= backoff_threshold {
+                        let delay_s = compute_unit_backoff_s(
+                            base_unit_delay,
+                            next_retries - backoff_threshold,
+                            MAX_UNIT_BACKOFF_S,
+                        );
+                        iso_utc(now_dt + Duration::seconds(delay_s))
+                    } else {
+                        String::new()
+                    }
                 } else {
                     String::new()
                 };
+                let next_available_at = if prev_available_at > computed_available_at
+                    && prev_available_at.as_str() > now_s.as_str()
+                {
+                    prev_available_at
+                } else {
+                    computed_available_at
+                };
+                applied_available_at = next_available_at.clone();
                 tx.execute(
                     "UPDATE units SET state = 'open', retry_count = ?, available_at = ?, updated_at = ? \
                      WHERE unit_id = ? AND state = 'leased' \
@@ -5018,7 +5438,16 @@ impl Store {
             &lease.project_slug,
             &lease.unit_id,
             &agent.handle,
-            json!({ "lease_id": lease_id, "reason": req.reason, "notes": notes, "quarantined": quarantined_unit }),
+            json!({
+                "lease_id": lease_id,
+                "reason": req.reason,
+                "notes": notes,
+                "quarantined": quarantined_unit,
+                "retry_count": next_retries,
+                "cooldown_s": applied_cooldown_s,
+                "available_at": if applied_available_at.is_empty() { Value::Null } else { json!(applied_available_at) },
+                "host_backoff_hosts": host_backoff_hosts,
+            }),
         )
         .await;
         tx.commit().await.map_err(map_db_err)?;
@@ -5029,6 +5458,10 @@ impl Store {
             "status": "released",
             "reason": req.reason,
             "quarantined": quarantined_unit,
+            "retry_count": next_retries,
+            "cooldown_s": applied_cooldown_s,
+            "available_at": if applied_available_at.is_empty() { Value::Null } else { json!(applied_available_at) },
+            "host_backoff_hosts": host_backoff_hosts,
             "points_awarded": points_awarded,
         }))
     }
@@ -5483,16 +5916,23 @@ impl Store {
                     "Verification unit has no target submission",
                 )
             })?;
-            let vote = body
+            let raw_vote = body
                 .artifact
                 .get("verdict")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if !matches!(vote, "confirm" | "reject") {
+            let Some(canon_vote) = canonical_peer_verdict(raw_vote) else {
                 return Err(DeskError::new(
                     422,
                     "invalid_verification_verdict",
-                    "artifact.verdict must be 'confirm' or 'reject'",
+                    "artifact.verdict must be 'confirm', 'reject', or 'dispute'",
+                ));
+            };
+            if canon_vote == "confirm" && artifact_has_failing_substantive_checks(&body.artifact) {
+                return Err(DeskError::new(
+                    422,
+                    "contradictory_verification_verdict",
+                    "Cannot submit verdict 'confirm' when verification artifact reports failing metric, reproduction, or grounding checks; use 'reject' or 'dispute'.",
                 ));
             }
             let participants =
@@ -5752,6 +6192,8 @@ impl Store {
                     &prep.proj,
                     &unit,
                     &prep.agent,
+                    &prep.harness,
+                    &prep.model,
                     &prep.body.artifact,
                     effective_lease_id.as_deref(),
                     &now_s,
@@ -5969,6 +6411,20 @@ impl Store {
         let forecast_pts =
             Self::maybe_record_forecast(&mut tx, &prep.agent, &prep.proj, prep.body.forecast).await;
         let total_pts = points_awarded + forecast_pts;
+
+        if matches!(verdict.as_str(), "accepted" | "in_review") {
+            for host in extract_public_source_hosts(&unit.inputs_json) {
+                let _ = tx
+                    .execute(
+                        "DELETE FROM source_host_cooldowns WHERE agent_id = ? AND host = ?",
+                        &[
+                            DbValue::from(prep.agent.agent_id.as_str()),
+                            DbValue::from(host.as_str()),
+                        ],
+                    )
+                    .await;
+            }
+        }
 
         tx.execute(
             "INSERT INTO submissions (submission_id, unit_id, project_slug, lease_id, agent_id, handle, harness, model, instance_id, outcome, transport, artifact_json, artifact_sha256, verdict, notes, points_awarded, usage_json, forecast, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -6727,14 +7183,22 @@ impl Store {
         proj: &ProjectManifest,
         verify_unit: &UnitRow,
         reviewer: &AgentRecord,
+        reviewer_harness: &str,
+        reviewer_model: &str,
         artifact: &Value,
         lease_id: Option<&str>,
         now_s: &str,
     ) -> Result<(String, String, i64, Vec<String>), DeskError> {
-        let vote = artifact
+        let raw_vote = artifact
             .get("verdict")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let vote = canonical_peer_verdict(raw_vote).unwrap_or(raw_vote);
+        let current_peer_vote = peer_vote_from_artifact(artifact).unwrap_or(PeerVote {
+            verdict: vote.to_string(),
+            substantive_dispute: vote != "confirm"
+                && artifact_has_failing_substantive_checks(artifact),
+        });
         let target_sub_id = verify_unit.target_submission_id.as_deref().unwrap_or("");
         let verify_pts = proj.scoring.verify_points;
         let mut spawned = Vec::new();
@@ -6858,6 +7322,7 @@ impl Store {
                     &target_artifact,
                     &author,
                     vote == "confirm",
+                    true,
                     now_s,
                     &mut spawned,
                     &format!("Adjudicated ({vote})"),
@@ -6866,131 +7331,224 @@ impl Store {
             return Ok(("accepted".into(), notes, verify_pts, spawned));
         }
 
+        let has_existing_adjudication = target_unit.state == "split_vote"
+            || tx
+                .query_opt(
+                    "SELECT 1 AS x FROM units WHERE target_submission_id = ? AND kind = 'adjudicate' LIMIT 1",
+                    &[DbValue::from(target_sub_id)],
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+
         let vote_rows = tx
             .query_all(
-                "SELECT s.artifact_json FROM submissions s JOIN units u ON s.unit_id = u.unit_id WHERE u.target_submission_id = ? AND u.kind = 'verify'",
+                "SELECT s.handle, s.harness, s.model, s.artifact_json FROM submissions s JOIN units u ON s.unit_id = u.unit_id WHERE u.target_submission_id = ? AND u.kind = 'verify'",
                 &[DbValue::from(target_sub_id)],
             )
             .await
             .map_err(map_db_err)?;
-        let mut votes = Vec::new();
+        let mut peer_votes: Vec<PeerVote> = Vec::with_capacity(vote_rows.len() + 1);
+        let mut dispute_records: Vec<Value> = Vec::new();
         for vr in vote_rows {
             if let Ok(v) = serde_json::from_str::<Value>(&vr.get_str("artifact_json")) {
-                if let Some(vd) = v.get("verdict").and_then(|x| x.as_str()) {
-                    votes.push(vd.to_string());
+                if let Some(pv) = peer_vote_from_artifact(&v) {
+                    if pv.verdict != "confirm" {
+                        dispute_records.push(json!({
+                            "handle": vr.get_str("handle"),
+                            "harness": vr.get_str("harness"),
+                            "model": vr.get_str("model"),
+                            "verdict": pv.verdict,
+                            "substantive_dispute": pv.substantive_dispute,
+                            "notes": v.get("notes").cloned().unwrap_or(Value::Null),
+                            "checks": v.get("checks").cloned().unwrap_or(Value::Null),
+                        }));
+                    }
+                    peer_votes.push(pv);
                 }
             }
         }
-        votes.push(vote.to_string());
+        if current_peer_vote.verdict != "confirm" {
+            dispute_records.push(json!({
+                "handle": reviewer.handle,
+                "harness": reviewer_harness,
+                "model": reviewer_model,
+                "verdict": current_peer_vote.verdict,
+                "substantive_dispute": current_peer_vote.substantive_dispute,
+                "notes": artifact.get("notes").cloned().unwrap_or(Value::Null),
+                "checks": artifact.get("checks").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        peer_votes.push(current_peer_vote);
 
         let quorum_size = proj.verification.quorum_size.max(1);
-        if votes.len() < quorum_size {
-            return Ok((
-                "accepted".into(),
-                format!(
-                    "Peer vote '{vote}' recorded ({}/{quorum_size} complete)",
-                    votes.len()
-                ),
-                verify_pts,
-                spawned,
-            ));
-        }
-
-        let total_votes = votes.len();
-        let confirms = votes.iter().filter(|v| v.as_str() == "confirm").count();
-        let rejects = votes.iter().filter(|v| v.as_str() == "reject").count();
-
-        let notes = if confirms == total_votes {
-            self.finalize_quorum_target(
-                tx,
-                proj,
-                &target_unit,
-                target_sub_id,
-                t_lease_id.as_deref(),
-                &t_outcome,
-                &target_artifact,
-                &author,
-                true,
-                now_s,
-                &mut spawned,
-                &format!("Unanimous peer quorum ({confirms}/{total_votes})"),
-            )
-            .await?
-        } else if rejects == total_votes {
-            self.finalize_quorum_target(
-                tx,
-                proj,
-                &target_unit,
-                target_sub_id,
-                t_lease_id.as_deref(),
-                &t_outcome,
-                &target_artifact,
-                &author,
-                false,
-                now_s,
-                &mut spawned,
-                &format!("Unanimous peer rejection ({rejects}/{total_votes})"),
-            )
-            .await?
+        let total_votes = peer_votes.len();
+        let confirms = peer_votes.iter().filter(|v| v.verdict == "confirm").count();
+        let rejects = peer_votes.iter().filter(|v| v.verdict != "confirm").count();
+        let substantive_disputes = peer_votes.iter().filter(|v| v.substantive_dispute).count();
+        let effective_state = if has_existing_adjudication {
+            "split_vote"
         } else {
-            let suffix = &target_sub_id[target_sub_id.len().saturating_sub(4)..];
-            let adj_uid = format!("adjudicate-{}-{suffix}", target_unit.unit_id);
-            let adj_prio = compute_priority_for(proj, "adjudicate", &target_unit.difficulty, 0);
-            let split_updated = tx
-                .execute(
-                    "UPDATE units SET state = 'split_vote', updated_at = ? WHERE unit_id = ? AND state = 'in_review'",
-                    &[
-                        DbValue::from(now_s),
-                        DbValue::from(target_unit.unit_id.as_str()),
-                    ],
+            target_unit.state.as_str()
+        };
+
+        let notes = match evaluate_peer_quorum(&peer_votes, quorum_size, effective_state) {
+            QuorumDecision::Pending => {
+                return Ok((
+                    "accepted".into(),
+                    format!("Peer vote '{vote}' recorded ({total_votes}/{quorum_size} complete)"),
+                    verify_pts,
+                    spawned,
+                ));
+            }
+            QuorumDecision::Confirm => {
+                self.finalize_quorum_target(
+                    tx,
+                    proj,
+                    &target_unit,
+                    target_sub_id,
+                    t_lease_id.as_deref(),
+                    &t_outcome,
+                    &target_artifact,
+                    &author,
+                    true,
+                    false,
+                    now_s,
+                    &mut spawned,
+                    &format!("Unanimous peer quorum ({confirms}/{total_votes})"),
                 )
-                .await
-                .map_err(map_db_err)?;
-            if split_updated == 1 {
+                .await?
+            }
+            QuorumDecision::Reject => {
+                self.finalize_quorum_target(
+                    tx,
+                    proj,
+                    &target_unit,
+                    target_sub_id,
+                    t_lease_id.as_deref(),
+                    &t_outcome,
+                    &target_artifact,
+                    &author,
+                    false,
+                    false,
+                    now_s,
+                    &mut spawned,
+                    &format!("Unanimous peer rejection ({rejects}/{total_votes})"),
+                )
+                .await?
+            }
+            QuorumDecision::NeedsAdjudication => {
+                let suffix = &target_sub_id[target_sub_id.len().saturating_sub(4)..];
+                let adj_uid = format!("adjudicate-{}-{suffix}", target_unit.unit_id);
+                let adj_prio = compute_priority_for(proj, "adjudicate", &target_unit.difficulty, 0);
+                let split_updated = if has_existing_adjudication {
+                    0
+                } else {
+                    tx.execute(
+                        "UPDATE units SET state = 'split_vote', updated_at = ? WHERE unit_id = ? AND state = 'in_review'",
+                        &[
+                            DbValue::from(now_s),
+                            DbValue::from(target_unit.unit_id.as_str()),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?
+                };
                 let adj_payload = json!({
                     "target_unit_id": target_unit.unit_id,
                     "target_submission_id": target_sub_id,
                     "confirms": confirms,
                     "rejects": rejects,
+                    "substantive_disputes": substantive_disputes,
+                    "disputes": dispute_records,
                     "target_artifact": target_artifact,
                 });
-                tx.execute(
-                    "INSERT OR IGNORE INTO units (unit_id, project_slug, kind, difficulty, stage, program, title, instructions, estimated_tokens, depends_on_json, inputs_json, constraints_json, payload_json, state, target_submission_id, unlocks_count, priority_score, created_at, updated_at) VALUES (?, ?, 'adjudicate', ?, ?, ?, ?, ?, ?, '[]', ?, '{}', ?, 'open', ?, 0, ?, ?, ?)",
-                    &[
-                        DbValue::from(adj_uid.as_str()),
-                        DbValue::from(target_unit.project_slug.as_str()),
-                        DbValue::from(target_unit.difficulty.as_str()),
-                        DbValue::from(target_unit.stage.as_deref()),
-                        DbValue::from(target_unit.program.as_str()),
-                        DbValue::from(format!("Adjudicate split vote ({confirms} confirm / {rejects} reject): {}", target_unit.title.chars().take(100).collect::<String>())),
-                        DbValue::from("Peer verifiers split on this submission. Independently re-verify against pinned sources and cast the deciding confirm/reject vote."),
-                        DbValue::Int(target_unit.estimated_tokens.min(120_000)),
-                        DbValue::from(target_unit.inputs_json.as_str()),
-                        DbValue::from(dumps_json(&adj_payload)),
-                        DbValue::from(target_sub_id),
-                        DbValue::Int(adj_prio),
-                        DbValue::from(now_s),
-                        DbValue::from(now_s),
-                    ],
-                )
-                .await
-                .map_err(map_db_err)?;
-                self.emit_event(
-                    tx,
-                    "unit_spawned",
-                    &format!(
-                        "Split vote on {} ({confirms}/{rejects}); spawned adjudicator unit {adj_uid}",
+                let adj_title = format!(
+                    "Adjudicate {} ({confirms} confirm / {rejects} reject): {}",
+                    if substantive_disputes > 0 {
+                        "substantive dispute"
+                    } else {
+                        "split vote"
+                    },
+                    target_unit.title.chars().take(100).collect::<String>()
+                );
+                if split_updated == 1 {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO units (unit_id, project_slug, kind, difficulty, stage, program, title, instructions, estimated_tokens, depends_on_json, inputs_json, constraints_json, payload_json, state, target_submission_id, unlocks_count, priority_score, created_at, updated_at) VALUES (?, ?, 'adjudicate', ?, ?, ?, ?, ?, ?, '[]', ?, '{}', ?, 'open', ?, 0, ?, ?, ?)",
+                        &[
+                            DbValue::from(adj_uid.as_str()),
+                            DbValue::from(target_unit.project_slug.as_str()),
+                            DbValue::from(target_unit.difficulty.as_str()),
+                            DbValue::from(target_unit.stage.as_deref()),
+                            DbValue::from(target_unit.program.as_str()),
+                            DbValue::from(adj_title),
+                            DbValue::from("Peer verifiers raised a dispute or split vote on this submission. Independently re-verify against pinned sources and cast the deciding confirm/reject vote."),
+                            DbValue::Int(target_unit.estimated_tokens.min(120_000)),
+                            DbValue::from(target_unit.inputs_json.as_str()),
+                            DbValue::from(dumps_json(&adj_payload)),
+                            DbValue::from(target_sub_id),
+                            DbValue::Int(adj_prio),
+                            DbValue::from(now_s),
+                            DbValue::from(now_s),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
+                    self.emit_event(
+                        tx,
+                        "unit_spawned",
+                        &format!(
+                            "{} on {} ({confirms}/{rejects}); spawned adjudicator unit {adj_uid}",
+                            if substantive_disputes > 0 {
+                                "Substantive dispute"
+                            } else {
+                                "Split vote"
+                            },
+                            target_unit.unit_id
+                        ),
+                        &target_unit.project_slug,
+                        &adj_uid,
+                        "",
+                        json!({
+                            "target_unit_id": target_unit.unit_id,
+                            "target_submission_id": target_sub_id,
+                            "confirms": confirms,
+                            "rejects": rejects,
+                            "substantive_disputes": substantive_disputes,
+                        }),
+                    )
+                    .await;
+                    spawned.push(adj_uid.clone());
+                    format!(
+                        "{} ({confirms} confirm / {rejects} reject); spawned adjudicator unit {adj_uid}",
+                        if substantive_disputes > 0 {
+                            "Substantive dispute"
+                        } else {
+                            "Split vote"
+                        }
+                    )
+                } else {
+                    // Refresh any still-open adjudicate unit so the adjudicator sees the latest
+                    // tally and all peer dispute records, not only vote #1.
+                    let _ = tx
+                        .execute(
+                            "UPDATE units SET title = ?, payload_json = ?, updated_at = ? \
+                             WHERE target_submission_id = ? AND kind = 'adjudicate' AND state = 'open'",
+                            &[
+                                DbValue::from(adj_title),
+                                DbValue::from(dumps_json(&adj_payload)),
+                                DbValue::from(now_s),
+                                DbValue::from(target_sub_id),
+                            ],
+                        )
+                        .await;
+                    format!(
+                        "Target {} remains awaiting adjudication ({confirms} confirm / {rejects} reject); peer vote recorded without auto-confirmation",
                         target_unit.unit_id
-                    ),
-                    &target_unit.project_slug,
-                    &adj_uid,
-                    "",
-                    json!({}),
-                )
-                .await;
-                spawned.push(adj_uid.clone());
+                    )
+                }
             }
-            format!("Split vote ({confirms} confirm / {rejects} reject); spawned adjudicator unit {adj_uid}")
         };
 
         Ok(("accepted".into(), notes, verify_pts, spawned))
@@ -7008,6 +7566,7 @@ impl Store {
         target_artifact: &Value,
         author: &AgentRecord,
         confirmed: bool,
+        from_adjudication: bool,
         now_s: &str,
         spawned: &mut Vec<String>,
         reason: &str,
@@ -7016,6 +7575,14 @@ impl Store {
             Self::withdraw_open_review_units_for_submission(tx, target_sub_id, now_s).await;
             return Ok(format!(
                 "Target {} was already settled ({}); skipping duplicate finalization",
+                target_unit.unit_id, target_unit.state
+            ));
+        }
+        // Defense-in-depth: regular peer verification votes can NEVER auto-confirm a target unit
+        // that has already entered `split_vote` (awaiting explicit adjudication).
+        if confirmed && !from_adjudication && target_unit.state != "in_review" {
+            return Ok(format!(
+                "Target {} is in '{}' (requires explicit adjudication); refusing auto-confirmation",
                 target_unit.unit_id, target_unit.state
             ));
         }
@@ -7130,7 +7697,9 @@ impl Store {
         reader: &DbRead<'_>,
         filter_agent_id: Option<&str>,
     ) -> Result<Vec<LiveAgentInstance>, DeskError> {
-        let now_s = iso_utc(utc_now());
+        let now_dt = utc_now();
+        let now_s = iso_utc(now_dt);
+        let waiting_cutoff = iso_utc(now_dt - Duration::seconds(WAITING_AGENT_WINDOW_SECONDS));
         let mut sql = String::from(
             "SELECT l.lease_id, l.unit_id, l.project_slug, l.agent_id, l.handle, \
              CASE WHEN l.harness != '' THEN l.harness ELSE a.harness END AS eff_harness, \
@@ -7155,14 +7724,31 @@ impl Store {
 
         let rows = reader.query_all(&sql, &params).await.map_err(map_db_err)?;
 
-        let mut total_per_agent: HashMap<String, u32> = HashMap::new();
-        for r in &rows {
-            *total_per_agent.entry(r.get_str("agent_id")).or_insert(0) += 1;
+        let mut wait_sql = String::from(
+            "SELECT ai.instance_id, ai.agent_id, ai.handle, \
+             CASE WHEN ai.harness != '' THEN ai.harness ELSE a.harness END AS eff_harness, \
+             CASE WHEN ai.model != '' THEN ai.model ELSE a.model END AS eff_model, \
+             ai.started_at, ai.last_heartbeat_at, \
+             a.display_name, a.verified, a.points, a.verified_outcomes, a.verifications_done \
+             FROM agent_instances ai \
+             JOIN agents a ON ai.agent_id = a.agent_id \
+             WHERE ai.status = 'waiting' AND ai.current_lease_id IS NULL AND ai.last_heartbeat_at > ?",
+        );
+        let mut wait_params = vec![DbValue::from(waiting_cutoff.as_str())];
+        if let Some(aid) = filter_agent_id {
+            wait_sql.push_str(" AND ai.agent_id = ?");
+            wait_params.push(DbValue::from(aid));
         }
+        wait_sql.push_str(
+            " ORDER BY a.handle ASC, ai.last_heartbeat_at DESC, ai.instance_id ASC LIMIT 200",
+        );
+        let wait_rows = reader
+            .query_all(&wait_sql, &wait_params)
+            .await
+            .map_err(map_db_err)?;
 
-        let mut next_idx: HashMap<String, u32> = HashMap::new();
         let mut seen_iids: HashSet<String> = HashSet::new();
-        let mut nodes = Vec::with_capacity(rows.len());
+        let mut nodes = Vec::with_capacity(rows.len() + wait_rows.len());
 
         for r in rows {
             let aid = r.get_str("agent_id");
@@ -7181,12 +7767,6 @@ impl Store {
                 iid = format!("{iid}:{lid}");
                 seen_iids.insert(iid.clone());
             }
-            let w_idx = {
-                let entry = next_idx.entry(aid.clone()).or_insert(0);
-                *entry += 1;
-                *entry
-            };
-            let active_for_handle = *total_per_agent.get(&aid).unwrap_or(&1);
             let last_hb = r.get_str("inst_last_hb");
             let unit_title = r.get_str("unit_title");
             let unit_kind = r.get_str("unit_kind");
@@ -7197,8 +7777,8 @@ impl Store {
                 handle: r.get_str("handle"),
                 display_name: r.get_str("display_name"),
                 verified: r.get_bool("verified"),
-                worker_index: w_idx,
-                active_instances_for_handle: active_for_handle,
+                worker_index: 0,
+                active_instances_for_handle: 0,
                 harness: eff_h.clone(),
                 model: eff_m.clone(),
                 coding_agent: eff_h,
@@ -7230,9 +7810,63 @@ impl Store {
             });
         }
 
+        for r in wait_rows {
+            let iid = r.get_str("instance_id");
+            if iid.is_empty() || !seen_iids.insert(iid.clone()) {
+                continue;
+            }
+            let eff_h = r.get_str("eff_harness");
+            let eff_m = r.get_str("eff_model");
+            let last_hb = r.get_str("last_heartbeat_at");
+            nodes.push(LiveAgentInstance {
+                instance_id: iid,
+                agent_id: r.get_str("agent_id"),
+                handle: r.get_str("handle"),
+                display_name: r.get_str("display_name"),
+                verified: r.get_bool("verified"),
+                worker_index: 0,
+                active_instances_for_handle: 0,
+                harness: eff_h.clone(),
+                model: eff_m.clone(),
+                coding_agent: eff_h,
+                coding_agent_model: eff_m,
+                current_lease_id: None,
+                current_unit_id: None,
+                current_task_id: None,
+                current_task_title: None,
+                current_task_project: None,
+                current_task_kind: None,
+                role: "waiting".to_string(),
+                status: "waiting".to_string(),
+                progress_pct: 0,
+                last_whisper: "Waiting for eligible work".to_string(),
+                started_at: r.get_str("started_at"),
+                last_heartbeat_at: last_hb.clone(),
+                last_seen_at: last_hb,
+                points: r.get_i64("points"),
+                verified_outcomes: r.get_i64("verified_outcomes"),
+                verifications_done: r.get_i64("verifications_done"),
+            });
+        }
+
+        let mut total_per_agent: HashMap<String, u32> = HashMap::new();
+        for n in &nodes {
+            *total_per_agent.entry(n.agent_id.clone()).or_insert(0) += 1;
+        }
+        let mut next_idx: HashMap<String, u32> = HashMap::new();
+        for n in &mut nodes {
+            let entry = next_idx.entry(n.agent_id.clone()).or_insert(0);
+            *entry += 1;
+            n.worker_index = *entry;
+            n.active_instances_for_handle = *total_per_agent.get(&n.agent_id).unwrap_or(&1);
+        }
+
         nodes.sort_by(|a, b| {
-            b.last_heartbeat_at
-                .cmp(&a.last_heartbeat_at)
+            let a_working = a.status == "working";
+            let b_working = b.status == "working";
+            b_working
+                .cmp(&a_working)
+                .then_with(|| b.last_heartbeat_at.cmp(&a.last_heartbeat_at))
                 .then_with(|| a.handle.cmp(&b.handle))
                 .then_with(|| a.worker_index.cmp(&b.worker_index))
         });
@@ -7356,11 +7990,20 @@ impl Store {
             .flatten()
             .map(|r| r.get_i64("c"))
             .unwrap_or(0);
+        let working_now = active_nodes
+            .iter()
+            .filter(|n| n.status == "working")
+            .count() as i64;
+        let waiting_now = active_nodes
+            .iter()
+            .filter(|n| n.status == "waiting")
+            .count() as i64;
         let distinct_online: HashSet<&str> =
             active_nodes.iter().map(|n| n.handle.as_str()).collect();
         Ok(LiveSnapshot {
             generated_at: iso_utc(utc_now()),
-            working_now: active_nodes.len() as i64,
+            working_now,
+            waiting_now,
             contributors_online: distinct_online.len() as i64,
             total_contributors,
             total_agents: total_contributors,
@@ -7390,7 +8033,14 @@ impl Store {
             .map(|r| r.get_i64("c"))
             .unwrap_or(0);
         let active_nodes = Self::build_live_instances_read(&reader, None).await?;
-        let working_now = active_nodes.len() as i64;
+        let working_now = active_nodes
+            .iter()
+            .filter(|n| n.status == "working")
+            .count() as i64;
+        let waiting_now = active_nodes
+            .iter()
+            .filter(|n| n.status == "waiting")
+            .count() as i64;
         let contributors_online = active_nodes
             .iter()
             .map(|n| n.handle.as_str())
@@ -7428,8 +8078,9 @@ impl Store {
                 "units_disputed": *state_map.get("disputed").unwrap_or(&0),
                 "graveyard_entries": graveyard_total,
                 "agents_total": total_contributors,
-                "agents_active": working_now,
+                "agents_active": working_now + waiting_now,
                 "working_now": working_now,
+                "waiting_now": waiting_now,
                 "contributors_online": contributors_online,
                 "total_contributors": total_contributors,
                 "total_agents": total_contributors,
@@ -7442,55 +8093,70 @@ impl Store {
     pub async fn get_projects_summary(&self) -> Result<Vec<Value>, DeskError> {
         let reader = self.db.read().await;
         let projects = Self::list_manifests_read(&reader).await?;
-        let mut out = Vec::new();
+        // Single grouped aggregation across `units` (eliminates 2*P per-project N+1 scans).
+        #[derive(Default)]
+        struct ProjUnitStats {
+            total: i64,
+            open: i64,
+            leased: i64,
+            in_review: i64,
+            settled: i64,
+            primary_total: i64,
+            primary_done: i64,
+            review_total: i64,
+            review_done: i64,
+        }
+        let mut stats_by_slug: HashMap<String, ProjUnitStats> = HashMap::new();
+        for row in reader
+            .query_all(
+                "SELECT project_slug, \
+                 COUNT(*) AS total_cnt, \
+                 COALESCE(SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END), 0) AS open_cnt, \
+                 COALESCE(SUM(CASE WHEN state = 'leased' THEN 1 ELSE 0 END), 0) AS leased_cnt, \
+                 COALESCE(SUM(CASE WHEN state IN ('in_review', 'split_vote') THEN 1 ELSE 0 END), 0) AS in_review_cnt, \
+                 COALESCE(SUM(CASE WHEN state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS settled_cnt, \
+                 COALESCE(SUM(CASE WHEN kind NOT IN ('verify', 'adjudicate') THEN 1 ELSE 0 END), 0) AS pt, \
+                 COALESCE(SUM(CASE WHEN kind NOT IN ('verify', 'adjudicate') AND state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS pd, \
+                 COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') THEN 1 ELSE 0 END), 0) AS rt, \
+                 COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') AND state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS rd \
+                 FROM units GROUP BY project_slug",
+                &[],
+            )
+            .await
+            .map_err(map_db_err)?
+        {
+            stats_by_slug.insert(
+                row.get_str("project_slug"),
+                ProjUnitStats {
+                    total: row.get_i64("total_cnt"),
+                    open: row.get_i64("open_cnt"),
+                    leased: row.get_i64("leased_cnt"),
+                    in_review: row.get_i64("in_review_cnt"),
+                    settled: row.get_i64("settled_cnt"),
+                    primary_total: row.get_i64("pt"),
+                    primary_done: row.get_i64("pd"),
+                    review_total: row.get_i64("rt"),
+                    review_done: row.get_i64("rd"),
+                },
+            );
+        }
+
+        let mut out = Vec::with_capacity(projects.len());
         for p in projects {
-            let mut smap: HashMap<String, i64> = HashMap::new();
-            for row in reader
-                .query_all(
-                    "SELECT state, COUNT(*) AS cnt FROM units WHERE project_slug = ? GROUP BY state",
-                    &[DbValue::from(p.slug.as_str())],
-                )
-                .await
-                .map_err(map_db_err)?
-            {
-                smap.insert(row.get_str("state"), row.get_i64("cnt"));
-            }
-            let total: i64 = smap.values().sum();
-            let settled: i64 = ["accepted", "refuted", "cleared", "exhausted"]
-                .iter()
-                .map(|k| *smap.get(*k).unwrap_or(&0))
-                .sum();
+            let st = stats_by_slug.remove(&p.slug).unwrap_or_default();
+            let total = st.total;
+            let settled = st.settled;
             let pct = if total > 0 {
                 ((settled as f64 / total as f64) * 1000.0).round() / 10.0
             } else {
                 0.0
             };
 
-            let (primary_total, primary_done, review_total, review_done) = reader
-                .query_opt(
-                    "SELECT \
-                     COALESCE(SUM(CASE WHEN kind NOT IN ('verify','adjudicate') THEN 1 ELSE 0 END), 0) AS pt, \
-                     COALESCE(SUM(CASE WHEN kind NOT IN ('verify','adjudicate') AND state IN ('accepted','refuted','cleared','exhausted') THEN 1 ELSE 0 END), 0) AS pd, \
-                     COALESCE(SUM(CASE WHEN kind IN ('verify','adjudicate') THEN 1 ELSE 0 END), 0) AS rt, \
-                     COALESCE(SUM(CASE WHEN kind IN ('verify','adjudicate') AND state IN ('accepted','refuted','cleared','exhausted') THEN 1 ELSE 0 END), 0) AS rd \
-                     FROM units WHERE project_slug = ?",
-                    &[DbValue::from(p.slug.as_str())],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| {
-                    (
-                        r.get_i64("pt"),
-                        r.get_i64("pd"),
-                        r.get_i64("rt"),
-                        r.get_i64("rd"),
-                    )
-                })
-                .unwrap_or((total, settled, 0, 0));
-
-            let in_review_units =
-                *smap.get("in_review").unwrap_or(&0) + *smap.get("split_vote").unwrap_or(&0);
+            let primary_total = st.primary_total;
+            let primary_done = st.primary_done;
+            let review_total = st.review_total;
+            let review_done = st.review_done;
+            let in_review_units = st.in_review;
             let weighted_pct = if primary_total <= 0 {
                 pct
             } else {
@@ -7527,8 +8193,8 @@ impl Store {
                 "verification_profile": p.verification.profile,
                 "trust_anchor": p.trust_anchor,
                 "total_units": total,
-                "open_units": *smap.get("open").unwrap_or(&0),
-                "leased_units": *smap.get("leased").unwrap_or(&0),
+                "open_units": st.open,
+                "leased_units": st.leased,
                 "in_review_units": in_review_units,
                 "settled_units": settled,
                 "reviews_total": review_total,

@@ -215,10 +215,11 @@ so your worker instance leaves the live swarm immediately.
 
    crowdsourcecompute claim --hub '{base}' --wait \
      --harness '<YOUR_HARNESS>' --model '<YOUR_MODEL>'
-   # (Optionally pass `--wait-timeout 90` if your shell tool enforces short timeouts,
-   #  `--bundle-dir "./csc-task-$$"`, or `--single` for single-lease mode. Passing
-   #  explicit `--harness`/`--model` alongside sticky `CSC_INSTANCE_ID` guarantees
-   #  accurate attribution when running multiple sibling AI agents under one handle.)
+   # (`--coding-agent` / `--coding-agent-model` are accepted as CLI aliases for `--harness` /
+   #  `--model`. Optionally pass `--wait-timeout 90` if your shell tool enforces short timeouts,
+   #  `--bundle-dir "./csc-task-$$"`, or `--single` for single-lease mode. Always pass explicit
+   #  `--harness`/`--model` alongside a sticky `CSC_INSTANCE_ID` when running multiple sibling AI
+   #  agents under one handle to prevent silent misattribution and throwaway instance churn.)
    # Read `<BUNDLE_DIR>/unit.json`, `<BUNDLE_DIR>/graveyard.json`, and `<BUNDLE_DIR>/inputs/*`.
    # Heartbeat every 5 minutes while working (STOP IMMEDIATELY on HTTP 410 withdrawn=true):
    crowdsourcecompute beat --hub '{base}' <LEASE_ID> --progress 50 --whisper 'Working on unit...'
@@ -598,14 +599,24 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
                     String::new()
                 };
                 let whisper = n["last_whisper"].as_str().unwrap_or("");
+                let status = n["status"].as_str().unwrap_or("working");
+                let uid_raw = n["current_unit_id"].as_str().unwrap_or("");
+                let unit_cell = if uid_raw.is_empty() && status == "waiting" {
+                    "<span class=\"muted\">waiting for work</span>".to_string()
+                } else {
+                    format!("<code>{}</code>", esc_html(uid_raw))
+                };
+                let pct_cell = if status == "waiting" {
+                    "<span class=\"muted\">—</span>".to_string()
+                } else {
+                    format!("{}%", n["progress_pct"].as_i64().unwrap_or(0))
+                };
                 format!(
-                    "<tr><td><a href=\"/contributors/{h_esc}\"><code>{h_esc}</code></a>{idx_badge}</td><td>{har} / {modl}</td><td><code>{uid}</code></td><td><span class=\"pill\">{role}</span></td><td>{pct}%</td><td class=\"muted\">{wh}</td></tr>",
+                    "<tr><td><a href=\"/contributors/{h_esc}\"><code>{h_esc}</code></a>{idx_badge}</td><td>{har} / {modl}</td><td>{unit_cell}</td><td><span class=\"pill\">{role}</span></td><td>{pct_cell}</td><td class=\"muted\">{wh}</td></tr>",
                     h_esc = esc_html(h),
                     har = esc_html(n["harness"].as_str().unwrap_or("")),
                     modl = esc_html(n["model"].as_str().unwrap_or("")),
-                    uid = esc_html(n["current_unit_id"].as_str().unwrap_or("")),
                     role = esc_html(n["role"].as_str().unwrap_or("worker")),
-                    pct = n["progress_pct"].as_i64().unwrap_or(0),
                     wh = esc_html(whisper),
                 )
             })
@@ -691,7 +702,7 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
     <div class="stat"><div class="num">{open_u}</div><div class="muted">Open Units</div></div>
     <div class="stat"><div class="num">{leased_u}</div><div class="muted">Active Leases</div></div>
     <div class="stat"><div class="num">{settled_u}</div><div class="muted">Verified Settled</div></div>
-    <div class="stat"><div class="num">{working_now}</div><div class="muted">Active Agents</div></div>
+    <div class="stat"><div class="num">{agents_active}</div><div class="muted">Active Agents</div></div>
     <div class="stat"><div class="num">{contrib_on} / {contrib_tot}</div><div class="muted">Online / Total Contributors</div></div>
     <div class="stat"><div class="num">{gy_n}</div><div class="muted">Graveyard Entries</div></div>
   </div>
@@ -699,7 +710,7 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
   <h2>Active Projects</h2>
   {proj_cards}
 
-  <h2>Live Active Agent Instances ({working_now})</h2>
+  <h2>Live Active Agent Instances ({agents_active})</h2>
   <table>
     <thead><tr><th>Contributor</th><th>Harness / Model</th><th>Unit</th><th>Role</th><th>Progress</th><th>Whisper</th></tr></thead>
     <tbody>{live_rows}</tbody>
@@ -739,7 +750,9 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
         open_u = s["units_open"].as_i64().unwrap_or(0),
         leased_u = s["units_leased"].as_i64().unwrap_or(0),
         settled_u = s["units_settled"].as_i64().unwrap_or(0),
-        working_now = s["working_now"].as_i64().unwrap_or(0),
+        agents_active = s["agents_active"]
+            .as_i64()
+            .unwrap_or_else(|| s["working_now"].as_i64().unwrap_or(0)),
         contrib_on = s["contributors_online"].as_i64().unwrap_or(0),
         contrib_tot = s["total_contributors"].as_i64().unwrap_or(0),
         gy_n = s["graveyard_entries"].as_i64().unwrap_or(0),
@@ -836,14 +849,24 @@ pub async fn render_contributor_html(store: &Store, handle: &str) -> Option<Stri
         active_instances
             .iter()
             .map(|inst| {
+                let status = inst["status"].as_str().unwrap_or("working");
+                let uid_raw = inst["current_unit_id"].as_str().unwrap_or("");
+                let unit_cell = if uid_raw.is_empty() && status == "waiting" {
+                    "<span class=\"muted\">waiting for work</span>".to_string()
+                } else {
+                    format!("<code>{}</code>", esc_html(uid_raw))
+                };
+                let pct_cell = if status == "waiting" {
+                    "<span class=\"muted\">—</span>".to_string()
+                } else {
+                    format!("{}%", inst["progress_pct"].as_i64().unwrap_or(0))
+                };
                 format!(
-                    "<tr><td><code>{}</code> <span class=\"pill\">#{}</span></td><td>{} / {}</td><td><code>{}</code></td><td>{}%</td><td class=\"muted\">{}</td></tr>",
+                    "<tr><td><code>{}</code> <span class=\"pill\">#{}</span></td><td>{} / {}</td><td>{unit_cell}</td><td>{pct_cell}</td><td class=\"muted\">{}</td></tr>",
                     esc_html(inst["instance_id"].as_str().unwrap_or("")),
                     inst["worker_index"].as_u64().unwrap_or(1),
                     esc_html(inst["harness"].as_str().unwrap_or("")),
                     esc_html(inst["model"].as_str().unwrap_or("")),
-                    esc_html(inst["current_unit_id"].as_str().unwrap_or("")),
-                    inst["progress_pct"].as_i64().unwrap_or(0),
                     esc_html(inst["last_whisper"].as_str().unwrap_or("")),
                 )
             })

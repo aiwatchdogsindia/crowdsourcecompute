@@ -852,7 +852,7 @@ async fn audit_f06_pre_v4_schema_upgrade_without_priority_score_or_expires_at() 
     let store = Store::open(db_path.to_str().unwrap(), "Upgraded Pre-v4 Hub")
         .await
         .expect("pre-v4 upgrade must succeed without no-such-column errors");
-    assert_eq!(store.db.schema_version().await, 5);
+    assert_eq!(store.db.schema_version().await, 6);
 
     // Verify newly migrated columns, tables, and indexes exist
     let reader = store.db.read().await;
@@ -874,6 +874,13 @@ async fn audit_f06_pre_v4_schema_upgrade_without_priority_score_or_expires_at() 
     assert!(reader
         .query_all(
             "SELECT actor_key FROM participant_unit_exclusions LIMIT 1",
+            &[]
+        )
+        .await
+        .is_ok());
+    assert!(reader
+        .query_all(
+            "SELECT host, failure_count, expires_at FROM source_host_cooldowns LIMIT 1",
             &[]
         )
         .await
@@ -3467,6 +3474,7 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
             "GROK_MODEL",
             "XAI_MODEL",
             "MUSE_MODEL",
+            "HERMES_MODEL",
             "CODEX_MODEL",
             "ANTHROPIC_MODEL",
             "CLAUDE_MODEL",
@@ -3474,6 +3482,9 @@ async fn cross_agent_independence_attribution_safety_and_participant_cooldowns()
             "OPENAI_MODEL",
             "OPENCODE_MODEL",
             "CURSOR_MODEL",
+            "WINDSURF_MODEL",
+            "CLINE_MODEL",
+            "AMP_MODEL",
             "AIDER_MODEL",
         ];
         let saved: Vec<(&str, Option<String>)> =
