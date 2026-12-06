@@ -1183,6 +1183,21 @@ async fn h_claim(
                         );
                     }
                 }
+                if let Some(hint) = v.pointer("/diagnostics/hint").and_then(|x| x.as_str()) {
+                    let clean_hint: String = hint
+                        .chars()
+                        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                        .take(240)
+                        .collect();
+                    if !clean_hint.is_empty() {
+                        if let Ok(hv) = HeaderValue::from_str(&clean_hint) {
+                            resp.headers_mut().insert(
+                                HeaderName::from_static("x-crowdsourcecompute-queue-hint"),
+                                hv,
+                            );
+                        }
+                    }
+                }
             }
             resp
         }

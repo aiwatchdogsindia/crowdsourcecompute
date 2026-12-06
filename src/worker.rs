@@ -975,6 +975,140 @@ pub fn lookup_saved_instance_attribution(
     None
 }
 
+/// Look up a unique saved sticky `instance_id` inside `dir` whose bound `(harness, model)` matches
+/// the requested canonical `(harness, model)` pair. Returns `None` if zero or multiple distinct
+/// instance IDs exist for that pair (avoiding accidental collisions between parallel identical-model
+/// sessions).
+pub fn lookup_saved_instance_id_for_attribution_in_dir(
+    dir: &Path,
+    hub_url: &str,
+    handle: Option<&str>,
+    harness: &str,
+    model: &str,
+) -> Option<String> {
+    let target_h = crate::quorum::norm_harness_key(harness);
+    let target_m = crate::quorum::norm_model_key(model);
+    if target_h.is_empty() || target_m.is_empty() {
+        return None;
+    }
+    let creds = load_credentials_in_dir(dir, hub_url, handle)
+        .or_else(|| handle.and_then(|_| load_credentials_in_dir(dir, hub_url, None)))?;
+    let instances = creds.get("instances")?.as_object()?;
+    let mut matches: Vec<String> = Vec::new();
+    for (key, val) in instances {
+        if key.contains("::") {
+            continue;
+        }
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let entry_h = obj
+            .get("harness")
+            .and_then(|v| v.as_str())
+            .map(crate::quorum::norm_harness_key)
+            .unwrap_or_default();
+        let entry_m = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(crate::quorum::norm_model_key)
+            .unwrap_or_default();
+        if entry_h == target_h && entry_m == target_m {
+            let candidate_id = obj
+                .get("instance_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(key.as_str());
+            if let Some(norm_id) = normalize_instance_id(Some(candidate_id)) {
+                if !matches.contains(&norm_id) {
+                    matches.push(norm_id);
+                }
+            }
+        }
+    }
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Look up a unique saved sticky `instance_id` for `(harness, model)` across credential stores.
+pub fn lookup_saved_instance_id_for_attribution(
+    hub_url: &str,
+    handle: Option<&str>,
+    harness: &str,
+    model: &str,
+) -> Option<String> {
+    for dir in [token_store_dir(), fallback_token_store_dir()] {
+        if let Some(found) =
+            lookup_saved_instance_id_for_attribution_in_dir(&dir, hub_url, handle, harness, model)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Count distinct canonical `(harness, model)` attributions recorded in saved credentials inside `dir`
+/// for this hub/handle so the CLI can warn loudly when multiple sibling agents share one handle.
+pub fn count_saved_distinct_attributions_in_dir(
+    dir: &Path,
+    hub_url: &str,
+    handle: Option<&str>,
+) -> usize {
+    let Some(creds) = load_credentials_in_dir(dir, hub_url, handle)
+        .or_else(|| handle.and_then(|_| load_credentials_in_dir(dir, hub_url, None)))
+    else {
+        return 0;
+    };
+    let mut pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    if let Some(instances) = creds.get("instances").and_then(|v| v.as_object()) {
+        for val in instances.values() {
+            if let Some(obj) = val.as_object() {
+                let h = obj
+                    .get("harness")
+                    .and_then(|v| v.as_str())
+                    .map(crate::quorum::norm_harness_key)
+                    .unwrap_or_default();
+                let m = obj
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(crate::quorum::norm_model_key)
+                    .unwrap_or_default();
+                if !h.is_empty() && !m.is_empty() {
+                    pairs.insert((h, m));
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        let h = creds
+            .get("harness")
+            .and_then(|v| v.as_str())
+            .map(crate::quorum::norm_harness_key)
+            .unwrap_or_default();
+        let m = creds
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(crate::quorum::norm_model_key)
+            .unwrap_or_default();
+        if !h.is_empty() && !m.is_empty() {
+            pairs.insert((h, m));
+        }
+    }
+    pairs.len()
+}
+
+/// Count distinct saved `(harness, model)` sibling attributions across primary and fallback dirs.
+pub fn count_saved_distinct_attributions(hub_url: &str, handle: Option<&str>) -> usize {
+    let mut max_cnt = 0usize;
+    for dir in [token_store_dir(), fallback_token_store_dir()] {
+        max_cnt = max_cnt.max(count_saved_distinct_attributions_in_dir(
+            &dir, hub_url, handle,
+        ));
+    }
+    max_cnt
+}
+
 /// Remove persisted credential files matching `hub_url` (and optional `handle` / `revoked_token`)
 /// inside `dir`, verifying directory/file ownership fail-closed before unlinking.
 pub fn delete_credentials_in_dir(
@@ -1162,6 +1296,7 @@ pub fn detect_coding_agent_model() -> Option<String> {
         "GROK_MODEL",
         "XAI_MODEL",
         "MUSE_MODEL",
+        "HERMES_MODEL",
         "CODEX_MODEL",
         "ANTHROPIC_MODEL",
         "CLAUDE_MODEL",
@@ -1169,6 +1304,9 @@ pub fn detect_coding_agent_model() -> Option<String> {
         "OPENAI_MODEL",
         "OPENCODE_MODEL",
         "CURSOR_MODEL",
+        "WINDSURF_MODEL",
+        "CLINE_MODEL",
+        "AMP_MODEL",
         "AIDER_MODEL",
     ] {
         if let Ok(raw) = std::env::var(var) {
@@ -2819,7 +2957,7 @@ pub async fn run_worker_loop_with_attribution(
 ) -> Result<WorkerLoopStats, WorkerError> {
     const MAX_CONSECUTIVE_SOURCE_FAILURES: usize = 5;
     const MAX_CONSECUTIVE_TASK_ERRORS: usize = 10;
-    const MAX_EMPTY_QUEUE_BACKOFF_S: u64 = 120;
+    const MAX_EMPTY_QUEUE_BACKOFF_S: u64 = 60;
     const ANCHOR_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
     let loop_instance_id = client

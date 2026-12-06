@@ -86,8 +86,85 @@ pub const HOST_NETWORK_SKIP_REASONS: &[&str] =
 
 /// Host/network-scoped transient release reasons (upstream outage/DNS/timeout on this host):
 /// scoped to the contributor account (`cooldowns`) so sibling agents on the same machine
-/// respect the same brief backoff.
+/// respect the same escalating backoff.
 pub const HOST_NETWORK_TRANSIENT_REASONS: &[&str] = &["source_unavailable", "source_unreachable"];
+
+/// Release reasons that count toward per-account source-host backoff (`source_host_cooldowns`)
+/// so dead/WAF-blocked domains do not waste sequential claims across sibling units on that host.
+pub const HOST_BACKOFF_FAILURE_REASONS: &[&str] = &[
+    "source_unavailable",
+    "source_unreachable",
+    "source_http_forbidden",
+];
+
+/// Consecutive recent host failures on the same public source hostname for an account before
+/// activating host-level backoff across remaining units pointing to that host.
+pub const SOURCE_HOST_BACKOFF_THRESHOLD: i64 = 3;
+
+/// Upper cap (seconds) for progressively escalated transient per-agent/participant cooldowns (6h).
+pub const MAX_ESCALATED_TRANSIENT_COOLDOWN_S: i64 = 21_600;
+
+/// Upper cap (seconds) for global unit-level `available_at` exponential backoff (4h).
+pub const MAX_UNIT_BACKOFF_S: i64 = 14_400;
+
+/// Upper cap (seconds) for per-account source-host backoff across dead/403 hosts (1h).
+pub const MAX_SOURCE_HOST_BACKOFF_S: i64 = 3_600;
+
+/// Compute progressively escalated cooldown duration (`base_s * 2^(retry_count - 1)`),
+/// preserving `base_s` on the first failure (`retry_count <= 1`) and clamping to `max_cap_s.max(base_s)`.
+pub fn compute_escalated_cooldown_s(base_s: i64, retry_count: i64, max_cap_s: i64) -> i64 {
+    if base_s <= 0 {
+        return 0;
+    }
+    let exp = retry_count.saturating_sub(1).clamp(0, 6) as u32;
+    let cap = max_cap_s.max(base_s);
+    base_s.saturating_mul(1i64 << exp).min(cap)
+}
+
+/// Compute exponential unit-level backoff duration (`base_s * 2^step`), capped at `max_cap_s.max(base_s)`.
+pub fn compute_unit_backoff_s(base_s: i64, step: i64, max_cap_s: i64) -> i64 {
+    if base_s <= 0 {
+        return 0;
+    }
+    let exp = step.clamp(0, 6) as u32;
+    let cap = max_cap_s.max(base_s);
+    base_s.saturating_mul(1i64 << exp).min(cap)
+}
+
+/// Extract deduplicated normalized public (non-loopback) hostnames from a unit's `inputs_json`.
+/// Loopback hosts (`localhost`, `127.0.0.1`, `::1`) are excluded so local test fixtures hosting
+/// multiple endpoints on one server are never cross-penalized by source-host backoff.
+pub fn extract_public_source_hosts(inputs_json: &str) -> Vec<String> {
+    let Ok(inputs) = serde_json::from_str::<Vec<UnitInput>>(inputs_json) else {
+        return Vec::new();
+    };
+    let mut hosts = std::collections::BTreeSet::new();
+    for inp in inputs {
+        let Some(raw_url) = inp.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+            continue;
+        };
+        let Some(raw_host) = parsed.host_str() else {
+            continue;
+        };
+        let host = raw_host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
+            continue;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+        }
+        hosts.insert(host);
+    }
+    hosts.into_iter().collect()
+}
 
 /// Transient release reasons: apply a short per-agent cooldown (`transient_cooldown_s`,
 /// default 5m) rather than a long exclusion so temporary upstream/network glitches never
@@ -1121,6 +1198,8 @@ pub struct LiveAgentInstance {
 pub struct LiveSnapshot {
     pub generated_at: String,
     pub working_now: i64,
+    #[serde(default)]
+    pub waiting_now: i64,
     pub contributors_online: i64,
     pub total_contributors: i64,
     pub total_agents: i64,

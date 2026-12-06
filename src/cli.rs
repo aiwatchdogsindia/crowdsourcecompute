@@ -10,12 +10,13 @@ use crate::models::{
 };
 use crate::store::Store;
 use crate::worker::{
-    check_hub_trust_anchors_stop, claim_and_materialize_relentless, delete_credentials,
-    detect_coding_agent_harness, detect_coding_agent_model, detect_public_github_handle,
-    load_credentials, lookup_saved_instance_attribution, max_fetch_bytes_from_env,
-    resolve_explicit_or_session_instance_id, resolve_instance_id, run_worker_loop_with_attribution,
-    safe_fetch_streaming, save_credentials, Client, RelentlessClaimOptions, StopNoticeError,
-    WorkerError,
+    check_hub_trust_anchors_stop, claim_and_materialize_relentless,
+    count_saved_distinct_attributions, delete_credentials, detect_coding_agent_harness,
+    detect_coding_agent_model, detect_public_github_handle, load_credentials,
+    lookup_saved_instance_attribution, lookup_saved_instance_id_for_attribution,
+    max_fetch_bytes_from_env, resolve_explicit_or_session_instance_id, resolve_instance_id,
+    run_worker_loop_with_attribution, safe_fetch_streaming, save_credentials, Client,
+    RelentlessClaimOptions, StopNoticeError, WorkerError,
 };
 use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
@@ -107,10 +108,10 @@ pub enum Commands {
         #[arg(long)]
         display_name: Option<String>,
         /// Coding-agent harness (auto-detected from agent shell env when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent")]
         harness: Option<String>,
         /// Coding-agent model (auto-detected from agent shell env when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent-model")]
         model: Option<String>,
         #[arg(long)]
         capabilities: Option<String>,
@@ -150,10 +151,10 @@ pub enum Commands {
         #[arg(long)]
         instance_id: Option<String>,
         /// Optional coding-agent harness filter (e.g. "Antigravity", "Codex", "Grok Build")
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent")]
         harness: Option<String>,
         /// Optional coding-agent model filter
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent-model")]
         model: Option<String>,
         /// Disconnect ALL live worker instances for this handle (ignoring session/env instance_id)
         #[arg(long, default_value_t = false)]
@@ -208,10 +209,10 @@ pub enum Commands {
         #[arg(long, env = "CSC_INSTANCE_ID")]
         instance_id: Option<String>,
         /// Coding-agent harness attribution for this lease (auto-detected from env when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent")]
         harness: Option<String>,
         /// Coding-agent model attribution for this lease (auto-detected from env when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent-model")]
         model: Option<String>,
         /// Keep polling with bounded backoff when no unit is immediately eligible until one arrives (Ctrl+C to stop)
         #[arg(long)]
@@ -277,10 +278,10 @@ pub enum Commands {
         #[arg(long, env = "CSC_INSTANCE_ID")]
         instance_id: Option<String>,
         /// Coding-agent harness attribution for unleased submissions (auto-detected when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent")]
         harness: Option<String>,
         /// Coding-agent model attribution for unleased submissions (auto-detected when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent-model")]
         model: Option<String>,
     },
     /// Honestly release a lease with a typed reason
@@ -356,10 +357,10 @@ pub enum Commands {
         #[arg(long, env = "CSC_INSTANCE_ID")]
         instance_id: Option<String>,
         /// Coding-agent harness attribution for this worker loop (auto-detected when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent")]
         harness: Option<String>,
         /// Coding-agent model attribution for this worker loop (auto-detected when omitted)
-        #[arg(long)]
+        #[arg(long, alias = "coding-agent-model")]
         model: Option<String>,
     },
     /// Compute SHA-256 fingerprint of a local file or HTTPS URL
@@ -444,7 +445,7 @@ fn resolve_attribution_with_saved_instance(
     explicit_model: Option<String>,
     explicit_instance_id: Option<String>,
     allow_partial_env_harness: bool,
-) -> (Option<String>, Option<String>, String) {
+) -> (Option<String>, Option<String>, String, bool) {
     let (eff_harness, eff_model, eff_inst) = resolve_optional_instance_attribution(
         hub,
         handle,
@@ -453,9 +454,47 @@ fn resolve_attribution_with_saved_instance(
         explicit_instance_id.as_deref(),
         allow_partial_env_harness,
     );
-    let eff_instance_id =
-        eff_inst.unwrap_or_else(|| resolve_instance_id(None, eff_harness.as_deref()));
-    (eff_harness, eff_model, eff_instance_id)
+    if let Some(iid) = eff_inst {
+        return (eff_harness, eff_model, iid, false);
+    }
+    // Reuse a uniquely saved sticky `instance_id` for `(eff_harness, eff_model)` when present so
+    // sequential invocations without an exported `CSC_INSTANCE_ID` do not churn throwaway slots.
+    if let (Some(ref h), Some(ref m)) = (&eff_harness, &eff_model) {
+        if let Some(saved_iid) = lookup_saved_instance_id_for_attribution(hub, handle, h, m) {
+            return (eff_harness, eff_model, saved_iid, false);
+        }
+    }
+    let generated = resolve_instance_id(None, eff_harness.as_deref());
+    (eff_harness, eff_model, generated, true)
+}
+
+fn warn_multi_agent_hygiene(
+    cmd: &str,
+    hub: &str,
+    handle: Option<&str>,
+    eff_harness: Option<&str>,
+    eff_model: Option<&str>,
+    eff_instance_id: Option<&str>,
+    generated_ephemeral_instance: bool,
+) {
+    let saved_siblings = count_saved_distinct_attributions(hub, handle);
+    if eff_harness.is_none() || eff_model.is_none() {
+        if saved_siblings > 1 {
+            eprintln!(
+                "[crowdsourcecompute] warning ({cmd}): {saved_siblings} sibling coding agents share this handle in local credentials, but --harness/--model (or a bound CSC_INSTANCE_ID) was omitted; the Hub will fall back to the handle's most recently registered agent and may misattribute work. Export CSC_INSTANCE_ID and pass --harness '<HARNESS>' --model '<MODEL>' (aliases: --coding-agent / --coding-agent-model)."
+            );
+        } else if eff_instance_id.is_none() || generated_ephemeral_instance {
+            eprintln!(
+                "[crowdsourcecompute] hint ({cmd}): omitting --harness/--model (aliases: --coding-agent/--coding-agent-model) falls back to the account's default registration; set explicit flags when running multiple coding agents under one handle."
+            );
+        }
+    }
+    if generated_ephemeral_instance {
+        let iid = eff_instance_id.unwrap_or("inst-cli");
+        eprintln!(
+            "[crowdsourcecompute] hint ({cmd}): no CSC_INSTANCE_ID or coding-agent session env detected; generated ephemeral instance_id '{iid}'. Export a sticky CSC_INSTANCE_ID per agent window to prevent throwaway instance churn and keep live swarm visibility stable."
+        );
+    }
 }
 
 fn resolve_client(
@@ -739,7 +778,7 @@ pub async fn run() -> Result<u8, String> {
                     .map(String::from)
             });
             let resolved_handle = explicit_handle.or(saved_handle).or(detected_gh);
-            let (maybe_harness, maybe_model, eff_instance_id) =
+            let (maybe_harness, maybe_model, eff_instance_id, _generated_ephemeral) =
                 resolve_attribution_with_saved_instance(
                     &hub,
                     resolved_handle.as_deref(),
@@ -927,13 +966,23 @@ pub async fn run() -> Result<u8, String> {
             wait_timeout,
             max_claim_retries,
         } => {
-            let (eff_harness, eff_model, eff_instance_id) = resolve_attribution_with_saved_instance(
+            let (eff_harness, eff_model, eff_instance_id, generated_ephemeral) =
+                resolve_attribution_with_saved_instance(
+                    &hub,
+                    handle.as_deref(),
+                    harness,
+                    model,
+                    instance_id,
+                    false,
+                );
+            warn_multi_agent_hygiene(
+                "claim",
                 &hub,
                 handle.as_deref(),
-                harness,
-                model,
-                instance_id,
-                false,
+                eff_harness.as_deref(),
+                eff_model.as_deref(),
+                Some(&eff_instance_id),
+                generated_ephemeral,
             );
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(Some(eff_instance_id.clone()));
@@ -1047,6 +1096,17 @@ pub async fn run() -> Result<u8, String> {
                 instance_id.as_deref(),
                 false,
             );
+            if lease_id.is_none() {
+                warn_multi_agent_hygiene(
+                    "submit",
+                    &hub,
+                    handle.as_deref(),
+                    eff_harness.as_deref(),
+                    eff_model.as_deref(),
+                    eff_inst.as_deref(),
+                    false,
+                );
+            }
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(eff_inst.clone());
             // Check out-of-band Git Trust Anchor STOP kill switch before submitting.
@@ -1204,13 +1264,23 @@ pub async fn run() -> Result<u8, String> {
             harness,
             model,
         } => {
-            let (eff_harness, eff_model, eff_instance_id) = resolve_attribution_with_saved_instance(
+            let (eff_harness, eff_model, eff_instance_id, generated_ephemeral) =
+                resolve_attribution_with_saved_instance(
+                    &hub,
+                    handle.as_deref(),
+                    harness,
+                    model,
+                    instance_id,
+                    false,
+                );
+            warn_multi_agent_hygiene(
+                "run",
                 &hub,
                 handle.as_deref(),
-                harness,
-                model,
-                instance_id,
-                false,
+                eff_harness.as_deref(),
+                eff_model.as_deref(),
+                Some(&eff_instance_id),
+                generated_ephemeral,
             );
             let client = resolve_client(&hub, token, handle.as_deref(), true)?
                 .with_instance_id(Some(eff_instance_id));
