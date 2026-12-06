@@ -66,6 +66,16 @@ pub fn max_fetch_bytes_from_env() -> usize {
         .unwrap_or(DEFAULT_MAX_FETCH_BYTES)
 }
 
+/// Resolve per-hop remote input fetch timeout (in seconds) from `CSC_INPUT_FETCH_TIMEOUT_S`,
+/// clamped to `5..=300` (default `60`).
+pub fn input_fetch_timeout_s_from_env() -> u64 {
+    std::env::var("CSC_INPUT_FETCH_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(5, 300))
+        .unwrap_or(60)
+}
+
 #[cfg(unix)]
 fn unix_o_nofollow_flag() -> i32 {
     #[cfg(any(
@@ -1957,15 +1967,33 @@ pub async fn safe_fetch_streaming(
             .port_or_known_default()
             .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
 
-        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_unbracketed, port))
-            .await
-            .map_err(|e| {
-                WorkerError::InputFetch(InputFetchError {
+        let fetch_timeout_s = input_fetch_timeout_s_from_env();
+        let dns_timeout_s = fetch_timeout_s.min(15);
+        let connect_timeout_s = fetch_timeout_s.min(20);
+        let read_timeout_s = (fetch_timeout_s / 2).clamp(5, 30);
+
+        let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+            Duration::from_secs(dns_timeout_s),
+            tokio::net::lookup_host((host_unbracketed, port)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => addrs.collect(),
+            Ok(Err(e)) => {
+                return Err(WorkerError::InputFetch(InputFetchError {
                     status: None,
                     message: format!("DNS resolution failed for '{parsed}': {e}"),
-                })
-            })?
-            .collect();
+                }));
+            }
+            Err(_) => {
+                return Err(WorkerError::InputFetch(InputFetchError {
+                    status: None,
+                    message: format!(
+                        "DNS resolution timed out after {dns_timeout_s}s for '{parsed}'"
+                    ),
+                }));
+            }
+        };
         if resolved.is_empty() {
             return Err(WorkerError::InputFetch(InputFetchError {
                 status: None,
@@ -1989,8 +2017,9 @@ pub async fn safe_fetch_streaming(
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host_unbracketed, &resolved)
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(connect_timeout_s))
+            .read_timeout(Duration::from_secs(read_timeout_s))
+            .timeout(Duration::from_secs(fetch_timeout_s))
             .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
             .build()
             .map_err(|e| WorkerError::Other(e.to_string()))?;
@@ -2161,6 +2190,22 @@ pub async fn fetch_and_verify_inputs_with_options(
             used_names.insert(name.clone());
             out.insert(name, target_path);
         } else if let Some(ref url) = inp.url {
+            struct TempFileGuard {
+                path: Option<PathBuf>,
+            }
+            impl TempFileGuard {
+                fn disarm(&mut self) {
+                    self.path = None;
+                }
+            }
+            impl Drop for TempFileGuard {
+                fn drop(&mut self) {
+                    if let Some(p) = self.path.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+
             let tmp_path = dest_dir.join(format!(
                 ".{name}.{}.{}.tmp",
                 std::process::id(),
@@ -2173,28 +2218,34 @@ pub async fn fetch_and_verify_inputs_with_options(
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.custom_flags(unix_o_nofollow_flag());
             }
+            // Declare the cleanup guard BEFORE `tmp_file` so on cancellation/error Rust drops
+            // `tmp_file` first (closing the handle on Windows) before unlinking `tmp_path`.
+            let mut tmp_guard = TempFileGuard { path: None };
             let mut tmp_file = opts.open(&tmp_path).map_err(|e| {
                 WorkerError::Other(format!(
                     "Failed creating temp input {}: {e}",
                     tmp_path.display()
                 ))
             })?;
+            tmp_guard.path = Some(tmp_path.clone());
+            let host_disp = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "remote".into());
+            eprintln!(
+                "[crowdsourcecompute] fetching input '{}' from {}...",
+                sanitize_terminal_text(&name, 80),
+                sanitize_terminal_text(&host_disp, 80)
+            );
             let fetch_res =
                 safe_fetch_streaming(url, allow_loopback, max_fetch_bytes, Some(&mut tmp_file))
                     .await;
             drop(tmp_file);
 
-            let (_nbytes, actual_sha) = match fetch_res {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(e);
-                }
-            };
+            let (_nbytes, actual_sha) = fetch_res?;
 
             if let Some(ref expected) = inp.sha256 {
                 if actual_sha != *expected {
-                    let _ = std::fs::remove_file(&tmp_path);
                     return Err(WorkerError::Integrity(InputIntegrityError(format!(
                         "Input '{name}' failed SHA-256 check: expected {expected}, got {actual_sha}"
                     ))));
@@ -2202,7 +2253,6 @@ pub async fn fetch_and_verify_inputs_with_options(
             }
             if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
                 if meta.file_type().is_symlink() || meta.is_dir() {
-                    let _ = std::fs::remove_file(&tmp_path);
                     return Err(WorkerError::Other(format!(
                         "Refusing to overwrite symlink/directory at {}",
                         target_path.display()
@@ -2220,12 +2270,12 @@ pub async fn fetch_and_verify_inputs_with_options(
                 Err(err) => Err(err),
             };
             if let Err(e) = rename_res {
-                let _ = std::fs::remove_file(&tmp_path);
                 return Err(WorkerError::Other(format!(
                     "Failed installing fetched input {}: {e}",
                     target_path.display()
                 )));
             }
+            tmp_guard.disarm();
             used_names.insert(name.clone());
             out.insert(name, target_path);
         } else {
@@ -2811,10 +2861,14 @@ async fn kill_child_process_group(child: &mut tokio::process::Child) {
 /// `tokio::select!` blocks (e.g. during HTTP requests or input downloads) are never lost.
 struct ShutdownWatcher {
     rx: tokio::sync::watch::Receiver<bool>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ShutdownWatcher {
+    fn from_receiver(rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self { rx, task: None }
+    }
+
     fn spawn() -> Self {
         let (tx, rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
@@ -2850,7 +2904,10 @@ impl ShutdownWatcher {
             }
             let _ = tx.send(true);
         });
-        Self { rx, task }
+        Self {
+            rx,
+            task: Some(task),
+        }
     }
 
     fn is_triggered(&self) -> bool {
@@ -2867,7 +2924,9 @@ impl ShutdownWatcher {
 
 impl Drop for ShutdownWatcher {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -3647,6 +3706,32 @@ pub async fn claim_and_materialize_relentless(
     req: &ClaimRequest,
     opts: &RelentlessClaimOptions,
 ) -> Result<Value, WorkerError> {
+    claim_and_materialize_relentless_inner(client, req, opts, ShutdownWatcher::spawn()).await
+}
+
+/// Same as [`claim_and_materialize_relentless`] with an explicit cancellation channel instead of
+/// OS signal registration (useful for embedded callers and deterministic interrupt tests).
+pub async fn claim_and_materialize_relentless_with_cancel(
+    client: &Client,
+    req: &ClaimRequest,
+    opts: &RelentlessClaimOptions,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<Value, WorkerError> {
+    claim_and_materialize_relentless_inner(
+        client,
+        req,
+        opts,
+        ShutdownWatcher::from_receiver(cancel_rx),
+    )
+    .await
+}
+
+async fn claim_and_materialize_relentless_inner(
+    client: &Client,
+    req: &ClaimRequest,
+    opts: &RelentlessClaimOptions,
+    mut shutdown: ShutdownWatcher,
+) -> Result<Value, WorkerError> {
     const MAX_WAIT_BACKOFF_S: u64 = 60;
     let started = Instant::now();
     let max_bad = opts.max_claim_retries.max(1);
@@ -3654,7 +3739,6 @@ pub async fn claim_and_materialize_relentless(
     let mut empty_polls = 0u32;
     let mut err_strikes = 0u32;
 
-    let mut shutdown = ShutdownWatcher::spawn();
     let allow_loopback = is_loopback_hub_url(&client.hub_url) && default_allow_loopback_fetch();
     let max_fetch_bytes = max_fetch_bytes_from_env();
 
@@ -3760,7 +3844,8 @@ pub async fn claim_and_materialize_relentless(
                 .saturating_mul(1u64 << empty_polls.min(2))
                 .min(MAX_WAIT_BACKOFF_S);
             let Some(sleep_s) = cap_sleep(wait_s) else {
-                client.disconnect_best_effort(false).await;
+                // Clean `--wait-timeout` exit: do NOT call POST /v1/agents/disconnect so
+                // looping coding agents remain live inside Hub's idle window across turns.
                 return Ok(v);
             };
             let hint = v
@@ -3895,14 +3980,42 @@ pub async fn claim_and_materialize_relentless(
             }
         };
 
-        match materialize_claim_bundle_with_options(
-            &v,
-            &target_dir,
-            allow_loopback,
-            max_fetch_bytes,
-        )
-        .await
-        {
+        let input_count = v
+            .pointer("/unit/inputs")
+            .and_then(|x| x.as_array())
+            .map_or(0, |a| a.len());
+        if input_count > 0 {
+            eprintln!(
+                "[crowdsourcecompute] claimed {lease_id} ({unit_id}); fetching {input_count} input(s)..."
+            );
+        }
+
+        let mat_res = tokio::select! {
+            _ = shutdown.wait() => {
+                let _ = client
+                    .release(
+                        &lease_id,
+                        &ReleaseRequest {
+                            reason: "interrupted".into(),
+                            notes: "Operator stopped claim cleanly while fetching inputs".into(),
+                            program_sha256: None,
+                            forecast: None,
+                            instance_id: req.instance_id.clone(),
+                        },
+                    )
+                    .await;
+                client.disconnect_best_effort(false).await;
+                return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
+            }
+            res = materialize_claim_bundle_with_options(
+                &v,
+                &target_dir,
+                allow_loopback,
+                max_fetch_bytes,
+            ) => res,
+        };
+
+        match mat_res {
             Ok(bundle_info) => {
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("bundle".into(), bundle_info);
@@ -3945,7 +4058,7 @@ pub async fn claim_and_materialize_relentless(
                         )));
                     }
                     let Some(sleep_s) = cap_sleep(15) else {
-                        client.disconnect_best_effort(false).await;
+                        // Clean `--wait-timeout` exit: keep looping worker live across turns.
                         return Ok(json!({
                             "lease": Value::Null,
                             "unit": Value::Null,
