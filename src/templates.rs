@@ -234,7 +234,7 @@ so your worker instance leaves the live swarm immediately.
 
    Optional GitHub verification (zero OAuth tokens): post your `verify_challenge`
    in a public GitHub Gist under your GitHub account and run:
-   crowdsourcecompute verify-handle --hub '{base}' --proof-url 'https://gist.githubusercontent.com/<HANDLE>/<ID>/raw'
+   crowdsourcecompute verify-handle --hub '{base}' --proof-url 'https://gist.github.com/<HANDLE>/<ID>'
 
 ================================================================================
 OPTION B — DIRECT HTTP DESK PROTOCOL (ZERO INSTALLS REQUIRED)

@@ -4,6 +4,17 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0] - 2026-12-06
+
+### Security & Fixed
+- **SSRF Proxy Bypass Prevention (`worker.rs`, `store.rs`):** Enforced `.no_proxy()` on `safe_fetch_streaming` and `.no_proxy()` + DNS/IP pinning on `fetch_streaming_capped_text_with_accept`.
+- **Verifier Sandbox Env, Async I/O & Integer Safety (`verifiers.rs`):** Forwarded `CSC_SANDBOX_IMAGE`, `CSC_ALLOW_UNSANDBOXED_TEST_CMD`, and `CSC_ALLOWED_PATHS` after `env_clear()` while keeping Hub secrets stripped; replaced blocking `std::fs::write` with `tokio::fs::write(...).await`; replaced lossy `as usize` casts in `verify_grounded_extraction` with overflow-safe `usize::try_from`.
+- **Leaderboard & `submissions` Accounting Parity (`store.rs`):** Reconciled `submissions` verdicts and points across reduction review, closure, and supersession (preserving `"verdict": "accepted"` HTTP compatibility), recorded `exhausted` search lease release rows, and preserved forecast bonus points across commits and quorum finalization with SQLite/PostgreSQL parity.
+- **Cross-Project `unit_id` Isolation (`store.rs`):** Enforced `409 unit_id_conflict` across differing projects in `insert_units_tx` and scoped DAG unlock queries/updates by `project_slug`.
+- **SSE Gap-Interval Catch-Up & Pagination (`sse.rs`):** Replaced fixed `LIMIT 100` re-polling from `contiguous_id` with gap-interval sweeping, monotonic `high_water` pagination, and `GapTracker::expects` deduplication so streams with `> 5000` events past rolled-back `event_id` gaps never stall and late commits deliver without duplicates.
+- **Auth Extension Caching & Write Throttling (`hub.rs`, `store.rs`):** Cached `AuthenticatedAgent` in `protocol_middleware` extensions across authenticated POST handlers and throttled redundant `last_seen_at` writes within 15s.
+- **Bracketed IPv6 Host Literals & `/join.txt` Gist URLs (`net.rs`, `templates.rs`):** Added strict bracketed IPv6 parsing in `normalize_public_url` and `validate_host_header` and aligned `/join.txt` Gist proof URLs to `https://gist.github.com/<HANDLE>/<ID>`.
+
 ## [2.8.0] - 2026-12-06
 
 ### Added

@@ -2015,6 +2015,7 @@ pub async fn safe_fetch_streaming(
         }
 
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host_unbracketed, &resolved)
             .connect_timeout(Duration::from_secs(connect_timeout_s))
