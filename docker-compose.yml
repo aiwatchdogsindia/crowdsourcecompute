@@ -79,13 +79,14 @@ services:
       - ALL
     cap_add:
       - CHOWN
+      - DAC_READ_SEARCH
     security_opt:
       - no-new-privileges:true
     read_only: true
     pids_limit: 32
     mem_limit: 64m
     cpus: "0.25"
-    entrypoint: ["chown", "-R", "1000:1000", "/data", "/config"]
+    entrypoint: ["sh", "-c", "for d in /data /config; do [ \"$$(stat -c %u:%g \"$$d\")\" = '1000:1000' ] || chown 1000:1000 \"$$d\"; done"]
     volumes:
       - caddy_data:/data
       - caddy_config:/config

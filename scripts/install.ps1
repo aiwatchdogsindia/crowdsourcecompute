@@ -63,6 +63,13 @@ $Repo = if ($env:CSC_REPO) { $env:CSC_REPO } else { "aiwatchdogsindia/crowdsourc
 $Version = if ($env:CSC_VERSION) { $env:CSC_VERSION } else { "latest" }
 $BinDir = if ($env:CSC_BIN_DIR) { $env:CSC_BIN_DIR } else { Join-Path $env:LOCALAPPDATA "crowdsourcecompute\bin" }
 
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo -match '\.\.') {
+    throw "REFUSED: invalid CSC_REPO '$Repo' (expected owner/repo using [A-Za-z0-9._-])."
+}
+if ($Version -ne "latest" -and ($Version -notmatch '^[A-Za-z0-9._+-]+$' -or $Version.StartsWith("-") -or $Version -match '\.\.')) {
+    throw "REFUSED: invalid CSC_VERSION '$Version' (expected 'latest' or a valid release tag such as v2.9.0)."
+}
+
 $Archive = "crowdsourcecompute-x86_64-pc-windows-msvc.zip"
 if ($Version -eq "latest") {
     $BaseUrl = "https://github.com/$Repo/releases/latest/download"

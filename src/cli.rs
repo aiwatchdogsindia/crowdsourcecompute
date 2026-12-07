@@ -1306,9 +1306,9 @@ pub async fn run() -> Result<u8, String> {
         Commands::Fingerprint { target } => {
             let trimmed = target.trim();
             let looks_like_url = trimmed.contains("://")
-                || trimmed.len() >= 5
-                    && (trimmed[..5].eq_ignore_ascii_case("http:")
-                        || trimmed[..5].eq_ignore_ascii_case("file:"));
+                || trimmed.as_bytes().get(..5).is_some_and(|b| {
+                    b.eq_ignore_ascii_case(b"http:") || b.eq_ignore_ascii_case(b"file:")
+                });
             if looks_like_url {
                 let allow_loopback = !CSC_CRYPTO.is_strict_production_env()
                     && !matches!(

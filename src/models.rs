@@ -1284,7 +1284,12 @@ pub fn is_safe_fetch_url(raw: &str) -> bool {
     }
     // Reject non-canonical numeric host literals (hex/octal/decimal/short IPv4 such as
     // 0x7f000001, 2130706433, 127.1) BEFORE Url::parse normalizes them to 127.0.0.1.
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    // Use UTF-8-safe byte-slice prefix checks (`VB2-CSC-H02`).
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
         return false;
     }
     let after_scheme = &trimmed[7..];
@@ -1585,6 +1590,226 @@ fn path_matches_allowed_pattern(fpath: &str, pattern: &str) -> bool {
     fpath == p
 }
 
+fn unquote_diff_path_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        // Preserve unrecognized/octal escapes with `\` so illegal-syntax checks
+                        // fail closed rather than silently mangling paths.
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_diff_git_header_paths(rest: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(unquote_diff_path_token(&rest[start..i]));
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            tokens.push(rest[start..i].to_string());
+        }
+    }
+    tokens
+}
+
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    // Format: `@@ -old_start[,old_count] +new_start[,new_count] @@...`
+    let after = line.strip_prefix("@@ ")?;
+    let end = after.find(" @@")?;
+    let header = &after[..end];
+    let mut old_count = 1usize;
+    let mut new_count = 1usize;
+    let mut saw_old = false;
+    let mut saw_new = false;
+    for part in header.split_whitespace() {
+        if let Some(rest) = part.strip_prefix('-') {
+            saw_old = true;
+            if let Some((_, cnt)) = rest.split_once(',') {
+                old_count = cnt.parse().ok()?;
+            }
+        } else if let Some(rest) = part.strip_prefix('+') {
+            saw_new = true;
+            if let Some((_, cnt)) = rest.split_once(',') {
+                new_count = cnt.parse().ok()?;
+            }
+        }
+    }
+    if saw_old && saw_new {
+        Some((old_count, new_count))
+    } else {
+        None
+    }
+}
+
+fn validate_patch_path(
+    raw_path: &str,
+    strip_ab_prefix: bool,
+    allowed_paths: &[String],
+    seen_violations: &mut HashSet<String>,
+    violations: &mut Vec<String>,
+) {
+    let cleaned = unquote_diff_path_token(raw_path.split('\t').next().unwrap_or(raw_path));
+    if cleaned == "/dev/null" {
+        return;
+    }
+    let rel = if strip_ab_prefix {
+        cleaned
+            .strip_prefix("a/")
+            .or_else(|| cleaned.strip_prefix("b/"))
+            .unwrap_or(&cleaned)
+    } else {
+        cleaned.as_str()
+    };
+    let has_illegal_syntax = rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.contains(':')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == ".." || seg == "." || seg == ".git");
+    if has_illegal_syntax {
+        let msg = format!(
+            "illegal artifact.patch path '{rel}' (no absolute, backslash, NUL, '.git', or '..' paths)"
+        );
+        if seen_violations.insert(msg.clone()) {
+            violations.push(msg);
+        }
+        return;
+    }
+    if !allowed_paths
+        .iter()
+        .any(|p| path_matches_allowed_pattern(rel, p))
+    {
+        let msg = format!("artifact.patch path '{rel}' is outside allowed_paths {allowed_paths:?}");
+        if seen_violations.insert(msg.clone()) {
+            violations.push(msg);
+        }
+    }
+}
+
+fn check_patch_allowed_paths(patch: &str, allowed_paths: &[String], violations: &mut Vec<String>) {
+    let mut seen_violations: HashSet<String> = HashSet::new();
+    let mut old_rem: usize = 0;
+    let mut new_rem: usize = 0;
+
+    for raw_line in patch.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            old_rem = 0;
+            new_rem = 0;
+            for tok in parse_diff_git_header_paths(rest) {
+                validate_patch_path(&tok, true, allowed_paths, &mut seen_violations, violations);
+            }
+            continue;
+        }
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with(' ') {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('-') && !line.starts_with("--- ") {
+                old_rem = old_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('+') && !line.starts_with("+++ ") {
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('\\') {
+                continue;
+            }
+            // Inside a hunk, a line starting with `--- ` / `+++ ` can be a removed `-- ` or added
+            // `++ ` code line if that side still expects lines; otherwise fall through as a header.
+            if line.starts_with("--- ") && old_rem > 0 {
+                old_rem -= 1;
+                continue;
+            }
+            if line.starts_with("+++ ") && new_rem > 0 {
+                new_rem -= 1;
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+
+        if let Some((oc, nc)) = parse_hunk_counts(line) {
+            old_rem = oc;
+            new_rem = nc;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            validate_patch_path(rest, true, allowed_paths, &mut seen_violations, violations);
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            validate_patch_path(rest, true, allowed_paths, &mut seen_violations, violations);
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            validate_patch_path(rest, false, allowed_paths, &mut seen_violations, violations);
+        } else if let Some(mode_rest) = line
+            .strip_prefix("new file mode ")
+            .or_else(|| line.strip_prefix("old mode "))
+            .or_else(|| line.strip_prefix("new mode "))
+            .or_else(|| line.strip_prefix("deleted file mode "))
+        {
+            if mode_rest.trim() == "120000" {
+                let msg = "artifact.patch symlink mode change (120000) is forbidden".to_string();
+                if seen_violations.insert(msg.clone()) {
+                    violations.push(msg);
+                }
+            }
+        }
+    }
+}
+
 pub fn check_submission_policies(
     policies: &Policies,
     unit_constraints: &Value,
@@ -1704,6 +1929,14 @@ pub fn check_submission_policies_with_context(
         }
     }
 
+    // Static `allowed_paths` & symlink-mode enforcement on unified diffs in `artifact.patch`
+    // (`VB2-CSC-M02`) so out-of-scope or traversal diffs are blocked before verifier execution.
+    if !allowed_paths.is_empty() {
+        if let Some(patch_text) = submission.artifact.get("patch").and_then(|v| v.as_str()) {
+            check_patch_allowed_paths(patch_text, &allowed_paths, &mut violations);
+        }
+    }
+
     let mut all_strings = Vec::new();
     collect_strings(&submission.artifact, &mut all_strings);
     let joined = all_strings.join("\n");
@@ -1725,7 +1958,7 @@ pub fn check_submission_policies_with_context(
                 ("us_ssn", Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap()),
                 (
                     "tax_id_alphanumeric",
-                    Regex::new(r"\b[A-Z]{5}\d{4}[A-Z]\b").unwrap(),
+                    Regex::new(r"(?i)\b[A-Z]{5}\d{4}[A-Z]\b").unwrap(),
                 ),
                 (
                     "national_id_12_digit",
@@ -1770,11 +2003,19 @@ pub fn check_submission_policies_with_context(
         }
     }
 
-    // Forbidden code patterns
+    // Forbidden code patterns (check both raw and NFKD/invisible-stripped text, and fail closed
+    // on malformed regex patterns; `VB2-CSC-M02`).
     for pat in &policies.forbidden_code_patterns {
-        if let Ok(re) = Regex::new(pat) {
-            if re.is_match(&joined) {
-                violations.push(format!("forbidden code pattern matched: /{pat}/"));
+        match Regex::new(pat) {
+            Ok(re) => {
+                if re.is_match(&joined) || (check_norm && re.is_match(&normalized_joined)) {
+                    violations.push(format!("forbidden code pattern matched: /{pat}/"));
+                }
+            }
+            Err(err) => {
+                violations.push(format!(
+                    "invalid forbidden_code_patterns regex '/{pat}/': {err}"
+                ));
             }
         }
     }
