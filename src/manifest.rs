@@ -1,9 +1,9 @@
 //! Project manifest (`crowdsourcecompute.json`) loading, validation, DAG cycle checks & scaffolding.
 
 use crate::models::{
-    is_valid_sha256, is_valid_slug, is_valid_unit_id, LeaseDefaults, Policies, ProjectManifest,
-    ScoringConfig, SeedUnit, TrustAnchor, UnitInput, VerificationConfig, DIFFICULTIES, TRANSPORTS,
-    UNIT_KINDS, VERIFICATION_PROFILES,
+    is_safe_fetch_url, is_valid_sha256, is_valid_slug, is_valid_unit_id, LeaseDefaults, Policies,
+    ProjectManifest, ScoringConfig, SeedUnit, TrustAnchor, UnitInput, VerificationConfig,
+    DIFFICULTIES, TRANSPORTS, UNIT_KINDS, VERIFICATION_PROFILES,
 };
 use crate::PROTOCOL_ID;
 use serde_json::json;
@@ -81,8 +81,19 @@ pub fn validate_manifest(
     if !(10..=800).contains(&sum_len) {
         violations.push("summary must be 10-800 chars".to_string());
     }
+    if manifest.tags.len() > 12 {
+        violations.push("tags must contain at most 12 items".to_string());
+    }
+    for (idx, tag) in manifest.tags.iter().enumerate() {
+        if tag.trim().len() > 40 {
+            violations.push(format!("tags[{idx}] must be at most 40 chars"));
+        }
+    }
 
     // Verification config
+    if !(1..=3600).contains(&manifest.verification.timeout_s) {
+        violations.push("verification.timeout_s must be between 1 and 3600".to_string());
+    }
     let prof = manifest.verification.profile.as_str();
     if !VERIFICATION_PROFILES.contains(&prof) {
         violations.push(format!(
@@ -238,6 +249,13 @@ pub fn validate_manifest(
             violations.push(format!("invalid policies.allowed_transports entry '{t}'"));
         }
     }
+    for (idx, pat) in manifest.policies.forbidden_code_patterns.iter().enumerate() {
+        if let Err(err) = regex::Regex::new(pat) {
+            violations.push(format!(
+                "invalid policies.forbidden_code_patterns[{idx}] regex '{pat}': {err}"
+            ));
+        }
+    }
 
     let mut seen_ids = HashSet::new();
     for (idx, u) in manifest.units.iter().enumerate() {
@@ -259,15 +277,22 @@ pub fn validate_manifest(
         if !(5..=200).contains(&ulen) {
             violations.push(format!("unit '{}' title must be 5-200 chars", u.id));
         }
-        if u.instructions.trim().len() < 5 {
-            violations.push(format!(
-                "unit '{}' instructions must be at least 5 chars",
-                u.id
-            ));
+        let instr_len = u.instructions.trim().len();
+        if !(5..=8000).contains(&instr_len) {
+            violations.push(format!("unit '{}' instructions must be 5-8000 chars", u.id));
         }
         for (j, inp) in u.inputs.iter().enumerate() {
             if inp.name.trim().is_empty() {
                 violations.push(format!("unit '{}' inputs[{j}].name is required", u.id));
+            }
+            if let Some(ref raw_url) = inp.url {
+                let trimmed_url = raw_url.trim();
+                if !trimmed_url.is_empty() && !is_safe_fetch_url(trimmed_url) {
+                    violations.push(format!(
+                        "unit '{}' inputs[{j}].url is not a safe public HTTP(S) URL",
+                        u.id
+                    ));
+                }
             }
             if let Some(ref sha) = inp.sha256 {
                 if !is_valid_sha256(sha) {
@@ -342,7 +367,7 @@ pub fn scaffold_manifest(
                 command: Some(vec![
                     "sh".into(),
                     "-c".into(),
-                    "grep -q '\"tests_passed\":true' \"$CSC_ARTIFACT_PATH\" && printf '{\"verdict\":\"accepted\",\"notes\":\"Verified patch\"}\\n' || { printf '{\"verdict\":\"rejected\",\"notes\":\"tests_passed must be true\"}\\n'; exit 1; }".into(),
+                    "if command -v python3 >/dev/null 2>&1; then python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding=\"utf-8\")); sys.exit(0 if isinstance(d,dict) and d.get(\"tests_passed\") is True else 1)' \"$CSC_ARTIFACT_PATH\"; elif command -v jq >/dev/null 2>&1; then jq -e 'type == \"object\" and .tests_passed == true' \"$CSC_ARTIFACT_PATH\" >/dev/null 2>&1; else printf '{\"verdict\":\"fault\",\"notes\":\"python3 or jq required for structured JSON verification\"}\\n'; exit 1; fi && printf '{\"verdict\":\"accepted\",\"notes\":\"Verified patch\"}\\n' || { printf '{\"verdict\":\"rejected\",\"notes\":\"tests_passed must be boolean true\"}\\n'; exit 1; }".into(),
                 ]),
                 timeout_s: 120,
                 quorum_size: 3,
@@ -388,7 +413,7 @@ pub fn scaffold_manifest(
                 command: Some(vec![
                     "sh".into(),
                     "-c".into(),
-                    "grep -q '\"proof\":\"[^\"]' \"$CSC_ARTIFACT_PATH\" && ! grep -q sorry \"$CSC_ARTIFACT_PATH\" && printf '{\"verdict\":\"accepted\",\"notes\":\"Kernel check passed\"}\\n' || { printf '{\"verdict\":\"rejected\",\"notes\":\"Empty proof or contains sorry\"}\\n'; exit 1; }".into(),
+                    "if command -v python3 >/dev/null 2>&1; then python3 -c 'import json,re,sys; d=json.load(open(sys.argv[1],encoding=\"utf-8\")); p=d.get(\"proof\") if isinstance(d,dict) else None; sys.exit(0 if isinstance(p,str) and p.strip() and not re.search(r\"\\b(?:sorry|axiom|admit)\\b\", p) else 1)' \"$CSC_ARTIFACT_PATH\"; elif command -v jq >/dev/null 2>&1; then jq -e 'type == \"object\" and (.proof | type == \"string\") and ((.proof | gsub(\"^\\\\s+|\\\\s+$\"; \"\")) | length > 0) and ((.proof | test(\"\\\\b(sorry|axiom|admit)\\\\b\")) | not)' \"$CSC_ARTIFACT_PATH\" >/dev/null 2>&1; else printf '{\"verdict\":\"fault\",\"notes\":\"python3 or jq required for structured JSON verification\"}\\n'; exit 1; fi && printf '{\"verdict\":\"accepted\",\"notes\":\"Kernel check passed\"}\\n' || { printf '{\"verdict\":\"rejected\",\"notes\":\"Empty proof or contains sorry/axiom/admit\"}\\n'; exit 1; }".into(),
                 ]),
                 timeout_s: 300,
                 quorum_size: 3,

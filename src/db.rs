@@ -13,16 +13,17 @@ use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgValueFormat};
 #[cfg(feature = "postgres")]
 use sqlx::{Column, Row, TypeInfo, ValueRef};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "postgres")]
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "postgres")]
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 /// Default SQLite `PRAGMA wal_autocheckpoint` page threshold (SQLite default: 1000 pages).
@@ -1254,17 +1255,28 @@ pub fn ensure_private_dir(parent: &Path, create_dir: bool) -> Result<(), DbError
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(parent) {
+    let clean_parent = parent.components().as_path();
+    if let Ok(meta) = std::fs::symlink_metadata(clean_parent) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(DbError::PathSecurity(format!(
                 "Refusing non-directory or symlink SQLite directory: {}",
-                parent.display()
+                clean_parent.display()
             )));
         }
+        // Do NOT chmod pre-existing parent directories (e.g. `.`, `$HOME`, `/tmp`, or shared
+        // project folders when `CSC_DB_PATH=./crowdsourcecompute.db`): SQLite DB + WAL/SHM files
+        // are still enforced `0600` individually, while newly created directories get `0700`.
         #[cfg(unix)]
         if create_dir {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                tracing::warn!(
+                    path = %clean_parent.display(),
+                    mode = format_args!("{mode:04o}"),
+                    "Pre-existing SQLite parent directory has group/other permissions; leaving directory mode unchanged (DB and WAL/SHM files are still secured 0600)"
+                );
+            }
         }
         return Ok(());
     }
@@ -1274,12 +1286,12 @@ pub fn ensure_private_dir(parent: &Path, create_dir: bool) -> Result<(), DbError
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
-            builder.create(parent)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            builder.create(clean_parent)?;
+            let _ = std::fs::set_permissions(clean_parent, std::fs::Permissions::from_mode(0o700));
         }
         #[cfg(not(unix))]
         {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(clean_parent)?;
         }
     }
     Ok(())
@@ -1363,15 +1375,213 @@ pub fn ensure_sqlite_wal_sidecars_mode_0600(path: &Path) -> Result<(), DbError> 
     Ok(())
 }
 
-#[inline]
-fn run_blocking_sqlite<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
+struct FlightCancelState {
+    handle: Option<rusqlite::InterruptHandle>,
+    cancelled: bool,
+}
+
+/// Drop guard held on the async task driving a `spawn_blocking` SQLite operation.
+/// If the caller cancels or times out the async future, `Drop` immediately calls
+/// `sqlite3_interrupt()` on the active connection so the blocking thread aborts
+/// cleanly instead of turning into a wedged zombie query.
+struct CancelOnDrop {
+    slot: Arc<parking_lot::Mutex<FlightCancelState>>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let mut st = self.slot.lock();
+        st.cancelled = true;
+        if let Some(ref handle) = st.handle {
+            handle.interrupt();
+        }
     }
+}
+
+/// Inner drop guard placed on the `spawn_blocking` stack to atomically disarm
+/// `FlightCancelState.handle` BEFORE the underlying SQLite connection is returned
+/// to the pool or unlocked for the next borrower.
+struct ClearCancelSlotOnDrop {
+    slot: Arc<parking_lot::Mutex<FlightCancelState>>,
+}
+
+impl Drop for ClearCancelSlotOnDrop {
+    fn drop(&mut self) {
+        let mut st = self.slot.lock();
+        st.handle = None;
+    }
+}
+
+struct SqliteTxGuard {
+    conn: Option<OwnedMutexGuard<rusqlite::Connection>>,
+    rollback_on_drop: bool,
+}
+
+impl SqliteTxGuard {
+    fn into_inner(mut self) -> OwnedMutexGuard<rusqlite::Connection> {
+        self.rollback_on_drop = false;
+        self.conn.take().expect("SqliteTxGuard missing connection")
+    }
+
+    fn rollback_now_blocking(&mut self) {
+        self.rollback_on_drop = false;
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+impl Drop for SqliteTxGuard {
+    fn drop(&mut self) {
+        if self.rollback_on_drop {
+            if let Some(conn) = self.conn.take() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                    });
+                } else {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+            }
+        }
+    }
+}
+
+async fn run_cancellable_sqlite_begin(
+    conn: OwnedMutexGuard<rusqlite::Connection>,
+) -> Result<OwnedMutexGuard<rusqlite::Connection>, DbError> {
+    let cancel_slot = Arc::new(parking_lot::Mutex::new(FlightCancelState {
+        handle: Some(conn.get_interrupt_handle()),
+        cancelled: false,
+    }));
+    let _cancel_guard = CancelOnDrop {
+        slot: Arc::clone(&cancel_slot),
+    };
+    let cancel_slot_bg = Arc::clone(&cancel_slot);
+    let (tx_out, rx_out) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let mut tx_guard = SqliteTxGuard {
+            conn: Some(conn),
+            rollback_on_drop: false,
+        };
+        let clear_cancel = ClearCancelSlotOnDrop {
+            slot: cancel_slot_bg,
+        };
+        if clear_cancel.slot.lock().cancelled {
+            return;
+        }
+        let res = tx_guard
+            .conn
+            .as_ref()
+            .expect("SQLite write connection missing")
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(map_sqlite_err);
+        drop(clear_cancel);
+        if res.is_ok() {
+            tx_guard.rollback_on_drop = true;
+        }
+        if let Err((mut tx_guard, _)) = tx_out.send((tx_guard, res)) {
+            if tx_guard.rollback_on_drop {
+                tx_guard.rollback_now_blocking();
+            }
+        }
+    });
+    match rx_out.await {
+        Ok((tx_guard, Ok(()))) => Ok(tx_guard.into_inner()),
+        Ok((mut tx_guard, Err(e))) => {
+            tx_guard.rollback_on_drop = false;
+            Err(e)
+        }
+        Err(_) => Err(DbError::Sqlite(
+            "SQLite transaction begin task failed".to_string(),
+        )),
+    }
+}
+
+async fn run_cancellable_sqlite_tx_op<T, F>(
+    conn: OwnedMutexGuard<rusqlite::Connection>,
+    op: F,
+    is_commit: bool,
+) -> Result<(OwnedMutexGuard<rusqlite::Connection>, Result<T, DbError>), DbError>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> Result<T, DbError> + Send + 'static,
+{
+    let cancel_slot = Arc::new(parking_lot::Mutex::new(FlightCancelState {
+        handle: Some(conn.get_interrupt_handle()),
+        cancelled: false,
+    }));
+    let _cancel_guard = CancelOnDrop {
+        slot: Arc::clone(&cancel_slot),
+    };
+    let cancel_slot_bg = Arc::clone(&cancel_slot);
+    let (tx_out, rx_out) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let mut tx_guard = SqliteTxGuard {
+            conn: Some(conn),
+            rollback_on_drop: true,
+        };
+        let clear_cancel = ClearCancelSlotOnDrop {
+            slot: cancel_slot_bg,
+        };
+        if clear_cancel.slot.lock().cancelled {
+            drop(clear_cancel);
+            tx_guard.rollback_now_blocking();
+            return;
+        }
+        let res = op(tx_guard
+            .conn
+            .as_ref()
+            .expect("SQLite write connection missing"));
+        drop(clear_cancel);
+        if is_commit && res.is_ok() {
+            tx_guard.rollback_on_drop = false;
+        }
+        if let Err((mut tx_guard, _)) = tx_out.send((tx_guard, res)) {
+            if tx_guard.rollback_on_drop {
+                tx_guard.rollback_now_blocking();
+            }
+        }
+    });
+    match rx_out.await {
+        Ok((tx_guard, res)) => Ok((tx_guard.into_inner(), res)),
+        Err(_) => Err(DbError::Sqlite(
+            "SQLite transaction blocking task failed".to_string(),
+        )),
+    }
+}
+
+async fn run_cancellable_sqlite_mutex_query(
+    conn_mutex: &Arc<Mutex<rusqlite::Connection>>,
+    sql: &str,
+    params: &[DbValue],
+) -> Result<Vec<DbRow>, DbError> {
+    let conn = Arc::clone(conn_mutex).lock_owned().await;
+    let cancel_slot = Arc::new(parking_lot::Mutex::new(FlightCancelState {
+        handle: Some(conn.get_interrupt_handle()),
+        cancelled: false,
+    }));
+    let _cancel_guard = CancelOnDrop {
+        slot: Arc::clone(&cancel_slot),
+    };
+    let cancel_slot_bg = Arc::clone(&cancel_slot);
+    let sql_owned = sql.to_string();
+    let params_owned = params.to_vec();
+    let join = tokio::task::spawn_blocking(move || {
+        // Declare `conn_holder` BEFORE `clear_cancel` so `clear_cancel` drops first
+        // and disarms the interrupt handle before `conn_holder` unlocks the mutex.
+        let conn_holder = conn;
+        let clear_cancel = ClearCancelSlotOnDrop {
+            slot: cancel_slot_bg,
+        };
+        if clear_cancel.slot.lock().cancelled {
+            return Err(DbError::Sqlite("SQLite query cancelled".to_string()));
+        }
+        let mut stmt = conn_holder.prepare(&sql_owned).map_err(map_sqlite_err)?;
+        sqlite_rows_from_stmt(&mut stmt, &params_owned)
+    });
+    join.await
+        .map_err(|e| DbError::Sqlite(format!("SQLite read blocking task failed: {e}")))?
 }
 
 // ---------------------------------------------------------------------------
@@ -2384,13 +2594,142 @@ pub fn translate_sql_for_postgres(sql: &str) -> Option<String> {
 // Dual Backend Database Engine (PostgreSQL + SQLite WAL)
 // ---------------------------------------------------------------------------
 
+struct IdleSqlitePool {
+    semaphore: Arc<Semaphore>,
+    idle: parking_lot::Mutex<VecDeque<rusqlite::Connection>>,
+    capacity: usize,
+}
+
+impl IdleSqlitePool {
+    fn new(conns: Vec<rusqlite::Connection>) -> Arc<Self> {
+        let capacity = conns.len();
+        Arc::new(Self {
+            semaphore: Arc::new(Semaphore::new(capacity)),
+            idle: parking_lot::Mutex::new(VecDeque::from(conns)),
+            capacity,
+        })
+    }
+
+    async fn query_all(
+        self: &Arc<Self>,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<Vec<DbRow>, DbError> {
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| DbError::Sqlite("SQLite read pool closed".to_string()))?;
+        let conn = self
+            .idle
+            .lock()
+            .pop_front()
+            .ok_or_else(|| DbError::Sqlite("SQLite read pool exhausted".to_string()))?;
+        let cancel_slot = Arc::new(parking_lot::Mutex::new(FlightCancelState {
+            handle: Some(conn.get_interrupt_handle()),
+            cancelled: false,
+        }));
+        let _cancel_guard = CancelOnDrop {
+            slot: Arc::clone(&cancel_slot),
+        };
+        let cancel_slot_bg = Arc::clone(&cancel_slot);
+        let pool_bg = Arc::clone(self);
+        let sql_owned = sql.to_string();
+        let params_owned = params.to_vec();
+
+        struct ReturnReadConnGuard {
+            conn: Option<rusqlite::Connection>,
+            pool: Arc<IdleSqlitePool>,
+            cancel_slot: Arc<parking_lot::Mutex<FlightCancelState>>,
+            // Dropped AFTER `Drop::drop` finishes, ensuring `conn` is back in `idle` before
+            // waking the next semaphore waiter.
+            _permit: OwnedSemaphorePermit,
+        }
+
+        impl Drop for ReturnReadConnGuard {
+            fn drop(&mut self) {
+                {
+                    let mut st = self.cancel_slot.lock();
+                    st.handle = None;
+                }
+                if let Some(conn) = self.conn.take() {
+                    self.pool.idle.lock().push_back(conn);
+                }
+            }
+        }
+
+        let join = tokio::task::spawn_blocking(move || {
+            let guard = ReturnReadConnGuard {
+                conn: Some(conn),
+                pool: pool_bg,
+                cancel_slot: cancel_slot_bg,
+                _permit: permit,
+            };
+            if guard.cancel_slot.lock().cancelled {
+                return Err(DbError::Sqlite("SQLite query cancelled".to_string()));
+            }
+            let conn_ref = guard
+                .conn
+                .as_ref()
+                .expect("SQLite pooled connection missing");
+            let mut stmt = conn_ref.prepare(&sql_owned).map_err(map_sqlite_err)?;
+            sqlite_rows_from_stmt(&mut stmt, &params_owned)
+        });
+        join.await
+            .map_err(|e| DbError::Sqlite(format!("SQLite read blocking task failed: {e}")))?
+    }
+}
+
+#[derive(Clone)]
+enum SqliteReadPoolKind {
+    IdlePool {
+        pool: Arc<IdleSqlitePool>,
+        health_conn: Arc<Mutex<rusqlite::Connection>>,
+    },
+    SharedSingle(Arc<Mutex<rusqlite::Connection>>),
+}
+
+/// Idle-connection SQLite read pool supporting cancellable queries and a dedicated fast-path
+/// liveness connection for file-backed WAL databases.
+#[derive(Clone)]
+pub struct SqliteReadPool {
+    kind: SqliteReadPoolKind,
+}
+
+impl SqliteReadPool {
+    fn len(&self) -> usize {
+        match &self.kind {
+            SqliteReadPoolKind::IdlePool { pool, .. } => pool.capacity,
+            SqliteReadPoolKind::SharedSingle(_) => 1,
+        }
+    }
+
+    async fn query_all(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbError> {
+        match &self.kind {
+            SqliteReadPoolKind::IdlePool { pool, .. } => pool.query_all(sql, params).await,
+            SqliteReadPoolKind::SharedSingle(conn) => {
+                run_cancellable_sqlite_mutex_query(conn, sql, params).await
+            }
+        }
+    }
+
+    async fn health_check(&self) -> bool {
+        let conn = match &self.kind {
+            SqliteReadPoolKind::IdlePool { health_conn, .. } => health_conn,
+            SqliteReadPoolKind::SharedSingle(conn) => conn,
+        };
+        run_cancellable_sqlite_mutex_query(conn, "SELECT 1 AS ok", &[])
+            .await
+            .ok()
+            .is_some_and(|rows| !rows.is_empty())
+    }
+}
+
 #[derive(Clone)]
 pub enum DbBackend {
     Sqlite {
         path: PathBuf,
-        write_conn: Arc<Mutex<rusqlite::Connection>>,
-        read_conns: Arc<Vec<Arc<Mutex<rusqlite::Connection>>>>,
-        read_cursor: Arc<AtomicUsize>,
+        write_conn: Option<Arc<Mutex<rusqlite::Connection>>>,
+        read_pool: SqliteReadPool,
     },
     #[cfg(feature = "postgres")]
     Postgres { pool: PgPool, redacted_url: String },
@@ -2767,8 +3106,9 @@ pub struct DbTx<'a> {
 
 enum DbTxInner<'a> {
     Sqlite {
-        guard: MutexGuard<'a, rusqlite::Connection>,
+        guard: Option<OwnedMutexGuard<rusqlite::Connection>>,
         committed: bool,
+        _marker: PhantomData<&'a Database>,
     },
     #[cfg(feature = "postgres")]
     Postgres {
@@ -2780,11 +3120,20 @@ enum DbTxInner<'a> {
 impl Drop for DbTx<'_> {
     fn drop(&mut self) {
         #[allow(irrefutable_let_patterns)]
-        if let DbTxInner::Sqlite { guard, committed } = &mut self.inner {
+        if let DbTxInner::Sqlite {
+            guard, committed, ..
+        } = &mut self.inner
+        {
             if !*committed {
-                run_blocking_sqlite(|| {
-                    let _ = guard.execute_batch("ROLLBACK;");
-                });
+                if let Some(conn) = guard.take() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                        });
+                    } else {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                    }
+                }
             }
         }
     }
@@ -2879,7 +3228,21 @@ impl<'a> DbTx<'a> {
     pub async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbError> {
         match &mut self.inner {
             DbTxInner::Sqlite { guard, .. } => {
-                run_blocking_sqlite(|| sqlite_execute_on_conn(guard, sql, params))
+                let conn = guard.take().ok_or_else(|| {
+                    DbError::Sqlite(
+                        "SQLite transaction was already closed or cancelled".to_string(),
+                    )
+                })?;
+                let sql_owned = sql.to_string();
+                let params_owned = params.to_vec();
+                let (conn, res) = run_cancellable_sqlite_tx_op(
+                    conn,
+                    move |c| sqlite_execute_on_conn(c, &sql_owned, &params_owned),
+                    false,
+                )
+                .await?;
+                *guard = Some(conn);
+                res
             }
             #[cfg(feature = "postgres")]
             DbTxInner::Postgres { tx, abort_state } => {
@@ -2915,10 +3278,26 @@ impl<'a> DbTx<'a> {
         params: &[DbValue],
     ) -> Result<Vec<DbRow>, DbError> {
         match &mut self.inner {
-            DbTxInner::Sqlite { guard, .. } => run_blocking_sqlite(|| {
-                let mut stmt = guard.prepare(sql).map_err(map_sqlite_err)?;
-                sqlite_rows_from_stmt(&mut stmt, params)
-            }),
+            DbTxInner::Sqlite { guard, .. } => {
+                let conn = guard.take().ok_or_else(|| {
+                    DbError::Sqlite(
+                        "SQLite transaction was already closed or cancelled".to_string(),
+                    )
+                })?;
+                let sql_owned = sql.to_string();
+                let params_owned = params.to_vec();
+                let (conn, res) = run_cancellable_sqlite_tx_op(
+                    conn,
+                    move |c| {
+                        let mut stmt = c.prepare(&sql_owned).map_err(map_sqlite_err)?;
+                        sqlite_rows_from_stmt(&mut stmt, &params_owned)
+                    },
+                    false,
+                )
+                .await?;
+                *guard = Some(conn);
+                res
+            }
             #[cfg(feature = "postgres")]
             DbTxInner::Postgres { tx, abort_state } => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
@@ -2970,9 +3349,30 @@ impl<'a> DbTx<'a> {
 
     pub async fn commit(mut self) -> Result<(), DbError> {
         match &mut self.inner {
-            DbTxInner::Sqlite { guard, committed } => {
-                run_blocking_sqlite(|| guard.execute_batch("COMMIT;").map_err(map_sqlite_err))?;
-                *committed = true;
+            DbTxInner::Sqlite {
+                guard, committed, ..
+            } => {
+                let conn = guard.take().ok_or_else(|| {
+                    DbError::Sqlite(
+                        "SQLite transaction was already closed or cancelled".to_string(),
+                    )
+                })?;
+                let (conn, res) = run_cancellable_sqlite_tx_op(
+                    conn,
+                    |c| c.execute_batch("COMMIT;").map_err(map_sqlite_err),
+                    true,
+                )
+                .await?;
+                match res {
+                    Ok(()) => {
+                        *committed = true;
+                        drop(conn);
+                    }
+                    Err(e) => {
+                        *guard = Some(conn);
+                        return Err(e);
+                    }
+                }
             }
             #[cfg(feature = "postgres")]
             DbTxInner::Postgres { tx, abort_state } => {
@@ -3005,7 +3405,7 @@ pub struct DbRead<'a> {
 }
 
 enum DbReadInner<'a> {
-    Sqlite(&'a tokio::sync::Mutex<rusqlite::Connection>),
+    Sqlite(&'a SqliteReadPool),
     #[cfg(feature = "postgres")]
     Postgres(&'a PgPool),
 }
@@ -3017,13 +3417,7 @@ impl<'a> DbRead<'a> {
 
     pub async fn query_all(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbError> {
         match &self.inner {
-            DbReadInner::Sqlite(conn_mutex) => {
-                let guard = conn_mutex.lock().await;
-                run_blocking_sqlite(|| {
-                    let mut stmt = guard.prepare(sql).map_err(map_sqlite_err)?;
-                    sqlite_rows_from_stmt(&mut stmt, params)
-                })
-            }
+            DbReadInner::Sqlite(read_pool) => read_pool.query_all(sql, params).await,
             #[cfg(feature = "postgres")]
             DbReadInner::Postgres(pool) => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
@@ -3152,31 +3546,49 @@ impl Database {
                 )));
             }
             let read_pool_size = policy.sqlite_read_pool_size();
-            let read_conns = run_blocking_sqlite(
-                || -> Result<Vec<Arc<Mutex<rusqlite::Connection>>>, DbError> {
+            let resolved_ro = resolved.clone();
+            let (read_conns, health_conn) = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<rusqlite::Connection>, rusqlite::Connection), DbError> {
                     let mut conns = Vec::with_capacity(read_pool_size);
                     for _ in 0..read_pool_size {
                         let conn = rusqlite::Connection::open_with_flags(
-                            &resolved,
+                            &resolved_ro,
                             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
                         )
                         .map_err(map_sqlite_err)?;
-                        let _ = conn.execute_batch(
-                        "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
-                    );
-                        conns.push(Arc::new(Mutex::new(conn)));
+                        conn.execute_batch(
+                            "PRAGMA busy_timeout=5000; PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
+                        )
+                        .map_err(map_sqlite_err)?;
+                        conns.push(conn);
                     }
-                    Ok(conns)
+                    let health_conn = rusqlite::Connection::open_with_flags(
+                        &resolved_ro,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(map_sqlite_err)?;
+                    health_conn
+                        .execute_batch(
+                            "PRAGMA busy_timeout=5000; PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA cache_size=-1000; PRAGMA temp_store=MEMORY;",
+                        )
+                        .map_err(map_sqlite_err)?;
+                    Ok((conns, health_conn))
                 },
-            )?;
-            let primary = Arc::clone(&read_conns[0]);
+            )
+            .await
+            .map_err(|e| DbError::Sqlite(format!("SQLite read-only open task failed: {e}")))??;
             return Ok(Self {
                 backend: DbBackend::Sqlite {
                     path: resolved,
-                    write_conn: primary,
-                    read_conns: Arc::new(read_conns),
-                    read_cursor: Arc::new(AtomicUsize::new(0)),
+                    write_conn: None,
+                    read_pool: SqliteReadPool {
+                        kind: SqliteReadPoolKind::IdlePool {
+                            pool: IdleSqlitePool::new(read_conns),
+                            health_conn: Arc::new(Mutex::new(health_conn)),
+                        },
+                    },
                 },
                 read_only: true,
                 write_generation: Arc::new(AtomicU64::new(0)),
@@ -3196,56 +3608,83 @@ impl Database {
             .sqlite_wal_autocheckpoint
             .unwrap_or_else(|| policy.sqlite_wal_autocheckpoint());
         let write_pragmas = format!(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous={sync_pragma}; PRAGMA wal_autocheckpoint={wal_autocheckpoint}; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
+            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous={sync_pragma}; PRAGMA wal_autocheckpoint={wal_autocheckpoint}; PRAGMA foreign_keys=ON; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
         );
-        let write_conn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
-            let write_conn = if is_memory {
-                rusqlite::Connection::open_in_memory().map_err(map_sqlite_err)?
-            } else {
-                rusqlite::Connection::open_with_flags(&resolved, open_flags)
-                    .map_err(map_sqlite_err)?
-            };
-            write_conn
-                .execute_batch(&write_pragmas)
-                .map_err(map_sqlite_err)?;
-            Ok(write_conn)
-        })?;
+        let resolved_w = resolved.clone();
+        let write_conn =
+            tokio::task::spawn_blocking(move || -> Result<rusqlite::Connection, DbError> {
+                let write_conn = if is_memory {
+                    rusqlite::Connection::open_in_memory().map_err(map_sqlite_err)?
+                } else {
+                    rusqlite::Connection::open_with_flags(&resolved_w, open_flags)
+                        .map_err(map_sqlite_err)?
+                };
+                write_conn
+                    .execute_batch(&write_pragmas)
+                    .map_err(map_sqlite_err)?;
+                Ok(write_conn)
+            })
+            .await
+            .map_err(|e| DbError::Sqlite(format!("SQLite write open task failed: {e}")))??;
         if !is_memory {
             ensure_sqlite_file_mode_0600(&resolved)?;
             ensure_sqlite_wal_sidecars_mode_0600(&resolved)?;
         }
 
         let write_arc = Arc::new(Mutex::new(write_conn));
-        let read_conns = if is_memory {
-            vec![Arc::clone(&write_arc)]
+        let read_pool = if is_memory {
+            SqliteReadPool {
+                kind: SqliteReadPoolKind::SharedSingle(Arc::clone(&write_arc)),
+            }
         } else {
             let read_pool_size = policy.sqlite_read_pool_size();
-            run_blocking_sqlite(
-                || -> Result<Vec<Arc<Mutex<rusqlite::Connection>>>, DbError> {
+            let resolved_r = resolved.clone();
+            let (read_conns, health_conn) = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<rusqlite::Connection>, rusqlite::Connection), DbError> {
                     let mut conns = Vec::with_capacity(read_pool_size);
                     for _ in 0..read_pool_size {
                         let rconn = rusqlite::Connection::open_with_flags(
-                            &resolved,
+                            &resolved_r,
                             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
                         )
                         .map_err(map_sqlite_err)?;
-                        let _ = rconn.execute_batch(
-                        "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
-                    );
-                        conns.push(Arc::new(Mutex::new(rconn)));
+                        rconn
+                            .execute_batch(
+                                "PRAGMA busy_timeout=5000; PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        conns.push(rconn);
                     }
-                    Ok(conns)
+                    let health_conn = rusqlite::Connection::open_with_flags(
+                        &resolved_r,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(map_sqlite_err)?;
+                    health_conn
+                        .execute_batch(
+                            "PRAGMA busy_timeout=5000; PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA cache_size=-1000; PRAGMA temp_store=MEMORY;",
+                        )
+                        .map_err(map_sqlite_err)?;
+                    Ok((conns, health_conn))
                 },
-            )?
+            )
+            .await
+            .map_err(|e| DbError::Sqlite(format!("SQLite read-pool open task failed: {e}")))??;
+            SqliteReadPool {
+                kind: SqliteReadPoolKind::IdlePool {
+                    pool: IdleSqlitePool::new(read_conns),
+                    health_conn: Arc::new(Mutex::new(health_conn)),
+                },
+            }
         };
 
         Ok(Self {
             backend: DbBackend::Sqlite {
                 path: resolved,
-                write_conn: write_arc,
-                read_conns: Arc::new(read_conns),
-                read_cursor: Arc::new(AtomicUsize::new(0)),
+                write_conn: Some(write_arc),
+                read_pool,
             },
             read_only: false,
             write_generation: Arc::new(AtomicU64::new(0)),
@@ -3349,7 +3788,7 @@ impl Database {
 
     pub fn sqlite_read_pool_len(&self) -> usize {
         match &self.backend {
-            DbBackend::Sqlite { read_conns, .. } => read_conns.len(),
+            DbBackend::Sqlite { read_pool, .. } => read_pool.len(),
             #[cfg(feature = "postgres")]
             DbBackend::Postgres { .. } => 0,
         }
@@ -3357,17 +3796,10 @@ impl Database {
 
     pub async fn read(&self) -> DbRead<'_> {
         match &self.backend {
-            DbBackend::Sqlite {
-                read_conns,
-                read_cursor,
-                ..
-            } => {
-                let idx = read_cursor.fetch_add(1, Ordering::Relaxed) % read_conns.len();
-                DbRead {
-                    inner: DbReadInner::Sqlite(&read_conns[idx]),
-                    is_postgres: false,
-                }
-            }
+            DbBackend::Sqlite { read_pool, .. } => DbRead {
+                inner: DbReadInner::Sqlite(read_pool),
+                is_postgres: false,
+            },
             #[cfg(feature = "postgres")]
             DbBackend::Postgres { pool, .. } => DbRead {
                 inner: DbReadInner::Postgres(pool),
@@ -3390,16 +3822,16 @@ impl Database {
         }
         match &self.backend {
             DbBackend::Sqlite { write_conn, .. } => {
-                let guard = write_conn.lock().await;
-                run_blocking_sqlite(|| {
-                    guard
-                        .execute_batch("BEGIN IMMEDIATE;")
-                        .map_err(map_sqlite_err)
-                })?;
+                let Some(write_conn) = write_conn else {
+                    return Err(DbError::ReadOnly);
+                };
+                let conn = Arc::clone(write_conn).lock_owned().await;
+                let guard = run_cancellable_sqlite_begin(conn).await?;
                 Ok(DbTx {
                     inner: DbTxInner::Sqlite {
-                        guard,
+                        guard: Some(guard),
                         committed: false,
+                        _marker: PhantomData,
                     },
                     write_gen: Arc::clone(&self.write_generation),
                     bump_generation,
@@ -3425,12 +3857,18 @@ impl Database {
     }
 
     pub async fn health_check(&self) -> bool {
-        let r = self.read().await;
-        r.query_opt("SELECT 1 AS ok", &[])
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+        match &self.backend {
+            DbBackend::Sqlite { read_pool, .. } => read_pool.health_check().await,
+            #[cfg(feature = "postgres")]
+            DbBackend::Postgres { .. } => {
+                let r = self.read().await;
+                r.query_opt("SELECT 1 AS ok", &[])
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            }
+        }
     }
 
     pub async fn schema_version(&self) -> i64 {

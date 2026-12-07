@@ -10,7 +10,7 @@
 //! - Pluggable custom frontend (`--web-dist` / `CSC_WEB_DIST`) + composable router extensions
 
 use crate::cache::ReadCache;
-use crate::crypto::{constant_time_eq_bytes, CSC_CRYPTO};
+use crate::crypto::constant_time_eq_bytes;
 use crate::manifest::validate_manifest;
 use crate::models::{
     is_valid_slug, normalize_instance_id, AgentRecord, BeatRequest, ClaimRequest,
@@ -1668,7 +1668,9 @@ async fn h_events_stream(
 /// Start the production CrowdsourceCompute Hub server with graceful SIGINT/SIGTERM shutdown,
 /// fail-closed production secret validation, ConnectInfo peer IP capture, and background reaper.
 pub async fn serve_with_config(addr: &str, store: Store, config: HubConfig) -> Result<(), String> {
-    CSC_CRYPTO.validate_production_crypto_secrets_opts(false, false)?;
+    store
+        .crypto
+        .validate_production_crypto_secrets_opts(false, false)?;
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

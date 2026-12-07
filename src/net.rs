@@ -245,8 +245,12 @@ pub fn extract_client_ip(
 
     if peer_trusted {
         if proxy_cfg.trust_cloudflare && peer_is_cloudflare {
+            // Inspect the last (proxy-appended) CF-Connecting-IP header line so a client-spoofed
+            // earlier header line can never win behind multi-header proxies.
             if let Some(ip) = headers
-                .get("cf-connecting-ip")
+                .get_all("cf-connecting-ip")
+                .iter()
+                .next_back()
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_forwarded_ip)
             {
@@ -255,16 +259,28 @@ pub fn extract_client_ip(
         }
         // Prefer X-Forwarded-For (right-to-left skipping trusted proxy hops) over X-Real-IP,
         // because proxies such as AWS ALB, GCP LB, Envoy, and default Caddy append to XFF
-        // without stripping a client-spoofed X-Real-IP header.
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            let parts: Vec<&str> = xff
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
+        // without stripping a client-spoofed X-Real-IP header. Collect tokens across ALL
+        // X-Forwarded-For header lines in order (RFC 9110) before right-to-left traversal.
+        let mut xff_parts: Vec<&str> = Vec::new();
+        for hv in headers.get_all("x-forwarded-for") {
+            match hv.to_str() {
+                Ok(s) => {
+                    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                        xff_parts.push(part);
+                    }
+                }
+                Err(_) => {
+                    // Preserve positional invalidity so a corrupt rightmost header fails closed
+                    // while a corrupt client-supplied left header cannot poison a valid rightmost
+                    // proxy-appended hop.
+                    xff_parts.push("\0");
+                }
+            }
+        }
+        if !xff_parts.is_empty() {
             let mut saw_invalid = false;
             let mut leftmost_valid: Option<IpAddr> = None;
-            for candidate in parts.iter().rev() {
+            for candidate in xff_parts.iter().rev() {
                 if let Some(ip) = parse_forwarded_ip(candidate) {
                     leftmost_valid = Some(ip);
                     if !proxy_cfg.is_trusted_peer(ip) {
@@ -282,7 +298,9 @@ pub fn extract_client_ip(
             }
         }
         if let Some(ip) = headers
-            .get("x-real-ip")
+            .get_all("x-real-ip")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(parse_forwarded_ip)
         {
@@ -294,7 +312,7 @@ pub fn extract_client_ip(
 }
 
 /// Detect whether the request arrived over HTTPS (honoring the rightmost proxy-appended
-/// `X-Forwarded-Proto` entry only from trusted proxies).
+/// `X-Forwarded-Proto` entry across all header lines, only from trusted proxies).
 pub fn is_https_request(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -304,13 +322,26 @@ pub fn is_https_request(
         .map(|sa| proxy_cfg.is_trusted_peer(sa.ip()))
         .unwrap_or(proxy_cfg.trust_proxy);
     if peer_trusted {
-        if let Some(proto) = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.rsplit(',').map(str::trim).find(|part| !part.is_empty()))
-            .map(str::to_ascii_lowercase)
-        {
-            return proto == "https";
+        let mut rightmost_proto: Option<String> = None;
+        let mut corrupt = false;
+        for hv in headers.get_all("x-forwarded-proto") {
+            match hv.to_str() {
+                Ok(s) => {
+                    if let Some(part) = s.rsplit(',').map(str::trim).find(|p| !p.is_empty()) {
+                        rightmost_proto = Some(part.to_ascii_lowercase());
+                        corrupt = false;
+                    }
+                }
+                Err(_) => {
+                    corrupt = true;
+                    rightmost_proto = None;
+                }
+            }
+        }
+        if !corrupt {
+            if let Some(proto) = rightmost_proto {
+                return proto == "https";
+            }
         }
     }
     false
