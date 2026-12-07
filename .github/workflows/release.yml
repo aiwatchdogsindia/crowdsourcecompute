@@ -37,8 +37,11 @@ jobs:
             ext: zip
             musl: false
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
@@ -48,25 +51,32 @@ jobs:
       - name: Build static musl Linux release binary
         if: matrix.musl
         env:
+          TARGET: ${{ matrix.target }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target "${TARGET}"
       - name: Build release binary
         if: ${{ !matrix.musl }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "${TARGET}"
       - name: Package Unix archive
         if: matrix.ext == 'tar.gz'
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          tar -C target/${{ matrix.target }}/release -czf dist/crowdsourcecompute-${{ matrix.target }}.tar.gz crowdsourcecompute
+          tar -C "target/${TARGET}/release" -czf "dist/crowdsourcecompute-${TARGET}.tar.gz" crowdsourcecompute
       - name: Package Windows archive
         if: matrix.ext == 'zip'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path target/${{ matrix.target }}/release/crowdsourcecompute.exe -DestinationPath dist/crowdsourcecompute-${{ matrix.target }}.zip
+          Compress-Archive -Path "target/$env:TARGET/release/crowdsourcecompute.exe" -DestinationPath "dist/crowdsourcecompute-$env:TARGET.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.target }}
@@ -77,6 +87,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
