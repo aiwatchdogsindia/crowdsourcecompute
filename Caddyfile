@@ -13,6 +13,8 @@
         header_up -X-Forwarded-For
         header_up -X-Real-IP
         header_up -CF-Connecting-IP
+        header_up -True-Client-IP
+        header_up -Forwarded
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-Proto {scheme}
         flush_interval -1

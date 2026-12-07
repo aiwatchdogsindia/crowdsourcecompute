@@ -1541,21 +1541,24 @@ pub fn validate_agent_descriptor(agent: &AgentDescriptor) -> Vec<String> {
 }
 
 fn collect_strings(val: &Value, out: &mut Vec<String>) {
-    match val {
-        Value::String(s) => out.push(s.clone()),
-        Value::Number(n) => out.push(n.to_string()),
-        Value::Array(arr) => {
-            for v in arr {
-                collect_strings(v, out);
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::String(s) => out.push(s.clone()),
+            Value::Number(n) => out.push(n.to_string()),
+            Value::Array(arr) => {
+                for v in arr.iter().rev() {
+                    stack.push(v);
+                }
             }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                out.push(k.clone());
-                collect_strings(v, out);
+            Value::Object(map) => {
+                for (k, v) in map.iter().rev() {
+                    out.push(k.clone());
+                    stack.push(v);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -1704,6 +1707,11 @@ pub fn check_submission_policies_with_context(
     let mut all_strings = Vec::new();
     collect_strings(&submission.artifact, &mut all_strings);
     let joined = all_strings.join("\n");
+    // Also check NFKD + invisible/format/combining-mark stripped text so zero-width spaces
+    // (U+200B), soft hyphens (U+00AD), bidi controls, or combining marks cannot bypass PII
+    // or neutral-language policy gates.
+    let normalized_joined = crate::quorum::strip_invisible_and_marks(&joined);
+    let check_norm = normalized_joined != joined;
 
     // PII checks
     if policies.scrub_pii {
@@ -1730,7 +1738,7 @@ pub fn check_submission_policies_with_context(
             ]
         });
         for (label, re) in patterns {
-            if re.is_match(&joined) {
+            if re.is_match(&joined) || (check_norm && re.is_match(&normalized_joined)) {
                 violations.push(format!(
                     "PII policy violation: detected potential {label} in submission artifact"
                 ));
@@ -1754,7 +1762,7 @@ pub fn check_submission_policies_with_context(
             continue;
         }
         if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&low))) {
-            if re.is_match(&joined) {
+            if re.is_match(&joined) || (check_norm && re.is_match(&normalized_joined)) {
                 violations.push(format!(
                     "neutral-language policy violation: forbidden term '{low}' found"
                 ));

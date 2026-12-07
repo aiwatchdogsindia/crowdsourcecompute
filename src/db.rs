@@ -9,17 +9,46 @@
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::Value;
+#[cfg(feature = "postgres")]
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgValueFormat};
+#[cfg(feature = "postgres")]
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "postgres")]
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+#[cfg(feature = "postgres")]
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard};
 use url::Url;
+
+/// Default SQLite `PRAGMA wal_autocheckpoint` page threshold (SQLite default: 1000 pages).
+pub const DEFAULT_SQLITE_WAL_AUTOCHECKPOINT: u32 = 1000;
+/// Maximum allowed SQLite `PRAGMA wal_autocheckpoint` page threshold.
+pub const MAX_SQLITE_WAL_AUTOCHECKPOINT: u32 = 1_000_000;
+
+/// Validate and parse a `PRAGMA wal_autocheckpoint` value (`0..=1_000_000`).
+/// Returns `DEFAULT_SQLITE_WAL_AUTOCHECKPOINT` (`1000`) when unset, blank, or invalid.
+pub fn parse_sqlite_wal_autocheckpoint(raw: Option<&str>) -> u32 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_SQLITE_WAL_AUTOCHECKPOINT;
+    };
+    match s.parse::<u32>() {
+        Ok(pages) if pages <= MAX_SQLITE_WAL_AUTOCHECKPOINT => pages,
+        _ => {
+            tracing::warn!(
+                value = %s,
+                max = MAX_SQLITE_WAL_AUTOCHECKPOINT,
+                default = DEFAULT_SQLITE_WAL_AUTOCHECKPOINT,
+                "Invalid SQLITE_WAL_AUTOCHECKPOINT value (expected integer 0..=1000000); falling back to default"
+            );
+            DEFAULT_SQLITE_WAL_AUTOCHECKPOINT
+        }
+    }
+}
 
 /// Configurable environment-variable prefix and local SQLite naming policy for [`Database`].
 #[derive(Debug, Clone, Copy)]
@@ -78,7 +107,7 @@ impl DbPolicy {
                 .trim()
                 .to_ascii_lowercase()
                 .as_str(),
-            "1" | "true" | "yes"
+            "1" | "true" | "yes" | "on"
         )
     }
 
@@ -220,6 +249,80 @@ impl DbPolicy {
             _ => "NORMAL",
         }
     }
+
+    /// SQLite `PRAGMA wal_autocheckpoint` page threshold (`0..=1_000_000`, default `1000`).
+    ///
+    /// Checks `<PREFIX>_SQLITE_WAL_AUTOCHECKPOINT` first, falling back to
+    /// `CSC_SQLITE_WAL_AUTOCHECKPOINT` and `AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT`.
+    /// Set to `0` when an external WAL replicator such as Litestream v0.5 owns checkpoints.
+    pub fn sqlite_wal_autocheckpoint(&self) -> u32 {
+        let primary = self.var_name("SQLITE_WAL_AUTOCHECKPOINT");
+        let mut candidates = vec![primary.as_str()];
+        if primary != "CSC_SQLITE_WAL_AUTOCHECKPOINT" {
+            candidates.push("CSC_SQLITE_WAL_AUTOCHECKPOINT");
+        }
+        if primary != "AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT" {
+            candidates.push("AIWATCHDOGS_SQLITE_WAL_AUTOCHECKPOINT");
+        }
+        for name in candidates {
+            if let Ok(val) = std::env::var(name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return parse_sqlite_wal_autocheckpoint(Some(trimmed));
+                }
+            }
+        }
+        DEFAULT_SQLITE_WAL_AUTOCHECKPOINT
+    }
+}
+
+/// Explicit configuration options for opening a [`Database`] without mutating process env vars.
+#[derive(Debug, Clone, Default)]
+pub struct DbConfig {
+    pub db_path: Option<PathBuf>,
+    pub database_url: Option<String>,
+    pub read_only: bool,
+    pub require_postgres: bool,
+    /// Optional explicit `PRAGMA wal_autocheckpoint` page threshold (`0..=1_000_000`).
+    /// When `None`, resolved from [`DbPolicy::sqlite_wal_autocheckpoint`] (default `1000`).
+    pub sqlite_wal_autocheckpoint: Option<u32>,
+}
+
+impl DbConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_db_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.db_path = Some(path.into());
+        self
+    }
+
+    pub fn with_database_url(mut self, url: impl Into<String>) -> Self {
+        self.database_url = Some(url.into());
+        self
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn with_require_postgres(mut self, require_postgres: bool) -> Self {
+        self.require_postgres = require_postgres;
+        self
+    }
+
+    /// Set explicit `PRAGMA wal_autocheckpoint` (`0..=1_000_000`; use `0` with Litestream v0.5).
+    pub fn with_sqlite_wal_autocheckpoint(mut self, pages: u32) -> Result<Self, DbError> {
+        if pages > MAX_SQLITE_WAL_AUTOCHECKPOINT {
+            return Err(DbError::Sqlite(format!(
+                "sqlite_wal_autocheckpoint {pages} exceeds maximum allowed value {MAX_SQLITE_WAL_AUTOCHECKPOINT}"
+            )));
+        }
+        self.sqlite_wal_autocheckpoint = Some(pages);
+        Ok(self)
+    }
 }
 
 pub const CSC_DB_POLICY: DbPolicy = DbPolicy::crowdsourcecompute();
@@ -278,6 +381,7 @@ fn map_sqlite_err(err: rusqlite::Error) -> DbError {
     DbError::Sqlite(redact_database_url(&err.to_string()))
 }
 
+#[cfg(feature = "postgres")]
 fn map_sqlx_err(err: sqlx::Error) -> DbError {
     if let sqlx::Error::Database(ref db_err) = err {
         if let Some(code) = db_err.code() {
@@ -287,6 +391,12 @@ fn map_sqlx_err(err: sqlx::Error) -> DbError {
                 }
                 "55P03" | "40P01" | "40001" => {
                     return DbError::TransientLock(redact_database_url(&err.to_string()));
+                }
+                "25P02" => {
+                    return DbError::Postgres(format!(
+                        "PostgreSQL transaction aborted (SQLSTATE 25P02): {}",
+                        redact_database_url(&err.to_string())
+                    ));
                 }
                 _ => {}
             }
@@ -300,31 +410,116 @@ pub fn utc_now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Recursively strip NUL (`\0`) characters so PostgreSQL TEXT/JSONB never fails with UntranslatableCharacter.
-pub fn strip_nul_chars(value: &Value) -> Value {
-    match value {
-        Value::String(s) => {
-            if s.contains('\0') {
-                Value::String(s.replace('\0', ""))
-            } else {
-                Value::String(s.clone())
+/// Return `true` if `value` contains any NUL (`\0`) byte in any string value or object key.
+/// Uses an explicit heap stack so deeply nested JSON can never overflow the call stack.
+pub fn contains_nul_chars(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::String(s) => {
+                if s.contains('\0') {
+                    return true;
+                }
             }
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(strip_nul_chars).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let clean_k = if k.contains('\0') {
-                    k.replace('\0', "")
-                } else {
-                    k.clone()
-                };
-                out.insert(clean_k, strip_nul_chars(v));
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push(item);
+                }
             }
-            Value::Object(out)
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k.contains('\0') {
+                        return true;
+                    }
+                    stack.push(v);
+                }
+            }
+            _ => {}
         }
-        other => other.clone(),
     }
+    false
+}
+
+/// Iteratively strip NUL (`\0`) characters so PostgreSQL TEXT/JSONB never fails with
+/// UntranslatableCharacter.
+///
+/// Security invariants:
+/// - Never lets a `\0`-tainted object key overwrite a clean key (`{"k": 1, "k\0": 2}` preserves
+///   `"k": 1` rather than allowing lexicographical BTreeMap shadowing).
+/// - Uses an explicit heap stack so deeply nested JSON can never overflow the call stack.
+pub fn strip_nul_chars(value: &Value) -> Value {
+    enum Frame<'a> {
+        Visit(&'a Value),
+        BuildArray(usize),
+        BuildObject(Vec<(String, bool)>),
+    }
+
+    let mut stack = vec![Frame::Visit(value)];
+    let mut results: Vec<Value> = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Visit(cur) => match cur {
+                Value::String(s) => {
+                    let cleaned = if s.contains('\0') {
+                        s.replace('\0', "")
+                    } else {
+                        s.clone()
+                    };
+                    results.push(Value::String(cleaned));
+                }
+                Value::Array(arr) => {
+                    stack.push(Frame::BuildArray(arr.len()));
+                    for item in arr.iter().rev() {
+                        stack.push(Frame::Visit(item));
+                    }
+                }
+                Value::Object(map) => {
+                    let mut key_meta = Vec::with_capacity(map.len());
+                    let mut vals = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        let has_nul = k.contains('\0');
+                        let clean_k = if has_nul {
+                            k.replace('\0', "")
+                        } else {
+                            k.clone()
+                        };
+                        key_meta.push((clean_k, has_nul));
+                        vals.push(v);
+                    }
+                    stack.push(Frame::BuildObject(key_meta));
+                    for v in vals.into_iter().rev() {
+                        stack.push(Frame::Visit(v));
+                    }
+                }
+                other => results.push(other.clone()),
+            },
+            Frame::BuildArray(len) => {
+                let start = results.len().saturating_sub(len);
+                let elems: Vec<Value> = results.drain(start..).collect();
+                results.push(Value::Array(elems));
+            }
+            Frame::BuildObject(key_meta) => {
+                let start = results.len().saturating_sub(key_meta.len());
+                let vals: Vec<Value> = results.drain(start..).collect();
+                let mut out = serde_json::Map::with_capacity(key_meta.len());
+                let mut tainted = Vec::new();
+                for ((clean_k, has_nul), val) in key_meta.into_iter().zip(vals) {
+                    if has_nul {
+                        tainted.push((clean_k, val));
+                    } else {
+                        out.insert(clean_k, val);
+                    }
+                }
+                for (clean_k, val) in tainted {
+                    out.entry(clean_k).or_insert(val);
+                }
+                results.push(Value::Object(out));
+            }
+        }
+    }
+
+    results.pop().unwrap_or(Value::Null)
 }
 
 /// Serialize a JSON value strictly (stripping NUL bytes).
@@ -2197,10 +2392,8 @@ pub enum DbBackend {
         read_conns: Arc<Vec<Arc<Mutex<rusqlite::Connection>>>>,
         read_cursor: Arc<AtomicUsize>,
     },
-    Postgres {
-        pool: PgPool,
-        redacted_url: String,
-    },
+    #[cfg(feature = "postgres")]
+    Postgres { pool: PgPool, redacted_url: String },
 }
 
 #[derive(Clone)]
@@ -2406,6 +2599,7 @@ pub fn decode_pg_numeric_binary(bytes: &[u8]) -> DbValue {
     decode_pg_numeric_text(&decimal)
 }
 
+#[cfg(feature = "postgres")]
 fn pg_row_to_db_row(row: &PgRow) -> DbRow {
     let cols = row.columns();
     let mut map = HashMap::with_capacity(cols.len());
@@ -2485,6 +2679,7 @@ fn pg_row_to_db_row(row: &PgRow) -> DbRow {
 
 /// Bind parameters onto an unnamed PostgreSQL query (`persistent(false)`) compatible with
 /// PgBouncer / Neon transaction pooling.
+#[cfg(feature = "postgres")]
 pub fn bind_pg_query<'a>(
     sql: &'a str,
     params: &'a [DbValue],
@@ -2504,6 +2699,63 @@ pub fn bind_pg_query<'a>(
     q
 }
 
+fn is_valid_savepoint_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && name.len() <= 63
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(any(feature = "postgres", test))]
+fn is_rollback_to_savepoint_sql(sql: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let (_, body) = strip_leading_sql_comments(sql.trim());
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^ROLLBACK(?:\s+(?:WORK|TRANSACTION))?\s+TO\b").expect("regex")
+    })
+    .is_match(body)
+}
+
+/// Tracks PostgreSQL transaction abort state (`SQLSTATE 25P02`) so a swallowed in-tx SQL error
+/// can NEVER cause `DbTx::commit()` to silently return `Ok(())` when PostgreSQL responds
+/// `CommandComplete("ROLLBACK")`.
+#[cfg(any(feature = "postgres", test))]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PgTxAbortState {
+    aborted_reason: Option<String>,
+}
+
+#[cfg(any(feature = "postgres", test))]
+impl PgTxAbortState {
+    pub(crate) fn record_error(&mut self, err: &DbError) {
+        if self.aborted_reason.is_none() {
+            self.aborted_reason = Some(err.to_string());
+        }
+    }
+
+    pub(crate) fn record_success(&mut self, sql: &str) {
+        if self.aborted_reason.is_some() && is_rollback_to_savepoint_sql(sql) {
+            self.aborted_reason = None;
+        }
+    }
+
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted_reason.is_some()
+    }
+
+    pub(crate) fn check_committable(&self) -> Result<(), DbError> {
+        if let Some(ref reason) = self.aborted_reason {
+            return Err(DbError::Postgres(format!(
+                "Refusing to commit aborted PostgreSQL transaction (SQLSTATE 25P02); prior in-tx error was swallowed: {reason}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Active transaction handle supporting both SQLite WAL (`BEGIN IMMEDIATE`) and PostgreSQL.
 pub struct DbTx<'a> {
     inner: DbTxInner<'a>,
@@ -2518,13 +2770,16 @@ enum DbTxInner<'a> {
         guard: MutexGuard<'a, rusqlite::Connection>,
         committed: bool,
     },
+    #[cfg(feature = "postgres")]
     Postgres {
         tx: Option<sqlx::Transaction<'a, sqlx::Postgres>>,
+        abort_state: PgTxAbortState,
     },
 }
 
 impl Drop for DbTx<'_> {
     fn drop(&mut self) {
+        #[allow(irrefutable_let_patterns)]
         if let DbTxInner::Sqlite { guard, committed } = &mut self.inner {
             if !*committed {
                 run_blocking_sqlite(|| {
@@ -2538,6 +2793,16 @@ impl Drop for DbTx<'_> {
 impl<'a> DbTx<'a> {
     pub fn is_postgres(&self) -> bool {
         self.is_postgres
+    }
+
+    /// Returns `true` if a PostgreSQL statement failed inside this transaction and has not been
+    /// recovered via `ROLLBACK TO SAVEPOINT`.
+    pub fn is_aborted(&self) -> bool {
+        match &self.inner {
+            DbTxInner::Sqlite { .. } => false,
+            #[cfg(feature = "postgres")]
+            DbTxInner::Postgres { abort_state, .. } => abort_state.is_aborted(),
+        }
     }
 
     pub fn set_bump_generation(&mut self, bump: bool) {
@@ -2554,10 +2819,46 @@ impl<'a> DbTx<'a> {
         self.on_commit.push(Box::new(hook));
     }
 
+    /// Create a named SQL savepoint inside this transaction (safe across SQLite & PostgreSQL).
+    pub async fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if !is_valid_savepoint_name(name) {
+            return Err(DbError::Integrity(format!(
+                "Invalid SQL savepoint identifier: '{name}'"
+            )));
+        }
+        self.execute(&format!("SAVEPOINT {name}"), &[]).await?;
+        Ok(())
+    }
+
+    /// Release a previously created named SQL savepoint.
+    pub async fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if !is_valid_savepoint_name(name) {
+            return Err(DbError::Integrity(format!(
+                "Invalid SQL savepoint identifier: '{name}'"
+            )));
+        }
+        self.execute(&format!("RELEASE SAVEPOINT {name}"), &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Roll back to a named SQL savepoint (clearing PostgreSQL's `25P02` aborted state when valid).
+    pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if !is_valid_savepoint_name(name) {
+            return Err(DbError::Integrity(format!(
+                "Invalid SQL savepoint identifier: '{name}'"
+            )));
+        }
+        self.execute(&format!("ROLLBACK TO SAVEPOINT {name}"), &[])
+            .await?;
+        Ok(())
+    }
+
     /// Acquire a transaction-scoped advisory lock on PostgreSQL (no-op on SQLite, where
     /// `BEGIN IMMEDIATE` already serializes writers).
     pub async fn pg_advisory_xact_lock(&mut self, scope: &str, key: &str) -> Result<(), DbError> {
         if !self.is_postgres {
+            let _ = (scope, key);
             return Ok(());
         }
         use sha2::{Digest, Sha256};
@@ -2580,7 +2881,8 @@ impl<'a> DbTx<'a> {
             DbTxInner::Sqlite { guard, .. } => {
                 run_blocking_sqlite(|| sqlite_execute_on_conn(guard, sql, params))
             }
-            DbTxInner::Postgres { tx } => {
+            #[cfg(feature = "postgres")]
+            DbTxInner::Postgres { tx, abort_state } => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
                     return Ok(0);
                 };
@@ -2589,11 +2891,20 @@ impl<'a> DbTx<'a> {
                         "transaction already completed".to_string(),
                     ));
                 };
-                let res = bind_pg_query(&translated, params)
+                match bind_pg_query(&translated, params)
                     .execute(&mut **pg_tx)
                     .await
-                    .map_err(map_sqlx_err)?;
-                Ok(res.rows_affected())
+                    .map_err(map_sqlx_err)
+                {
+                    Ok(res) => {
+                        abort_state.record_success(&translated);
+                        Ok(res.rows_affected())
+                    }
+                    Err(err) => {
+                        abort_state.record_error(&err);
+                        Err(err)
+                    }
+                }
             }
         }
     }
@@ -2608,7 +2919,8 @@ impl<'a> DbTx<'a> {
                 let mut stmt = guard.prepare(sql).map_err(map_sqlite_err)?;
                 sqlite_rows_from_stmt(&mut stmt, params)
             }),
-            DbTxInner::Postgres { tx } => {
+            #[cfg(feature = "postgres")]
+            DbTxInner::Postgres { tx, abort_state } => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
                     return Ok(Vec::new());
                 };
@@ -2617,11 +2929,20 @@ impl<'a> DbTx<'a> {
                         "transaction already completed".to_string(),
                     ));
                 };
-                let rows = bind_pg_query(&translated, params)
+                match bind_pg_query(&translated, params)
                     .fetch_all(&mut **pg_tx)
                     .await
-                    .map_err(map_sqlx_err)?;
-                Ok(rows.iter().map(pg_row_to_db_row).collect())
+                    .map_err(map_sqlx_err)
+                {
+                    Ok(rows) => {
+                        abort_state.record_success(&translated);
+                        Ok(rows.iter().map(pg_row_to_db_row).collect())
+                    }
+                    Err(err) => {
+                        abort_state.record_error(&err);
+                        Err(err)
+                    }
+                }
             }
         }
     }
@@ -2653,7 +2974,15 @@ impl<'a> DbTx<'a> {
                 run_blocking_sqlite(|| guard.execute_batch("COMMIT;").map_err(map_sqlite_err))?;
                 *committed = true;
             }
-            DbTxInner::Postgres { tx } => {
+            #[cfg(feature = "postgres")]
+            DbTxInner::Postgres { tx, abort_state } => {
+                if let Err(err) = abort_state.check_committable() {
+                    if let Some(pg_tx) = tx.take() {
+                        let _ = pg_tx.rollback().await;
+                    }
+                    self.on_commit.clear();
+                    return Err(err);
+                }
                 if let Some(pg_tx) = tx.take() {
                     pg_tx.commit().await.map_err(map_sqlx_err)?;
                 }
@@ -2677,6 +3006,7 @@ pub struct DbRead<'a> {
 
 enum DbReadInner<'a> {
     Sqlite(&'a tokio::sync::Mutex<rusqlite::Connection>),
+    #[cfg(feature = "postgres")]
     Postgres(&'a PgPool),
 }
 
@@ -2694,6 +3024,7 @@ impl<'a> DbRead<'a> {
                     sqlite_rows_from_stmt(&mut stmt, params)
                 })
             }
+            #[cfg(feature = "postgres")]
             DbReadInner::Postgres(pool) => {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
                     return Ok(Vec::new());
@@ -2721,15 +3052,22 @@ impl<'a> DbRead<'a> {
 }
 
 impl Database {
-    /// Open either PostgreSQL or SQLite WAL using the provided [`DbPolicy`].
+    /// Open either PostgreSQL or SQLite WAL using the provided [`DbPolicy`] and [`DbConfig`].
     /// Does NOT run any application schema DDL; callers bootstrap their own schema via `tx()`.
-    pub async fn open_with_policy(
-        policy: DbPolicy,
-        db_path: Option<&Path>,
-        database_url: Option<&str>,
-        read_only: bool,
-        require_postgres: bool,
-    ) -> Result<Self, DbError> {
+    pub async fn open_with_config(policy: DbPolicy, config: DbConfig) -> Result<Self, DbError> {
+        let db_path = config.db_path.as_deref();
+        let database_url = config.database_url.as_deref();
+        let read_only = config.read_only;
+        let require_postgres = config.require_postgres;
+
+        if let Some(pages) = config.sqlite_wal_autocheckpoint {
+            if pages > MAX_SQLITE_WAL_AUTOCHECKPOINT {
+                return Err(DbError::Sqlite(format!(
+                    "sqlite_wal_autocheckpoint {pages} exceeds maximum allowed value {MAX_SQLITE_WAL_AUTOCHECKPOINT}"
+                )));
+            }
+        }
+
         let pg_required = require_postgres || policy.is_postgres_required();
         let pg_url_opt = if let Some(explicit) = database_url {
             let trimmed = explicit.trim();
@@ -2749,29 +3087,40 @@ impl Database {
         };
 
         if let Some(pg_raw) = pg_url_opt {
-            let secure_url = policy.enforce_pg_sslmode(&pg_raw)?;
-            let redacted = redact_database_url(&secure_url);
-            let max_conns = policy.pg_max_connections();
-            let sqlx_url = sanitize_pg_connect_url_for_sqlx(&secure_url);
-            let pg_opts = PgConnectOptions::from_str(&sqlx_url)
-                .map_err(map_sqlx_err)?
-                .statement_cache_capacity(0);
-            let pool = PgPoolOptions::new()
-                .max_connections(max_conns)
-                .acquire_timeout(Duration::from_secs(10))
-                .idle_timeout(Duration::from_secs(60))
-                .max_lifetime(Duration::from_secs(300))
-                .connect_with(pg_opts)
-                .await
-                .map_err(map_sqlx_err)?;
-            return Ok(Self {
-                backend: DbBackend::Postgres {
-                    pool,
-                    redacted_url: redacted,
-                },
-                read_only,
-                write_generation: Arc::new(AtomicU64::new(0)),
-            });
+            #[cfg(feature = "postgres")]
+            {
+                let secure_url = policy.enforce_pg_sslmode(&pg_raw)?;
+                let redacted = redact_database_url(&secure_url);
+                let max_conns = policy.pg_max_connections();
+                let sqlx_url = sanitize_pg_connect_url_for_sqlx(&secure_url);
+                let pg_opts = PgConnectOptions::from_str(&sqlx_url)
+                    .map_err(map_sqlx_err)?
+                    .statement_cache_capacity(0);
+                let pool = PgPoolOptions::new()
+                    .max_connections(max_conns)
+                    .acquire_timeout(Duration::from_secs(10))
+                    .idle_timeout(Duration::from_secs(60))
+                    .max_lifetime(Duration::from_secs(300))
+                    .connect_with(pg_opts)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                return Ok(Self {
+                    backend: DbBackend::Postgres {
+                        pool,
+                        redacted_url: redacted,
+                    },
+                    read_only,
+                    write_generation: Arc::new(AtomicU64::new(0)),
+                });
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = pg_raw;
+                return Err(DbError::Postgres(
+                    "PostgreSQL backend is disabled in this build (compile with the `postgres` Cargo feature enabled)."
+                        .to_string(),
+                ));
+            }
         }
 
         if pg_required {
@@ -2843,8 +3192,11 @@ impl Database {
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
         let sync_pragma = policy.sqlite_synchronous_pragma();
+        let wal_autocheckpoint = config
+            .sqlite_wal_autocheckpoint
+            .unwrap_or_else(|| policy.sqlite_wal_autocheckpoint());
         let write_pragmas = format!(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous={sync_pragma}; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous={sync_pragma}; PRAGMA wal_autocheckpoint={wal_autocheckpoint}; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
         );
         let write_conn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
             let write_conn = if is_memory {
@@ -2900,6 +3252,28 @@ impl Database {
         })
     }
 
+    /// Open either PostgreSQL or SQLite WAL using the provided [`DbPolicy`].
+    /// Does NOT run any application schema DDL; callers bootstrap their own schema via `tx()`.
+    pub async fn open_with_policy(
+        policy: DbPolicy,
+        db_path: Option<&Path>,
+        database_url: Option<&str>,
+        read_only: bool,
+        require_postgres: bool,
+    ) -> Result<Self, DbError> {
+        Self::open_with_config(
+            policy,
+            DbConfig {
+                db_path: db_path.map(Path::to_path_buf),
+                database_url: database_url.map(str::to_string),
+                read_only,
+                require_postgres,
+                sqlite_wal_autocheckpoint: None,
+            },
+        )
+        .await
+    }
+
     /// Open using the default [`CSC_DB_POLICY`].
     pub async fn open(
         db_path: Option<&Path>,
@@ -2923,7 +3297,14 @@ impl Database {
     }
 
     pub fn is_postgres(&self) -> bool {
-        matches!(self.backend, DbBackend::Postgres { .. })
+        #[cfg(feature = "postgres")]
+        {
+            matches!(self.backend, DbBackend::Postgres { .. })
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            false
+        }
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -2953,12 +3334,14 @@ impl Database {
     pub fn sqlite_path(&self) -> Option<&Path> {
         match &self.backend {
             DbBackend::Sqlite { path, .. } => Some(path.as_path()),
+            #[cfg(feature = "postgres")]
             DbBackend::Postgres { .. } => None,
         }
     }
 
     pub fn redacted_url(&self) -> Option<&str> {
         match &self.backend {
+            #[cfg(feature = "postgres")]
             DbBackend::Postgres { redacted_url, .. } => Some(redacted_url.as_str()),
             DbBackend::Sqlite { .. } => None,
         }
@@ -2967,6 +3350,7 @@ impl Database {
     pub fn sqlite_read_pool_len(&self) -> usize {
         match &self.backend {
             DbBackend::Sqlite { read_conns, .. } => read_conns.len(),
+            #[cfg(feature = "postgres")]
             DbBackend::Postgres { .. } => 0,
         }
     }
@@ -2984,6 +3368,7 @@ impl Database {
                     is_postgres: false,
                 }
             }
+            #[cfg(feature = "postgres")]
             DbBackend::Postgres { pool, .. } => DbRead {
                 inner: DbReadInner::Postgres(pool),
                 is_postgres: true,
@@ -3022,10 +3407,14 @@ impl Database {
                     on_commit: Vec::new(),
                 })
             }
+            #[cfg(feature = "postgres")]
             DbBackend::Postgres { pool, .. } => {
                 let pg_tx = pool.begin().await.map_err(map_sqlx_err)?;
                 Ok(DbTx {
-                    inner: DbTxInner::Postgres { tx: Some(pg_tx) },
+                    inner: DbTxInner::Postgres {
+                        tx: Some(pg_tx),
+                        abort_state: PgTxAbortState::default(),
+                    },
                     write_gen: Arc::clone(&self.write_generation),
                     bump_generation,
                     is_postgres: true,
@@ -3063,5 +3452,107 @@ impl Database {
             ensure_sqlite_wal_sidecars_mode_0600(p)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn vb_h22_pg_tx_abort_state_tracks_errors_and_only_clears_on_rollback_to_savepoint() {
+        let mut st = PgTxAbortState::default();
+        assert!(!st.is_aborted());
+        assert!(st.check_committable().is_ok());
+
+        // Normal error transitions transaction into aborted state.
+        st.record_error(&DbError::Integrity("unique_violation".into()));
+        assert!(st.is_aborted());
+        let err = st
+            .check_committable()
+            .expect_err("commit must fail closed on aborted PG tx");
+        assert!(err.to_string().contains("25P02"));
+
+        // Non-rollback SQL must NEVER clear aborted state.
+        st.record_success("SELECT 1");
+        assert!(st.is_aborted());
+        st.record_success("ROLLBACK");
+        assert!(st.is_aborted());
+
+        // Successful ROLLBACK TO [SAVEPOINT] clears aborted state (including with leading comments).
+        assert!(is_rollback_to_savepoint_sql("ROLLBACK TO SAVEPOINT sp_1"));
+        assert!(is_rollback_to_savepoint_sql(
+            "  /* recover */ -- line\n  ROLLBACK TRANSACTION TO sp_1 ;"
+        ));
+        assert!(is_rollback_to_savepoint_sql("ROLLBACK WORK TO sp_2"));
+        assert!(!is_rollback_to_savepoint_sql("ROLLBACK;"));
+        assert!(!is_rollback_to_savepoint_sql("SELECT 'ROLLBACK TO sp_1'"));
+
+        st.record_success("ROLLBACK TO SAVEPOINT sp_1");
+        assert!(!st.is_aborted());
+        assert!(st.check_committable().is_ok());
+    }
+
+    #[test]
+    fn vb_h05_parse_sqlite_wal_autocheckpoint_validates_bounds() {
+        assert_eq!(
+            parse_sqlite_wal_autocheckpoint(None),
+            DEFAULT_SQLITE_WAL_AUTOCHECKPOINT
+        );
+        assert_eq!(
+            parse_sqlite_wal_autocheckpoint(Some("")),
+            DEFAULT_SQLITE_WAL_AUTOCHECKPOINT
+        );
+        assert_eq!(parse_sqlite_wal_autocheckpoint(Some("0")), 0);
+        assert_eq!(parse_sqlite_wal_autocheckpoint(Some("  0  ")), 0);
+        assert_eq!(parse_sqlite_wal_autocheckpoint(Some("500")), 500);
+        assert_eq!(
+            parse_sqlite_wal_autocheckpoint(Some("1000000")),
+            MAX_SQLITE_WAL_AUTOCHECKPOINT
+        );
+        assert_eq!(
+            parse_sqlite_wal_autocheckpoint(Some("1000001")),
+            DEFAULT_SQLITE_WAL_AUTOCHECKPOINT
+        );
+        assert_eq!(
+            parse_sqlite_wal_autocheckpoint(Some("-1")),
+            DEFAULT_SQLITE_WAL_AUTOCHECKPOINT
+        );
+        assert_eq!(
+            parse_sqlite_wal_autocheckpoint(Some("off")),
+            DEFAULT_SQLITE_WAL_AUTOCHECKPOINT
+        );
+    }
+
+    #[test]
+    fn vb_c01_strip_nul_chars_is_iterative_and_blocks_key_shadowing() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("amount".to_string(), json!(100));
+        obj.insert("amount\0".to_string(), json!(999_999));
+        obj.insert("tainted\0key".to_string(), json!("ok\0val"));
+        let input = Value::Object(obj);
+        assert!(contains_nul_chars(&input));
+
+        let cleaned = strip_nul_chars(&input);
+        assert!(!contains_nul_chars(&cleaned));
+        assert_eq!(cleaned["amount"], json!(100));
+        assert_eq!(cleaned["taintedkey"], json!("okval"));
+
+        // Reverse insertion order: clean key must still win over NUL-tainted key.
+        let mut rev = serde_json::Map::new();
+        rev.insert("amount\0".to_string(), json!(999_999));
+        rev.insert("amount".to_string(), json!(100));
+        let cleaned_rev = strip_nul_chars(&Value::Object(rev));
+        assert_eq!(cleaned_rev["amount"], json!(100));
+
+        // Deep nesting (300 levels) must not stack-overflow.
+        let mut deep = json!("leaf\0value");
+        for _ in 0..300 {
+            deep = json!([deep]);
+        }
+        assert!(contains_nul_chars(&deep));
+        let cleaned_deep = strip_nul_chars(&deep);
+        assert!(!contains_nul_chars(&cleaned_deep));
     }
 }

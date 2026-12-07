@@ -17,6 +17,24 @@ stop() {
 command -v curl >/dev/null 2>&1 || stop "curl is required" "install curl and retry"
 command -v tar >/dev/null 2>&1 || stop "tar is required" "install tar and retry"
 
+case "$REPO" in
+  */*/*|*..*|*[!A-Za-z0-9._/-]*|/*|*/|'')
+    stop "invalid CSC_REPO '$REPO'" "expected owner/repo using [A-Za-z0-9._-]"
+    ;;
+  */*) ;;
+  *)
+    stop "invalid CSC_REPO '$REPO'" "expected owner/repo using [A-Za-z0-9._-]"
+    ;;
+esac
+
+if [ "$VERSION" != "latest" ]; then
+  case "$VERSION" in
+    ''|-*|*..*|*/*|*[!A-Za-z0-9._+-]*)
+      stop "invalid CSC_VERSION '$VERSION'" "expected 'latest' or a valid release tag (e.g. v2.9.0)"
+      ;;
+  esac
+fi
+
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print tolower($1)}'
@@ -51,6 +69,7 @@ fi
 
 ARCHIVE="crowdsourcecompute-${TARGET}.tar.gz"
 TMPDIR="$(mktemp -d)"
+chmod 0700 "$TMPDIR"
 cleanup() {
   rm -rf "$TMPDIR"
 }
@@ -60,9 +79,9 @@ trap 'cleanup; exit 143' TERM
 trap 'cleanup; exit 129' HUP
 
 printf 'Downloading %s (%s)...\n' "$ARCHIVE" "$REPO"
-curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPDIR/$ARCHIVE" "$BASE_URL/$ARCHIVE" \
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL -o "$TMPDIR/$ARCHIVE" "$BASE_URL/$ARCHIVE" \
   || stop "could not download $BASE_URL/$ARCHIVE" "verify release version or check internet access"
-curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPDIR/SHA256SUMS" "$BASE_URL/SHA256SUMS" \
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL -o "$TMPDIR/SHA256SUMS" "$BASE_URL/SHA256SUMS" \
   || stop "could not download SHA256SUMS" "refusing to install unverified binary"
 
 EXPECTED="$(tr -d '\r' < "$TMPDIR/SHA256SUMS" | awk -v f="$ARCHIVE" '$2 == f || $2 == "*" f { print tolower($1) }' | head -n 1)"
@@ -75,7 +94,10 @@ GOT="$(sha256_file "$TMPDIR/$ARCHIVE" | tr -d '\r')"
 [ "$GOT" = "$EXPECTED" ] || stop "SHA-256 mismatch (expected $EXPECTED, got $GOT); nothing installed" "retry or report an issue"
 
 mkdir -p "$BIN_DIR"
-tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
+tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR" crowdsourcecompute
+if [ ! -f "$TMPDIR/crowdsourcecompute" ] || [ -L "$TMPDIR/crowdsourcecompute" ]; then
+  stop "archive $ARCHIVE did not contain a regular crowdsourcecompute binary" "aborting install"
+fi
 if command -v install >/dev/null 2>&1; then
   install -m 0755 "$TMPDIR/crowdsourcecompute" "$BIN_DIR/crowdsourcecompute"
 else

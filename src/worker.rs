@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FETCH_BYTES_CEILING: usize = 256 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_HUB_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -1646,8 +1647,9 @@ fn is_valid_trust_anchor_stop_file(stop_file: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// Strictly validate a public HTTPS trust-anchor URL and verify every resolved DNS IP is public.
-async fn validate_public_https_repo_url(repo_url: &str) -> Option<String> {
+/// Strictly validate a public HTTPS trust-anchor URL and verify every resolved DNS IP is public,
+/// enforcing a bounded DNS resolution timeout.
+async fn validate_public_https_repo_url(repo_url: &str, timeout_s: u64) -> Option<String> {
     if repo_url.starts_with('-') {
         return None;
     }
@@ -1658,7 +1660,13 @@ async fn validate_public_https_repo_url(repo_url: &str) -> Option<String> {
     }
     let host = parsed.host_str()?.trim_matches(['[', ']']);
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
+    let dns_timeout = Duration::from_secs(timeout_s.clamp(1, 10));
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .ok()?
+            .ok()?
+            .collect();
     if addrs.is_empty() || !addrs.iter().all(|sa| is_public_ip(sa.ip())) {
         return None;
     }
@@ -1793,7 +1801,7 @@ pub async fn check_trust_anchor_stop_opts(
     if !repo_url.starts_with("https://") {
         return Ok(());
     }
-    let Some(cleaned_url) = validate_public_https_repo_url(repo_url).await else {
+    let Some(cleaned_url) = validate_public_https_repo_url(repo_url, timeout_s).await else {
         return Ok(());
     };
 
@@ -1952,8 +1960,27 @@ pub async fn safe_fetch_streaming(
     let (mut current_url, initial_is_loopback) = validate_fetch_hop(initial_url, allow_loopback)?;
     // A public origin may NEVER redirect into loopback even when local loopback fetches are allowed.
     let hop_allow_loopback = allow_loopback && initial_is_loopback;
+    let fetch_timeout_s = input_fetch_timeout_s_from_env();
+    let overall_deadline = Instant::now() + Duration::from_secs(fetch_timeout_s);
 
     for hop in 0..=MAX_REDIRECT_HOPS {
+        let Some(remaining) = overall_deadline.checked_duration_since(Instant::now()) else {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded across redirects for '{initial_url}'"
+                ),
+            }));
+        };
+        if remaining.is_zero() {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded across redirects for '{initial_url}'"
+                ),
+            }));
+        }
+
         let (parsed, is_loopback) = if hop == 0 {
             (current_url.clone(), initial_is_loopback)
         } else {
@@ -1967,13 +1994,10 @@ pub async fn safe_fetch_streaming(
             .port_or_known_default()
             .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
 
-        let fetch_timeout_s = input_fetch_timeout_s_from_env();
-        let dns_timeout_s = fetch_timeout_s.min(15);
-        let connect_timeout_s = fetch_timeout_s.min(20);
-        let read_timeout_s = (fetch_timeout_s / 2).clamp(5, 30);
+        let dns_timeout = Duration::from_secs(fetch_timeout_s.min(15)).min(remaining);
 
         let resolved: Vec<SocketAddr> = match tokio::time::timeout(
-            Duration::from_secs(dns_timeout_s),
+            dns_timeout,
             tokio::net::lookup_host((host_unbracketed, port)),
         )
         .await
@@ -1989,7 +2013,8 @@ pub async fn safe_fetch_streaming(
                 return Err(WorkerError::InputFetch(InputFetchError {
                     status: None,
                     message: format!(
-                        "DNS resolution timed out after {dns_timeout_s}s for '{parsed}'"
+                        "DNS resolution timed out after {}s for '{parsed}'",
+                        dns_timeout.as_secs().max(1)
                     ),
                 }));
             }
@@ -2014,13 +2039,34 @@ pub async fn safe_fetch_streaming(
             }
         }
 
+        let Some(remaining_after_dns) = overall_deadline.checked_duration_since(Instant::now())
+        else {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded for '{parsed}'"
+                ),
+            }));
+        };
+        if remaining_after_dns.is_zero() {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded for '{parsed}'"
+                ),
+            }));
+        }
+        let connect_timeout = Duration::from_secs(fetch_timeout_s.min(20)).min(remaining_after_dns);
+        let read_timeout =
+            Duration::from_secs((fetch_timeout_s / 2).clamp(5, 30)).min(remaining_after_dns);
+
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host_unbracketed, &resolved)
-            .connect_timeout(Duration::from_secs(connect_timeout_s))
-            .read_timeout(Duration::from_secs(read_timeout_s))
-            .timeout(Duration::from_secs(fetch_timeout_s))
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .timeout(remaining_after_dns)
             .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
             .build()
             .map_err(|e| WorkerError::Other(e.to_string()))?;
@@ -2298,6 +2344,8 @@ pub struct Client {
 impl Client {
     pub fn new(hub_url: impl Into<String>, token: Option<String>) -> Result<Self, String> {
         let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("Failed building HTTP client: {e}"))?;
@@ -2369,7 +2417,7 @@ impl Client {
             if let Some(b) = body {
                 req = req.json(b);
             }
-            let resp = req
+            let mut resp = req
                 .send()
                 .await
                 .map_err(|e| WorkerError::Other(format!("Request to {url} failed: {e}")))?;
@@ -2379,9 +2427,25 @@ impl Client {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let raw_text = resp.text().await.map_err(|e| {
+            if let Some(cl) = resp.content_length() {
+                if cl > MAX_HUB_JSON_RESPONSE_BYTES as u64 {
+                    return Err(WorkerError::Other(format!(
+                        "Hub response from {url} exceeds maximum allowed size ({cl} > {MAX_HUB_JSON_RESPONSE_BYTES} bytes)"
+                    )));
+                }
+            }
+            let mut body_bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
                 WorkerError::Other(format!("Failed reading response body from {url}: {e}"))
-            })?;
+            })? {
+                if body_bytes.len().saturating_add(chunk.len()) > MAX_HUB_JSON_RESPONSE_BYTES {
+                    return Err(WorkerError::Other(format!(
+                        "Hub response from {url} exceeded maximum allowed size ({MAX_HUB_JSON_RESPONSE_BYTES} bytes)"
+                    )));
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+            let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
             if status == 204 {
                 return Ok(json!({
                     "lease": Value::Null,

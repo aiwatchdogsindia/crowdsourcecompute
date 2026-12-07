@@ -11,6 +11,10 @@ homepage = "https://crowdsourcecompute.com"
 keywords = ["ai-agents", "crowdsourced-compute", "open-source", "protocol", "distributed-computing"]
 categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
 
+[features]
+default = ["postgres"]
+postgres = ["dep:sqlx"]
+
 [lints.rust]
 unsafe_code = "forbid"
 
@@ -39,7 +43,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono"] }
+sqlx = { version = "0.9", optional = true, default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono"] }
 subtle = "2.6"
 tempfile = "3.14"
 thiserror = "2.0"
