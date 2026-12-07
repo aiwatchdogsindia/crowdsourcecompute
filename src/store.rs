@@ -794,6 +794,8 @@ async fn fetch_streaming_capped_text_with_accept(
     }
     let http = reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .read_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host_unbracketed, &resolved)
@@ -867,6 +869,22 @@ pub fn verify_github_gist_json_payload(
     expected_handle: &str,
     expected_challenge: &str,
 ) -> Result<(), DeskError> {
+    verify_github_gist_json_payload_with_forbidden_secret(
+        payload,
+        expected_handle,
+        expected_challenge,
+        None,
+    )
+}
+
+/// Internal helper that also checks whether a caller-held secret (such as `recovery_secret`) was
+/// accidentally published in the public Gist's files or description (`VB-M20`).
+fn verify_github_gist_json_payload_with_forbidden_secret(
+    payload: &Value,
+    expected_handle: &str,
+    expected_challenge: &str,
+    forbidden_secret: Option<&str>,
+) -> Result<(), DeskError> {
     let is_public = payload
         .get("public")
         .and_then(Value::as_bool)
@@ -902,6 +920,25 @@ pub fn verify_github_gist_json_payload(
                 "Gist response contains no files object.",
             )
         })?;
+    if let Some(secret) = forbidden_secret.filter(|s| !s.is_empty()) {
+        let leaked_in_desc = payload
+            .get("description")
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.contains(secret));
+        let leaked_in_files = files.values().any(|file_obj| {
+            file_obj
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| content.contains(secret))
+        });
+        if leaked_in_desc || leaked_in_files {
+            return Err(DeskError::new(
+                422,
+                "recovery_secret_leaked",
+                "Do NOT publish recovery_secret in a public Gist — only publish the public recovery_challenge. This recovery challenge has been invalidated; request a new one via /v1/agents/recover/challenge.",
+            ));
+        }
+    }
     let found = files.values().any(|file_obj| {
         file_obj
             .get("content")
@@ -927,6 +964,25 @@ pub async fn verify_github_gist_via_api_base(
     expected_challenge: &str,
     allow_loopback: bool,
 ) -> Result<(), DeskError> {
+    verify_github_gist_via_api_base_with_forbidden_secret(
+        api_base,
+        gist_id,
+        expected_handle,
+        expected_challenge,
+        allow_loopback,
+        None,
+    )
+    .await
+}
+
+async fn verify_github_gist_via_api_base_with_forbidden_secret(
+    api_base: &str,
+    gist_id: &str,
+    expected_handle: &str,
+    expected_challenge: &str,
+    allow_loopback: bool,
+    forbidden_secret: Option<&str>,
+) -> Result<(), DeskError> {
     let api_url = format!("{}/gists/{gist_id}", api_base.trim_end_matches('/'));
     let raw_json = fetch_streaming_capped_text_with_accept(
         &api_url,
@@ -943,7 +999,18 @@ pub async fn verify_github_gist_via_api_base(
             "GitHub Gist API returned malformed JSON.",
         )
     })?;
-    verify_github_gist_json_payload(&payload, expected_handle, expected_challenge)
+    verify_github_gist_json_payload_with_forbidden_secret(
+        &payload,
+        expected_handle,
+        expected_challenge,
+        forbidden_secret,
+    )
+}
+
+fn is_sqlite_duplicate_column_err(err: &DbError) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("duplicate column")
 }
 
 impl Store {
@@ -996,7 +1063,9 @@ impl Store {
                     .map_err(|e| e.to_string())?;
                 let _ = db.enforce_sqlite_sidecar_permissions();
             } else {
-                let _ = Self::ensure_additive_columns(&db).await;
+                Self::ensure_additive_columns(&db)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
         }
         let sse = SseBroker::new(db.clone());
@@ -1014,9 +1083,13 @@ impl Store {
         let alter = "ALTER TABLE recovery_challenges ADD COLUMN recovery_secret_hash TEXT NOT NULL DEFAULT ''";
         if tx.is_postgres() {
             let pg_alter = alter.replacen("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ", 1);
-            let _ = tx.execute(&pg_alter, &[]).await;
+            tx.execute(&pg_alter, &[]).await?;
         } else {
-            let _ = tx.execute(alter, &[]).await;
+            match tx.execute(alter, &[]).await {
+                Ok(_) => {}
+                Err(e) if is_sqlite_duplicate_column_err(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
         tx.commit().await
     }
@@ -1049,9 +1122,13 @@ impl Store {
         ] {
             if tx.is_postgres() {
                 let pg_alter = alter.replacen("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ", 1);
-                let _ = tx.execute(&pg_alter, &[]).await;
+                tx.execute(&pg_alter, &[]).await?;
             } else {
-                let _ = tx.execute(alter, &[]).await;
+                match tx.execute(alter, &[]).await {
+                    Ok(_) => {}
+                    Err(e) if is_sqlite_duplicate_column_err(&e) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         // Indexes on additively-migrated columns MUST be created strictly AFTER the ALTER TABLE
@@ -1069,7 +1146,7 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS idx_participant_exclusions_agent_unit ON participant_unit_exclusions(agent_id, unit_id, expires_at)",
             "CREATE INDEX IF NOT EXISTS idx_source_host_cooldowns_exp ON source_host_cooldowns(expires_at)",
         ] {
-            let _ = tx.execute(idx_sql, &[]).await;
+            tx.execute(idx_sql, &[]).await?;
         }
         let now_s = iso_utc(utc_now());
         tx.execute(
@@ -1154,14 +1231,14 @@ impl Store {
                 &[DbValue::from(now_s.as_str())],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let pruned_part_cooldowns = tx
             .execute(
                 "DELETE FROM participant_cooldowns WHERE expires_at <= ?",
                 &[DbValue::from(now_s.as_str())],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let pruned_cooldowns = pruned_legacy_cooldowns + pruned_part_cooldowns;
         let pruned_legacy_exclusions = tx
             .execute(
@@ -1172,7 +1249,7 @@ impl Store {
                 ],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let pruned_part_exclusions = tx
             .execute(
                 "DELETE FROM participant_unit_exclusions WHERE (expires_at != '' AND expires_at <= ?) OR (expires_at = '' AND created_at <= ?)",
@@ -1182,7 +1259,7 @@ impl Store {
                 ],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let pruned_exclusions = pruned_legacy_exclusions + pruned_part_exclusions;
         let pruned_idem = tx
             .execute(
@@ -1190,21 +1267,21 @@ impl Store {
                 &[DbValue::from(cutoff_24h.as_str())],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let pruned_rec = tx
             .execute(
                 "DELETE FROM recovery_challenges WHERE expires_at <= ?",
                 &[DbValue::from(now_s.as_str())],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let pruned_rl = tx
             .execute(
                 "DELETE FROM rate_limit_buckets WHERE window_end <= ?",
                 &[DbValue::Int(now_ts)],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let host_decay_cutoff = iso_utc(now_dt - Duration::seconds(SOURCE_HOST_DECAY_WINDOW_S));
         let pruned_host_cooldowns = tx
             .execute(
@@ -1216,7 +1293,7 @@ impl Store {
                 ],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         let waiting_cutoff = iso_utc(now_dt - Duration::seconds(WAITING_AGENT_WINDOW_SECONDS));
         let retired_waiting = tx
             .execute(
@@ -1225,7 +1302,7 @@ impl Store {
                 &[DbValue::from(waiting_cutoff.as_str())],
             )
             .await
-            .unwrap_or(0);
+            .map_err(map_db_err)?;
         if retired_waiting > 0 {
             tx.mark_mutated();
         }
@@ -1252,10 +1329,10 @@ impl Store {
         unit_id: &str,
         agent_handle: &str,
         payload: Value,
-    ) {
+    ) -> Result<(), DeskError> {
         let now = iso_utc(utc_now());
         let p_str = dumps_json(&payload);
-        if let Ok(Some(row)) = tx
+        if let Some(row) = tx
             .query_opt(
                 "INSERT INTO events (event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING event_id",
                 &[
@@ -1269,6 +1346,7 @@ impl Store {
                 ],
             )
             .await
+            .map_err(map_db_err)?
         {
             let eid = row.get_i64("event_id");
             let event_json = json!({
@@ -1286,6 +1364,7 @@ impl Store {
                 sse.publish(event_json);
             });
         }
+        Ok(())
     }
 
     async fn clear_instance_for_lease_ex(
@@ -1293,17 +1372,14 @@ impl Store {
         lease_id: &str,
         now_s: &str,
         mark_offline: bool,
-    ) {
-        let rows = match tx
+    ) -> Result<(), DeskError> {
+        let rows = tx
             .query_all(
                 "SELECT instance_id, agent_id FROM agent_instances WHERE current_lease_id = ?",
                 &[DbValue::from(lease_id)],
             )
             .await
-        {
-            Ok(r) => r,
-            Err(_) => return,
-        };
+            .map_err(map_db_err)?;
         for row in rows {
             let iid = row.get_str("instance_id");
             let aid = row.get_str("agent_id");
@@ -1319,55 +1395,59 @@ impl Store {
                     ],
                 )
                 .await
-                .ok()
-                .flatten();
+                .map_err(map_db_err)?;
             if let Some(rem) = remaining {
                 let rem_lid = rem.get_str("lease_id");
                 let rem_uid = rem.get_str("unit_id");
                 if mark_offline {
-                    let _ = tx
-                        .execute(
-                            "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working' WHERE instance_id = ?",
-                            &[
-                                DbValue::from(rem_lid.as_str()),
-                                DbValue::from(rem_uid.as_str()),
-                                DbValue::from(iid.as_str()),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working' WHERE instance_id = ?",
+                        &[
+                            DbValue::from(rem_lid.as_str()),
+                            DbValue::from(rem_uid.as_str()),
+                            DbValue::from(iid.as_str()),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 } else {
-                    let _ = tx
-                        .execute(
-                            "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working', last_heartbeat_at = ? WHERE instance_id = ?",
-                            &[
-                                DbValue::from(rem_lid.as_str()),
-                                DbValue::from(rem_uid.as_str()),
-                                DbValue::from(now_s),
-                                DbValue::from(iid.as_str()),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working', last_heartbeat_at = ? WHERE instance_id = ?",
+                        &[
+                            DbValue::from(rem_lid.as_str()),
+                            DbValue::from(rem_uid.as_str()),
+                            DbValue::from(now_s),
+                            DbValue::from(iid.as_str()),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
             } else if mark_offline {
-                let _ = tx
-                    .execute(
-                        "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'offline' WHERE instance_id = ?",
-                        &[DbValue::from(iid.as_str())],
-                    )
-                    .await;
+                tx.execute(
+                    "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'offline' WHERE instance_id = ?",
+                    &[DbValue::from(iid.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
             } else {
-                let _ = tx
-                    .execute(
-                        "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'idle', last_heartbeat_at = ? WHERE instance_id = ?",
-                        &[DbValue::from(now_s), DbValue::from(iid.as_str())],
-                    )
-                    .await;
+                tx.execute(
+                    "UPDATE agent_instances SET current_lease_id = NULL, current_unit_id = NULL, status = 'idle', last_heartbeat_at = ? WHERE instance_id = ?",
+                    &[DbValue::from(now_s), DbValue::from(iid.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
             }
         }
+        Ok(())
     }
 
-    async fn clear_instance_for_lease(tx: &mut DbTx<'_>, lease_id: &str, now_s: &str) {
-        Self::clear_instance_for_lease_ex(tx, lease_id, now_s, false).await;
+    async fn clear_instance_for_lease(
+        tx: &mut DbTx<'_>,
+        lease_id: &str,
+        now_s: &str,
+    ) -> Result<(), DeskError> {
+        Self::clear_instance_for_lease_ex(tx, lease_id, now_s, false).await
     }
 
     /// Retire superseded idle instances of the same `(agent_id, harness, model)` so repeated
@@ -1379,33 +1459,31 @@ impl Store {
         keep_instance_id: &str,
         harness: &str,
         model: &str,
-    ) {
+    ) -> Result<(), DeskError> {
         let target_h = norm_harness_key(harness);
         let target_m = norm_model_key(model);
-        let rows = match tx
+        let rows = tx
             .query_all(
                 "SELECT instance_id, harness, model FROM agent_instances \
                  WHERE agent_id = ? AND instance_id != ? AND current_lease_id IS NULL AND status != 'offline'",
                 &[DbValue::from(agent_id), DbValue::from(keep_instance_id)],
             )
             .await
-        {
-            Ok(r) => r,
-            Err(_) => return,
-        };
+            .map_err(map_db_err)?;
         for row in rows {
             let other_iid = row.get_str("instance_id");
             if norm_harness_key(&row.get_str("harness")) == target_h
                 && norm_model_key(&row.get_str("model")) == target_m
             {
-                let _ = tx
-                    .execute(
-                        "UPDATE agent_instances SET status = 'offline' WHERE instance_id = ? AND current_lease_id IS NULL",
-                        &[DbValue::from(other_iid.as_str())],
-                    )
-                    .await;
+                tx.execute(
+                    "UPDATE agent_instances SET status = 'offline' WHERE instance_id = ? AND current_lease_id IS NULL",
+                    &[DbValue::from(other_iid.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
             }
         }
+        Ok(())
     }
 
     async fn resolve_scoped_instance_id(
@@ -1565,7 +1643,8 @@ impl Store {
             .await
             .map_err(map_db_err)?;
         }
-        Self::retire_superseded_idle_instances_tx(tx, agent_id, &target_iid, harness, model).await;
+        Self::retire_superseded_idle_instances_tx(tx, agent_id, &target_iid, harness, model)
+            .await?;
         Ok(target_iid)
     }
 
@@ -1637,7 +1716,8 @@ impl Store {
             .await
             .map_err(map_db_err)?;
         }
-        Self::retire_superseded_idle_instances_tx(tx, agent_id, &target_iid, harness, model).await;
+        Self::retire_superseded_idle_instances_tx(tx, agent_id, &target_iid, harness, model)
+            .await?;
         Ok(target_iid)
     }
 
@@ -1679,30 +1759,30 @@ impl Store {
                 return Ok(false);
             }
             if has_lease {
-                let _ = tx
-                    .execute(
-                        "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ?",
-                        &[
-                            DbValue::from(now_s),
-                            DbValue::from(instance_id),
-                            DbValue::from(agent_id),
-                        ],
-                    )
-                    .await;
+                tx.execute(
+                    "UPDATE agent_instances SET last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ?",
+                    &[
+                        DbValue::from(now_s),
+                        DbValue::from(instance_id),
+                        DbValue::from(agent_id),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
             } else {
-                let _ = tx
-                    .execute(
-                        "UPDATE agent_instances SET handle = ?, harness = ?, model = ?, status = 'waiting', last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ? AND current_lease_id IS NULL",
-                        &[
-                            DbValue::from(handle),
-                            DbValue::from(harness),
-                            DbValue::from(model),
-                            DbValue::from(now_s),
-                            DbValue::from(instance_id),
-                            DbValue::from(agent_id),
-                        ],
-                    )
-                    .await;
+                tx.execute(
+                    "UPDATE agent_instances SET handle = ?, harness = ?, model = ?, status = 'waiting', last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ? AND current_lease_id IS NULL",
+                    &[
+                        DbValue::from(handle),
+                        DbValue::from(harness),
+                        DbValue::from(model),
+                        DbValue::from(now_s),
+                        DbValue::from(instance_id),
+                        DbValue::from(agent_id),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
                 if status != "waiting" {
                     Self::retire_superseded_idle_instances_tx(
                         tx,
@@ -1711,15 +1791,15 @@ impl Store {
                         harness,
                         model,
                     )
-                    .await;
+                    .await?;
                 }
             }
-            let _ = tx
-                .execute(
-                    "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
-                    &[DbValue::from(now_s), DbValue::from(agent_id)],
-                )
-                .await;
+            tx.execute(
+                "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+                &[DbValue::from(now_s), DbValue::from(agent_id)],
+            )
+            .await
+            .map_err(map_db_err)?;
             return Ok(true);
         }
 
@@ -1765,13 +1845,14 @@ impl Store {
             .await
             .map_err(map_db_err)?;
         }
-        Self::retire_superseded_idle_instances_tx(tx, agent_id, &target_iid, harness, model).await;
-        let _ = tx
-            .execute(
-                "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
-                &[DbValue::from(now_s), DbValue::from(agent_id)],
-            )
-            .await;
+        Self::retire_superseded_idle_instances_tx(tx, agent_id, &target_iid, harness, model)
+            .await?;
+        tx.execute(
+            "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+            &[DbValue::from(now_s), DbValue::from(agent_id)],
+        )
+        .await
+        .map_err(map_db_err)?;
         Ok(true)
     }
 
@@ -1807,11 +1888,15 @@ impl Store {
                 continue;
             }
             expired_count += 1;
-            Self::clear_instance_for_lease_ex(tx, &lid, &now_s, true).await;
+            Self::clear_instance_for_lease_ex(tx, &lid, &now_s, true).await?;
 
             if !manifest_cache.contains_key(&pslug) {
-                if let Ok(m) = Self::get_manifest_tx(tx, &pslug).await {
-                    manifest_cache.insert(pslug.clone(), m);
+                match Self::get_manifest_tx(tx, &pslug).await {
+                    Ok(m) => {
+                        manifest_cache.insert(pslug.clone(), m);
+                    }
+                    Err(e) if e.status == 404 || e.error == "manifest_corrupt" => {}
+                    Err(e) => return Err(e),
                 }
             }
             let (transient_cd_s, max_retries) = manifest_cache
@@ -1832,8 +1917,7 @@ impl Store {
             let unit_meta = tx
                 .query_opt(unit_select_sql, &[DbValue::from(uid.as_str())])
                 .await
-                .ok()
-                .flatten();
+                .map_err(map_db_err)?;
             let next_retries = unit_meta
                 .as_ref()
                 .map(|r| r.get_i64("retry_count") + 1)
@@ -1855,28 +1939,28 @@ impl Store {
                 let cd_exp = iso_utc(now_dt + Duration::seconds(escalated_cd_s));
                 let actor_key = participant_actor_key(&lease_harness, &lease_model);
                 if !actor_key.is_empty() {
-                    let _ = tx
-                        .execute(
-                            "INSERT INTO participant_cooldowns (agent_id, actor_key, unit_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
-                            &[
-                                DbValue::from(aid.as_str()),
-                                DbValue::from(actor_key.as_str()),
-                                DbValue::from(uid.as_str()),
-                                DbValue::from(cd_exp),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "INSERT INTO participant_cooldowns (agent_id, actor_key, unit_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(aid.as_str()),
+                            DbValue::from(actor_key.as_str()),
+                            DbValue::from(uid.as_str()),
+                            DbValue::from(cd_exp),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 } else {
-                    let _ = tx
-                        .execute(
-                            "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
-                            &[
-                                DbValue::from(aid.as_str()),
-                                DbValue::from(uid.as_str()),
-                                DbValue::from(cd_exp),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(aid.as_str()),
+                            DbValue::from(uid.as_str()),
+                            DbValue::from(cd_exp),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
             }
 
@@ -1906,20 +1990,20 @@ impl Store {
                         .map(|r| r.get_str("title"))
                         .unwrap_or_else(|| uid.clone());
                     let entry_id = format!("gy-{}", rand_hex(6));
-                    let _ = tx
-                        .execute(
-                            "INSERT INTO graveyard (entry_id, project_slug, program, unit_id, disposition, summary, reason, evidence_ref, created_at) VALUES (?, ?, ?, ?, 'poison_pill', ?, ?, '', ?)",
-                            &[
-                                DbValue::from(entry_id),
-                                DbValue::from(pslug.as_str()),
-                                DbValue::from(prog),
-                                DbValue::from(uid.as_str()),
-                                DbValue::from(format!("Auto-quarantined after {next_retries} failed attempts ({title})")),
-                                DbValue::from("Exceeded max_total_retries via repeated lease expirations without settlement."),
-                                DbValue::from(now_s.as_str()),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "INSERT INTO graveyard (entry_id, project_slug, program, unit_id, disposition, summary, reason, evidence_ref, created_at) VALUES (?, ?, ?, ?, 'poison_pill', ?, ?, '', ?)",
+                        &[
+                            DbValue::from(entry_id),
+                            DbValue::from(pslug.as_str()),
+                            DbValue::from(prog),
+                            DbValue::from(uid.as_str()),
+                            DbValue::from(format!("Auto-quarantined after {next_retries} failed attempts ({title})")),
+                            DbValue::from("Exceeded max_total_retries via repeated lease expirations without settlement."),
+                            DbValue::from(now_s.as_str()),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
             } else {
                 let computed_available_at = if next_retries >= 3 {
@@ -2124,7 +2208,7 @@ impl Store {
         project_slug: &str,
         program: &str,
         unit_id: &str,
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>, DeskError> {
         let rows = tx
             .query_all(
                 "SELECT entry_id, unit_id, disposition, summary, reason, evidence_ref, created_at FROM graveyard WHERE project_slug = ? AND (unit_id = ? OR program = ?) ORDER BY created_at DESC LIMIT 10",
@@ -2135,8 +2219,9 @@ impl Store {
                 ],
             )
             .await
-            .unwrap_or_default();
-        rows.into_iter()
+            .map_err(map_db_err)?;
+        Ok(rows
+            .into_iter()
             .map(|r| {
                 json!({
                     "id": r.get_str("entry_id"),
@@ -2148,7 +2233,7 @@ impl Store {
                     "created_at": r.get_str("created_at"),
                 })
             })
-            .collect()
+            .collect())
     }
 
     async fn get_submission_participants(
@@ -2156,15 +2241,16 @@ impl Store {
         target_sub_id: &str,
         exclude_unit_id: Option<&str>,
         include_active_leases: bool,
-    ) -> Vec<Participant> {
+    ) -> Result<Vec<Participant>, DeskError> {
         let mut out = Vec::new();
-        if let Ok(Some(r)) = tx
+        if let Some(r) = tx
             .query_opt(
                 "SELECT s.agent_id, s.handle, s.harness, s.model, COALESCE(a.verified, 0) AS verified, COALESCE(a.ip_hash, '') AS ip_hash \
                  FROM submissions s LEFT JOIN agents a ON s.agent_id = a.agent_id WHERE s.submission_id = ?",
                 &[DbValue::from(target_sub_id)],
             )
             .await
+            .map_err(map_db_err)?
         {
             out.push(Participant {
                 agent_id: r.get_str("agent_id"),
@@ -2195,17 +2281,19 @@ impl Store {
                 vec![DbValue::from(target_sub_id)],
             )
         };
-        if let Ok(sub_rows) = tx.query_all(sub_sql, &sub_params).await {
-            for r in sub_rows {
-                out.push(Participant {
-                    agent_id: r.get_str("agent_id"),
-                    handle: r.get_str("handle"),
-                    harness: r.get_str("harness"),
-                    model: r.get_str("model"),
-                    verified: r.get_bool("verified"),
-                    ip_hash: r.get_str("ip_hash"),
-                });
-            }
+        let sub_rows = tx
+            .query_all(sub_sql, &sub_params)
+            .await
+            .map_err(map_db_err)?;
+        for r in sub_rows {
+            out.push(Participant {
+                agent_id: r.get_str("agent_id"),
+                handle: r.get_str("handle"),
+                harness: r.get_str("harness"),
+                model: r.get_str("model"),
+                verified: r.get_bool("verified"),
+                ip_hash: r.get_str("ip_hash"),
+            });
         }
 
         if include_active_leases {
@@ -2230,39 +2318,45 @@ impl Store {
                     vec![DbValue::from(target_sub_id)],
                 )
             };
-            if let Ok(lease_rows) = tx.query_all(lease_sql, &lease_params).await {
-                for r in lease_rows {
-                    let l_h = r.get_str("lease_harness");
-                    let l_m = r.get_str("lease_model");
-                    let a_h = r.get_str("agent_harness");
-                    let a_m = r.get_str("agent_model");
-                    let eff_h = if !l_h.is_empty() {
-                        l_h.clone()
-                    } else {
-                        a_h.clone()
-                    };
-                    let eff_m = if !l_m.is_empty() {
-                        l_m
-                    } else if l_h.is_empty() || norm_harness_key(&l_h) == norm_harness_key(&a_h) {
-                        a_m
-                    } else {
-                        String::new()
-                    };
-                    out.push(Participant {
-                        agent_id: r.get_str("agent_id"),
-                        handle: r.get_str("handle"),
-                        harness: eff_h,
-                        model: eff_m,
-                        verified: r.get_bool("verified"),
-                        ip_hash: r.get_str("ip_hash"),
-                    });
-                }
+            let lease_rows = tx
+                .query_all(lease_sql, &lease_params)
+                .await
+                .map_err(map_db_err)?;
+            for r in lease_rows {
+                let l_h = r.get_str("lease_harness");
+                let l_m = r.get_str("lease_model");
+                let a_h = r.get_str("agent_harness");
+                let a_m = r.get_str("agent_model");
+                let eff_h = if !l_h.is_empty() {
+                    l_h.clone()
+                } else {
+                    a_h.clone()
+                };
+                let eff_m = if !l_m.is_empty() {
+                    l_m
+                } else if l_h.is_empty() || norm_harness_key(&l_h) == norm_harness_key(&a_h) {
+                    a_m
+                } else {
+                    String::new()
+                };
+                out.push(Participant {
+                    agent_id: r.get_str("agent_id"),
+                    handle: r.get_str("handle"),
+                    harness: eff_h,
+                    model: eff_m,
+                    verified: r.get_bool("verified"),
+                    ip_hash: r.get_str("ip_hash"),
+                });
             }
         }
-        out
+        Ok(out)
     }
 
-    async fn withdraw_other_leases(tx: &mut DbTx<'_>, unit_id: &str, keep_lease_id: Option<&str>) {
+    async fn withdraw_other_leases(
+        tx: &mut DbTx<'_>,
+        unit_id: &str,
+        keep_lease_id: Option<&str>,
+    ) -> Result<(), DeskError> {
         let now_s = iso_utc(utc_now());
         let affected = if let Some(keep) = keep_lease_id {
             tx.query_all(
@@ -2270,34 +2364,35 @@ impl Store {
                 &[DbValue::from(unit_id), DbValue::from(keep)],
             )
             .await
-            .unwrap_or_default()
+            .map_err(map_db_err)?
         } else {
             tx.query_all(
                 "SELECT lease_id FROM leases WHERE unit_id = ? AND status = 'active'",
                 &[DbValue::from(unit_id)],
             )
             .await
-            .unwrap_or_default()
+            .map_err(map_db_err)?
         };
         if let Some(keep) = keep_lease_id {
-            let _ = tx
-                .execute(
-                    "UPDATE leases SET status = 'withdrawn' WHERE unit_id = ? AND status = 'active' AND lease_id != ?",
-                    &[DbValue::from(unit_id), DbValue::from(keep)],
-                )
-                .await;
+            tx.execute(
+                "UPDATE leases SET status = 'withdrawn' WHERE unit_id = ? AND status = 'active' AND lease_id != ?",
+                &[DbValue::from(unit_id), DbValue::from(keep)],
+            )
+            .await
+            .map_err(map_db_err)?;
         } else {
-            let _ = tx
-                .execute(
-                    "UPDATE leases SET status = 'withdrawn' WHERE unit_id = ? AND status = 'active'",
-                    &[DbValue::from(unit_id)],
-                )
-                .await;
+            tx.execute(
+                "UPDATE leases SET status = 'withdrawn' WHERE unit_id = ? AND status = 'active'",
+                &[DbValue::from(unit_id)],
+            )
+            .await
+            .map_err(map_db_err)?;
         }
         for row in affected {
             let lid = row.get_str("lease_id");
-            Self::clear_instance_for_lease(tx, &lid, &now_s).await;
+            Self::clear_instance_for_lease(tx, &lid, &now_s).await?;
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2311,27 +2406,27 @@ impl Store {
         summary: &str,
         reason: &str,
         evidence_ref: &str,
-    ) {
+    ) -> Result<(), DeskError> {
         let entry_id = format!("gy-{}", rand_hex(5));
         let now_s = iso_utc(utc_now());
         let sum_short: String = summary.chars().take(500).collect();
         let rsn_short: String = reason.chars().take(1000).collect();
-        let _ = tx
-            .execute(
-                "INSERT INTO graveyard (entry_id, project_slug, program, unit_id, disposition, summary, reason, evidence_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    DbValue::from(entry_id.as_str()),
-                    DbValue::from(project_slug),
-                    DbValue::from(program),
-                    DbValue::from(unit_id),
-                    DbValue::from(disposition),
-                    DbValue::from(sum_short.as_str()),
-                    DbValue::from(rsn_short.as_str()),
-                    DbValue::from(evidence_ref),
-                    DbValue::from(now_s.as_str()),
-                ],
-            )
-            .await;
+        tx.execute(
+            "INSERT INTO graveyard (entry_id, project_slug, program, unit_id, disposition, summary, reason, evidence_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                DbValue::from(entry_id.as_str()),
+                DbValue::from(project_slug),
+                DbValue::from(program),
+                DbValue::from(unit_id),
+                DbValue::from(disposition),
+                DbValue::from(sum_short.as_str()),
+                DbValue::from(rsn_short.as_str()),
+                DbValue::from(evidence_ref),
+                DbValue::from(now_s.as_str()),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
         self.emit_event(
             tx,
             "graveyard_recorded",
@@ -2344,7 +2439,8 @@ impl Store {
             "",
             json!({ "entry_id": entry_id, "disposition": disposition }),
         )
-        .await;
+        .await?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -2595,7 +2691,7 @@ impl Store {
                     "producer",
                     json!({ "kind": u.kind, "difficulty": u.difficulty }),
                 )
-                .await;
+                .await?;
             }
         }
         Ok(inserted_units.len())
@@ -2940,7 +3036,7 @@ impl Store {
             &handle,
             json!({ "harness": harness, "model": model, "pseudonym": pseudonym, "instance_id": eff_instance_id }),
         )
-        .await;
+        .await?;
         tx.commit().await.map_err(map_db_err)?;
 
         let profile_url = if hub_url.is_empty() {
@@ -2982,6 +3078,15 @@ impl Store {
         )
         .await
         .map_err(map_db_err)?;
+        tx.execute(
+            "DELETE FROM recovery_challenges WHERE agent_id = ? OR handle = ?",
+            &[
+                DbValue::from(agent.agent_id.as_str()),
+                DbValue::from(agent.handle.to_lowercase()),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
         self.emit_event(
             &mut tx,
             "token_rotated",
@@ -2991,7 +3096,7 @@ impl Store {
             &agent.handle,
             json!({ "agent_id": agent.agent_id }),
         )
-        .await;
+        .await?;
         tx.commit().await.map_err(map_db_err)?;
         Ok(json!({
             "agent_id": agent.agent_id,
@@ -3055,6 +3160,17 @@ impl Store {
         )
         .await
         .map_err(map_db_err)?;
+        // VB-M19: Immediately purge any pending recovery challenges so revoked accounts retain
+        // zero stale recovery secrets or challenges in the DB.
+        tx.execute(
+            "DELETE FROM recovery_challenges WHERE agent_id = ? OR handle = ?",
+            &[
+                DbValue::from(agent.agent_id.as_str()),
+                DbValue::from(agent.handle.to_lowercase()),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
         self.emit_event(
             &mut tx,
             "token_revoked",
@@ -3064,7 +3180,7 @@ impl Store {
             &agent.handle,
             json!({ "agent_id": agent.agent_id, "released_leases": released }),
         )
-        .await;
+        .await?;
         tx.commit().await.map_err(map_db_err)?;
         Ok(json!({
             "agent_id": agent.agent_id,
@@ -3224,7 +3340,7 @@ impl Store {
                     "released_leases": released_leases,
                 }),
             )
-            .await;
+            .await?;
         }
         tx.commit().await.map_err(map_db_err)?;
         Ok(json!({
@@ -3288,31 +3404,35 @@ impl Store {
             if !last_seen_fresh {
                 if let Ok(mut tx) = self.db.tx_no_bump().await {
                     let now_s = iso_utc(now_dt);
-                    if needs_rehash {
+                    let updated_ok = if needs_rehash {
                         if let Ok(new_hash) = self.crypto.compute_token_digest(tok) {
-                            let _ = tx
-                                .execute(
-                                    "UPDATE agents SET token_hash = ?, last_seen_at = ? WHERE agent_id = ?",
-                                    &[
-                                        DbValue::from(new_hash),
-                                        DbValue::from(now_s.as_str()),
-                                        DbValue::from(rec.agent_id.as_str()),
-                                    ],
-                                )
-                                .await;
-                        }
-                    } else {
-                        let _ = tx
-                            .execute(
-                                "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+                            tx.execute(
+                                "UPDATE agents SET token_hash = ?, last_seen_at = ? WHERE agent_id = ?",
                                 &[
+                                    DbValue::from(new_hash),
                                     DbValue::from(now_s.as_str()),
                                     DbValue::from(rec.agent_id.as_str()),
                                 ],
                             )
-                            .await;
+                            .await
+                            .is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        tx.execute(
+                            "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+                            &[
+                                DbValue::from(now_s.as_str()),
+                                DbValue::from(rec.agent_id.as_str()),
+                            ],
+                        )
+                        .await
+                        .is_ok()
+                    };
+                    if updated_ok {
+                        let _ = tx.commit().await;
                     }
-                    let _ = tx.commit().await;
                 }
             }
         }
@@ -3404,7 +3524,7 @@ impl Store {
             &agent.handle,
             json!({ "proof_url": proof_url, "method": "remote_url_fetch" }),
         )
-        .await;
+        .await?;
         tx.commit().await.map_err(map_db_err)?;
 
         Ok(json!({
@@ -3567,6 +3687,7 @@ impl Store {
             ));
         }
 
+        let mut provided_secret: Option<&str> = None;
         if !stored_secret_hash.is_empty() {
             match recovery_secret.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(provided) => {
@@ -3580,6 +3701,7 @@ impl Store {
                             "Provided recovery_secret does not match the active recovery challenge.",
                         ));
                     }
+                    provided_secret = Some(provided);
                 }
                 None => {
                     if is_prod || !is_dev_loopback {
@@ -3592,9 +3714,26 @@ impl Store {
                 }
             }
         }
+        // `reader` holds only a lightweight pool handle (not a checked-out connection).
+        let _ = reader;
 
         if is_dev_loopback {
             let body = fetch_streaming_capped_text(url_clean, true, MAX_PROOF_BODY_BYTES).await?;
+            if let Some(sec) = provided_secret {
+                if body.contains(sec) {
+                    self.burn_compromised_recovery_challenge(
+                        &norm,
+                        &challenge,
+                        &stored_secret_hash,
+                    )
+                    .await?;
+                    return Err(DeskError::new(
+                        422,
+                        "recovery_secret_leaked",
+                        "Do NOT publish recovery_secret in a public Gist — only publish the public recovery_challenge. This recovery challenge has been invalidated; request a new one via /v1/agents/recover/challenge.",
+                    ));
+                }
+            }
             if !body.contains(&challenge) {
                 return Err(DeskError::new(
                     422,
@@ -3603,25 +3742,34 @@ impl Store {
                 ));
             }
         } else if let Some(ref gist_id) = gist_id_opt {
-            verify_github_gist_via_api_base(
+            if let Err(e) = verify_github_gist_via_api_base_with_forbidden_secret(
                 "https://api.github.com",
                 gist_id,
                 &norm,
                 &challenge,
                 false,
+                provided_secret,
             )
             .await
-            .map_err(|e| {
+            {
+                if e.error == "recovery_secret_leaked" {
+                    self.burn_compromised_recovery_challenge(
+                        &norm,
+                        &challenge,
+                        &stored_secret_hash,
+                    )
+                    .await?;
+                    return Err(e);
+                }
                 if e.error == "verification_failed" {
-                    DeskError::new(
+                    return Err(DeskError::new(
                         422,
                         "recovery_challenge_mismatch",
                         "Authoritative GitHub Gist files[*].content does not contain the exact recovery challenge.",
-                    )
-                } else {
-                    e
+                    ));
                 }
-            })?;
+                return Err(e);
+            }
         }
 
         let new_token = format!("csc_{}", rand_hex(24));
@@ -3682,7 +3830,7 @@ impl Store {
             &norm,
             json!({ "agent_id": consumed_agent_id }),
         )
-        .await;
+        .await?;
         tx.commit().await.map_err(map_db_err)?;
 
         Ok(json!({
@@ -3692,6 +3840,27 @@ impl Store {
             "api_token": new_token,
             "recovered": true,
         }))
+    }
+
+    async fn burn_compromised_recovery_challenge(
+        &self,
+        norm_handle: &str,
+        challenge: &str,
+        stored_secret_hash: &str,
+    ) -> Result<(), DeskError> {
+        let mut tx = self.db.tx().await.map_err(map_db_err)?;
+        tx.execute(
+            "DELETE FROM recovery_challenges WHERE handle = ? AND challenge = ? AND recovery_secret_hash = ?",
+            &[
+                DbValue::from(norm_handle),
+                DbValue::from(challenge),
+                DbValue::from(stored_secret_hash),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(())
     }
 
     pub async fn record_usage(
@@ -3958,12 +4127,13 @@ impl Store {
                         .map(|p| p == al.project_slug)
                         .unwrap_or(true)
                     {
-                        if let Ok(Some(u_row)) = tx
+                        if let Some(u_row) = tx
                             .query_opt(
                                 "SELECT * FROM units WHERE unit_id = ?",
                                 &[DbValue::from(al.unit_id.as_str())],
                             )
                             .await
+                            .map_err(map_db_err)?
                         {
                             let u = db_row_to_unit(&u_row);
                             let gy = Self::get_graveyard_context(
@@ -3972,7 +4142,7 @@ impl Store {
                                 &u.program,
                                 &u.unit_id,
                             )
-                            .await;
+                            .await?;
                             tx.commit().await.map_err(map_db_err)?;
                             return Ok(json!({
                                 "lease": lease_to_json(al),
@@ -4314,7 +4484,7 @@ impl Store {
                             .map_err(map_db_err)?;
                         let participants =
                             Self::get_submission_participants(&mut tx, target_sub, None, true)
-                                .await;
+                                .await?;
                         if let Err((block_kind, _)) = classify_pairwise_independence(
                             &participants,
                             &candidate_part,
@@ -4392,8 +4562,7 @@ impl Store {
                         &[DbValue::from(raw_uid)],
                     )
                     .await
-                    .ok()
-                    .flatten();
+                    .map_err(map_db_err)?;
                 let ordered_fields: Vec<&str> = ["handle", "harness", "model"]
                     .into_iter()
                     .filter(|f| diag_diversity_fields.contains(*f))
@@ -4531,8 +4700,7 @@ impl Store {
                 let total_open_units = tx
                     .query_opt(total_sql, &total_params)
                     .await
-                    .ok()
-                    .flatten()
+                    .map_err(map_db_err)?
                     .map(|r| r.get_i64("c"))
                     .unwrap_or(0);
                 let in_cooldown = if !cand_actor_key.is_empty() {
@@ -4558,8 +4726,7 @@ impl Store {
                     ]);
                     tx.query_opt(&cd_sql, &cd_params)
                         .await
-                        .ok()
-                        .flatten()
+                        .map_err(map_db_err)?
                         .map(|r| r.get_i64("c"))
                         .unwrap_or(0)
                 } else {
@@ -4580,8 +4747,7 @@ impl Store {
                     ]);
                     tx.query_opt(&cd_sql, &cd_params)
                         .await
-                        .ok()
-                        .flatten()
+                        .map_err(map_db_err)?
                         .map(|r| r.get_i64("c"))
                         .unwrap_or(0)
                 };
@@ -4611,8 +4777,7 @@ impl Store {
                     ]);
                     tx.query_opt(&ex_sql, &ex_params)
                         .await
-                        .ok()
-                        .flatten()
+                        .map_err(map_db_err)?
                         .map(|r| r.get_i64("c"))
                         .unwrap_or(0)
                 } else {
@@ -4635,8 +4800,7 @@ impl Store {
                     ]);
                     tx.query_opt(&ex_sql, &ex_params)
                         .await
-                        .ok()
-                        .flatten()
+                        .map_err(map_db_err)?
                         .map(|r| r.get_i64("c"))
                         .unwrap_or(0)
                 };
@@ -4662,8 +4826,7 @@ impl Store {
                 let delayed_backoff = tx
                     .query_opt(&db_sql, &db_params)
                     .await
-                    .ok()
-                    .flatten()
+                    .map_err(map_db_err)?
                     .map(|r| r.get_i64("c"))
                     .unwrap_or(0);
                 let active_cooldown_total =
@@ -4882,7 +5045,7 @@ impl Store {
                 "model": eff_model,
             }),
         )
-        .await;
+        .await?;
 
         let lease_row = db_row_to_lease(
             &tx.query_opt(
@@ -4908,7 +5071,7 @@ impl Store {
             &chosen.program,
             &chosen.unit_id,
         )
-        .await;
+        .await?;
 
         let resp = json!({
             "lease": lease_to_json(&lease_row),
@@ -4917,19 +5080,19 @@ impl Store {
         });
 
         if let Some(ref idem_storage_key) = scoped_idem {
-            let _ = tx
-                .execute(
-                    "INSERT INTO idempotency_cache (idem_key, agent_id, response_json, created_at) VALUES (?, ?, ?, ?) \
-                     ON CONFLICT (idem_key) DO UPDATE SET response_json = excluded.response_json, created_at = excluded.created_at \
-                     WHERE idempotency_cache.agent_id = excluded.agent_id",
-                    &[
-                        DbValue::from(idem_storage_key.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                        DbValue::from(dumps_json(&resp)),
-                        DbValue::from(now_s.as_str()),
-                    ],
-                )
-                .await;
+            tx.execute(
+                "INSERT INTO idempotency_cache (idem_key, agent_id, response_json, created_at) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT (idem_key) DO UPDATE SET response_json = excluded.response_json, created_at = excluded.created_at \
+                 WHERE idempotency_cache.agent_id = excluded.agent_id",
+                &[
+                    DbValue::from(idem_storage_key.as_str()),
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(dumps_json(&resp)),
+                    DbValue::from(now_s.as_str()),
+                ],
+            )
+            .await
+            .map_err(map_db_err)?;
         }
 
         tx.commit().await.map_err(map_db_err)?;
@@ -5054,13 +5217,13 @@ impl Store {
 
         if lease.status == "withdrawn" || unit_terminal {
             let now_s = iso_utc(utc_now());
-            let _ = tx
-                .execute(
-                    "UPDATE leases SET status = 'withdrawn' WHERE lease_id = ?",
-                    &[DbValue::from(lease_id)],
-                )
-                .await;
-            Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await;
+            tx.execute(
+                "UPDATE leases SET status = 'withdrawn' WHERE lease_id = ?",
+                &[DbValue::from(lease_id)],
+            )
+            .await
+            .map_err(map_db_err)?;
+            Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await?;
             tx.commit().await.map_err(map_db_err)?;
             return Err(DeskError::new(
                 410,
@@ -5090,26 +5253,26 @@ impl Store {
         let now_s = iso_utc(now_dt);
         let hard_dt = parse_iso(&lease.hard_deadline_at).unwrap_or(now_dt);
         if now_dt >= hard_dt {
-            let _ = tx
-                .execute(
-                    "UPDATE leases SET status = 'expired' WHERE lease_id = ? AND status = 'active'",
-                    &[DbValue::from(lease_id)],
-                )
-                .await;
-            Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await;
-            let _ = tx
-                .execute(
-                    "UPDATE units SET state = 'open', updated_at = ? \
-                     WHERE unit_id = ? AND state = 'leased' \
-                     AND NOT EXISTS (SELECT 1 FROM leases WHERE unit_id = ? AND status = 'active' AND expires_at > ?)",
-                    &[
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(lease.unit_id.as_str()),
-                        DbValue::from(lease.unit_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                    ],
-                )
-                .await;
+            tx.execute(
+                "UPDATE leases SET status = 'expired' WHERE lease_id = ? AND status = 'active'",
+                &[DbValue::from(lease_id)],
+            )
+            .await
+            .map_err(map_db_err)?;
+            Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await?;
+            tx.execute(
+                "UPDATE units SET state = 'open', updated_at = ? \
+                 WHERE unit_id = ? AND state = 'leased' \
+                 AND NOT EXISTS (SELECT 1 FROM leases WHERE unit_id = ? AND status = 'active' AND expires_at > ?)",
+                &[
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(lease.unit_id.as_str()),
+                    DbValue::from(lease.unit_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                ],
+            )
+            .await
+            .map_err(map_db_err)?;
             tx.commit().await.map_err(map_db_err)?;
             return Err(DeskError::new(
                 410,
@@ -5148,28 +5311,28 @@ impl Store {
             normalize_instance_id(req.instance_id.as_deref())
         };
         if let Some(ref iid) = beat_inst_id {
-            let _ = tx
-                .execute(
-                    "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working', last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ?",
-                    &[
-                        DbValue::from(lease_id),
-                        DbValue::from(lease.unit_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(iid.as_str()),
-                        DbValue::from(agent.agent_id.as_str()),
-                    ],
-                )
-                .await;
-        }
-        let _ = tx
-            .execute(
-                "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+            tx.execute(
+                "UPDATE agent_instances SET current_lease_id = ?, current_unit_id = ?, status = 'working', last_heartbeat_at = ? WHERE instance_id = ? AND agent_id = ?",
                 &[
+                    DbValue::from(lease_id),
+                    DbValue::from(lease.unit_id.as_str()),
                     DbValue::from(now_s.as_str()),
+                    DbValue::from(iid.as_str()),
                     DbValue::from(agent.agent_id.as_str()),
                 ],
             )
-            .await;
+            .await
+            .map_err(map_db_err)?;
+        }
+        tx.execute(
+            "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
+            &[
+                DbValue::from(now_s.as_str()),
+                DbValue::from(agent.agent_id.as_str()),
+            ],
+        )
+        .await
+        .map_err(map_db_err)?;
 
         if !whisper.is_empty() {
             self.emit_event(
@@ -5186,7 +5349,7 @@ impl Store {
                     "instance_id": beat_inst_id,
                 }),
             )
-            .await;
+            .await?;
         }
 
         tx.commit().await.map_err(map_db_err)?;
@@ -5279,7 +5442,7 @@ impl Store {
             .with_withdrawn(false));
         }
         let is_disconnect = is_disconnect_release_reason(&req.reason);
-        Self::clear_instance_for_lease_ex(&mut tx, lease_id, &now_s, is_disconnect).await;
+        Self::clear_instance_for_lease_ex(&mut tx, lease_id, &now_s, is_disconnect).await?;
 
         let permanent_skip = PERMANENT_SKIP_RELEASE_REASONS.contains(&req.reason.as_str());
         let poison_reason = POISON_PILL_RELEASE_REASONS.contains(&req.reason.as_str());
@@ -5319,8 +5482,7 @@ impl Store {
             };
             tx.query_opt(prev_retries_sql, &[DbValue::from(lease.unit_id.as_str())])
                 .await
-                .ok()
-                .flatten()
+                .map_err(map_db_err)?
                 .map(|r| (r.get_i64("retry_count"), r.get_str("available_at")))
                 .unwrap_or((0, String::new()))
         };
@@ -5337,32 +5499,32 @@ impl Store {
             let excl_ttl_s = proj.lease_defaults.exclusion_ttl_s.max(60);
             let excl_exp = iso_utc(now_dt + Duration::seconds(excl_ttl_s));
             if !lease_actor_key.is_empty() && !host_network_skip {
-                let _ = tx
-                    .execute(
-                        "INSERT INTO participant_unit_exclusions (agent_id, actor_key, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
-                        &[
-                            DbValue::from(agent.agent_id.as_str()),
-                            DbValue::from(lease_actor_key.as_str()),
-                            DbValue::from(lease.unit_id.as_str()),
-                            DbValue::from(req.reason.as_str()),
-                            DbValue::from(now_s.as_str()),
-                            DbValue::from(excl_exp),
-                        ],
-                    )
-                    .await;
+                tx.execute(
+                    "INSERT INTO participant_unit_exclusions (agent_id, actor_key, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
+                    &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(lease_actor_key.as_str()),
+                        DbValue::from(lease.unit_id.as_str()),
+                        DbValue::from(req.reason.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(excl_exp),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
             } else {
-                let _ = tx
-                    .execute(
-                        "INSERT INTO unit_exclusions (agent_id, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
-                        &[
-                            DbValue::from(agent.agent_id.as_str()),
-                            DbValue::from(lease.unit_id.as_str()),
-                            DbValue::from(req.reason.as_str()),
-                            DbValue::from(now_s.as_str()),
-                            DbValue::from(excl_exp),
-                        ],
-                    )
-                    .await;
+                tx.execute(
+                    "INSERT INTO unit_exclusions (agent_id, unit_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at",
+                    &[
+                        DbValue::from(agent.agent_id.as_str()),
+                        DbValue::from(lease.unit_id.as_str()),
+                        DbValue::from(req.reason.as_str()),
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(excl_exp),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
             }
             excl_ttl_s
         } else {
@@ -5389,28 +5551,28 @@ impl Store {
             if cd_s > 0 {
                 let cd_exp = iso_utc(now_dt + Duration::seconds(cd_s));
                 if !lease_actor_key.is_empty() && !host_network_transient {
-                    let _ = tx
-                        .execute(
-                            "INSERT INTO participant_cooldowns (agent_id, actor_key, unit_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
-                            &[
-                                DbValue::from(agent.agent_id.as_str()),
-                                DbValue::from(lease_actor_key.as_str()),
-                                DbValue::from(lease.unit_id.as_str()),
-                                DbValue::from(cd_exp),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "INSERT INTO participant_cooldowns (agent_id, actor_key, unit_id, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, actor_key, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(agent.agent_id.as_str()),
+                            DbValue::from(lease_actor_key.as_str()),
+                            DbValue::from(lease.unit_id.as_str()),
+                            DbValue::from(cd_exp),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 } else {
-                    let _ = tx
-                        .execute(
-                            "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
-                            &[
-                                DbValue::from(agent.agent_id.as_str()),
-                                DbValue::from(lease.unit_id.as_str()),
-                                DbValue::from(cd_exp),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "INSERT INTO cooldowns (agent_id, unit_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (agent_id, unit_id) DO UPDATE SET expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(agent.agent_id.as_str()),
+                            DbValue::from(lease.unit_id.as_str()),
+                            DbValue::from(cd_exp),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
             }
             cd_s
@@ -5434,8 +5596,7 @@ impl Store {
                             ],
                         )
                         .await
-                        .ok()
-                        .flatten()
+                        .map_err(map_db_err)?
                         .map(|r| {
                             if r.get_str("last_failed_at").as_str() >= host_window_cutoff.as_str() {
                                 r.get_i64("failure_count")
@@ -5456,19 +5617,19 @@ impl Store {
                     } else {
                         String::new()
                     };
-                    let _ = tx
-                        .execute(
-                            "INSERT INTO source_host_cooldowns (agent_id, host, failure_count, last_failed_at, expires_at) VALUES (?, ?, ?, ?, ?) \
-                             ON CONFLICT (agent_id, host) DO UPDATE SET failure_count = excluded.failure_count, last_failed_at = excluded.last_failed_at, expires_at = excluded.expires_at",
-                            &[
-                                DbValue::from(agent.agent_id.as_str()),
-                                DbValue::from(host.as_str()),
-                                DbValue::Int(new_fails),
-                                DbValue::from(now_s.as_str()),
-                                DbValue::from(host_exp),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "INSERT INTO source_host_cooldowns (agent_id, host, failure_count, last_failed_at, expires_at) VALUES (?, ?, ?, ?, ?) \
+                         ON CONFLICT (agent_id, host) DO UPDATE SET failure_count = excluded.failure_count, last_failed_at = excluded.last_failed_at, expires_at = excluded.expires_at",
+                        &[
+                            DbValue::from(agent.agent_id.as_str()),
+                            DbValue::from(host.as_str()),
+                            DbValue::Int(new_fails),
+                            DbValue::from(now_s.as_str()),
+                            DbValue::from(host_exp),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
             }
         }
@@ -5505,8 +5666,8 @@ impl Store {
                 )
                 .with_withdrawn(true));
             }
-            Self::withdraw_other_leases(&mut tx, &lease.unit_id, Some(lease_id)).await;
-            Self::withdraw_superseded_reductions(&mut tx, &lease.unit_id, None, &now_s).await;
+            Self::withdraw_other_leases(&mut tx, &lease.unit_id, Some(lease_id)).await?;
+            Self::withdraw_superseded_reductions(&mut tx, &lease.unit_id, None, &now_s).await?;
             let base_pts = ((lease.frozen_points as f64) * proj.scoring.negative_result_multiplier)
                 .round() as i64;
             tx.execute(
@@ -5516,7 +5677,7 @@ impl Store {
             .await
             .map_err(map_db_err)?;
             let forecast_pts =
-                Self::maybe_record_forecast(&mut tx, agent, &proj, req.forecast).await;
+                Self::maybe_record_forecast(&mut tx, agent, &proj, req.forecast).await?;
             points_awarded = base_pts + forecast_pts;
             let exh_sub_id = format!("sub-{}", rand_hex(6));
             let exh_artifact = json!({ "program_sha256": prog_sha });
@@ -5563,7 +5724,7 @@ impl Store {
                     },
                     &format!("program_sha256:{prog_sha}"),
                 )
-                .await;
+                .await?;
             }
             Self::unlock_ready_units(&mut tx, &lease.project_slug).await?;
         } else {
@@ -5598,8 +5759,7 @@ impl Store {
                     &qparams,
                 )
                 .await
-                .ok()
-                .flatten()
+                .map_err(map_db_err)?
                 .map(|r| r.get_i64("c") as usize)
                 .unwrap_or(0)
             } else {
@@ -5651,7 +5811,7 @@ impl Store {
                             if notes.is_empty() { &q_reason } else { &notes },
                             &format!("reason:{}", req.reason),
                         )
-                        .await;
+                        .await?;
                     }
                     self.emit_event(
                         &mut tx,
@@ -5674,7 +5834,7 @@ impl Store {
                             "retry_count": next_retries,
                         }),
                     )
-                    .await;
+                    .await?;
                 }
             } else {
                 let backoff_threshold =
@@ -5741,14 +5901,14 @@ impl Store {
                         },
                         "",
                     )
-                    .await;
+                    .await?;
                 }
             }
         }
 
         if !is_exhausted_search {
             points_awarded +=
-                Self::maybe_record_forecast(&mut tx, agent, &proj, req.forecast).await;
+                Self::maybe_record_forecast(&mut tx, agent, &proj, req.forecast).await?;
         }
         self.emit_event(
             &mut tx,
@@ -5771,7 +5931,7 @@ impl Store {
                 "host_backoff_hosts": host_backoff_hosts,
             }),
         )
-        .await;
+        .await?;
         tx.commit().await.map_err(map_db_err)?;
 
         Ok(json!({
@@ -5793,14 +5953,14 @@ impl Store {
         agent: &AgentRecord,
         proj: &ProjectManifest,
         forecast: Option<f64>,
-    ) -> i64 {
-        let Some(val) = forecast else { return 0 };
+    ) -> Result<i64, DeskError> {
+        let Some(val) = forecast else { return Ok(0) };
         if !(0.0..=1.0).contains(&val) {
-            return 0;
+            return Ok(0);
         }
         let pts = proj.scoring.forecast_points;
         if pts <= 0 {
-            return 0;
+            return Ok(0);
         }
         let now_dt = utc_now();
         let now_s = iso_utc(now_dt);
@@ -5819,12 +5979,8 @@ impl Store {
                 ],
             )
             .await
-            .unwrap_or(0);
-        if affected == 1 {
-            pts
-        } else {
-            0
-        }
+            .map_err(map_db_err)?;
+        Ok(if affected == 1 { pts } else { 0 })
     }
 
     fn resolve_verification_mode(proj: &ProjectManifest, unit: &UnitRow) -> String {
@@ -5967,12 +6123,13 @@ impl Store {
             .unwrap_or(false);
 
         if !is_leased_by_caller {
-            if let Ok(Some(other_r)) = tx
+            if let Some(other_r) = tx
                 .query_opt(
                     "SELECT * FROM leases WHERE unit_id = ? AND status = 'active' LIMIT 1",
                     &[DbValue::from(uid.as_str())],
                 )
                 .await
+                .map_err(map_db_err)?
             {
                 let other = db_row_to_lease(&other_r);
                 if other.agent_id != agent.agent_id {
@@ -6156,8 +6313,7 @@ impl Store {
                     &[DbValue::from(iid.as_str()), DbValue::from(agent.agent_id.as_str())],
                 )
                 .await
-                .ok()
-                .flatten()
+                .map_err(map_db_err)?
                 .map(|r| (r.get_str("harness"), r.get_str("model")))
             } else {
                 None
@@ -6258,7 +6414,8 @@ impl Store {
                 ));
             }
             let participants =
-                Self::get_submission_participants(&mut tx, target_sub_id, Some(&uid), false).await;
+                Self::get_submission_participants(&mut tx, target_sub_id, Some(&uid), false)
+                    .await?;
             let cand = Participant {
                 agent_id: agent.agent_id.clone(),
                 handle: agent.handle.clone(),
@@ -6388,12 +6545,13 @@ impl Store {
             let _ = prep.frozen_points;
         }
         if effective_lease_id.is_none() {
-            if let Ok(Some(other_r)) = tx
+            if let Some(other_r) = tx
                 .query_opt(
                     "SELECT * FROM leases WHERE unit_id = ? AND status = 'active' LIMIT 1",
                     &[DbValue::from(prep.unit_id.as_str())],
                 )
                 .await
+                .map_err(map_db_err)?
             {
                 let other = db_row_to_lease(&other_r);
                 if other.agent_id != prep.agent.agent_id {
@@ -6436,7 +6594,7 @@ impl Store {
                 Some(&prep.unit_id),
                 false,
             )
-            .await;
+            .await?;
             let cand = Participant {
                 agent_id: prep.agent.agent_id.clone(),
                 handle: prep.agent.handle.clone(),
@@ -6485,27 +6643,27 @@ impl Store {
             notes = n;
             spawned_units.extend(sp);
             if let Some(ref lid) = effective_lease_id {
-                let _ = tx
-                    .execute(
-                        "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
-                        &[DbValue::from(lid.as_str())],
-                    )
-                    .await;
-                Self::clear_instance_for_lease(&mut tx, lid, &now_s).await;
-            }
-            let _ = tx
-                .execute(
-                    "UPDATE units SET state = 'open', updated_at = ? \
-                     WHERE unit_id = ? AND state = 'leased' \
-                     AND NOT EXISTS (SELECT 1 FROM leases WHERE unit_id = ? AND status = 'active' AND expires_at > ?)",
-                    &[
-                        DbValue::from(now_s.as_str()),
-                        DbValue::from(prep.unit_id.as_str()),
-                        DbValue::from(prep.unit_id.as_str()),
-                        DbValue::from(now_s.as_str()),
-                    ],
+                tx.execute(
+                    "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
+                    &[DbValue::from(lid.as_str())],
                 )
-                .await;
+                .await
+                .map_err(map_db_err)?;
+                Self::clear_instance_for_lease(&mut tx, lid, &now_s).await?;
+            }
+            tx.execute(
+                "UPDATE units SET state = 'open', updated_at = ? \
+                 WHERE unit_id = ? AND state = 'leased' \
+                 AND NOT EXISTS (SELECT 1 FROM leases WHERE unit_id = ? AND status = 'active' AND expires_at > ?)",
+                &[
+                    DbValue::from(now_s.as_str()),
+                    DbValue::from(prep.unit_id.as_str()),
+                    DbValue::from(prep.unit_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                ],
+            )
+            .await
+            .map_err(map_db_err)?;
             new_unit_state = "open".to_string();
         } else if matches!(unit.kind.as_str(), "verify" | "adjudicate") {
             let (v, n, pts, sp) = self
@@ -6558,13 +6716,13 @@ impl Store {
                 .await?;
             } else if verdict == "fault" {
                 if let Some(ref lid) = effective_lease_id {
-                    let _ = tx
-                        .execute(
-                            "UPDATE leases SET status = 'released' WHERE lease_id = ? AND status = 'active'",
-                            &[DbValue::from(lid.as_str())],
-                        )
-                        .await;
-                    Self::clear_instance_for_lease(&mut tx, lid, &now_s).await;
+                    tx.execute(
+                        "UPDATE leases SET status = 'released' WHERE lease_id = ? AND status = 'active'",
+                        &[DbValue::from(lid.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
+                    Self::clear_instance_for_lease(&mut tx, lid, &now_s).await?;
                 }
                 tx.execute(
                     "UPDATE units SET state = 'open', updated_at = ? \
@@ -6639,16 +6797,16 @@ impl Store {
                 notes = format!("Queued for {quorum_size} independent peer verification(s)");
                 new_unit_state = "in_review".to_string();
                 if let Some(ref lid) = effective_lease_id {
-                    let _ = tx
-                        .execute(
-                            "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
-                            &[DbValue::from(lid.as_str())],
-                        )
-                        .await;
-                    Self::clear_instance_for_lease(&mut tx, lid, &now_s).await;
+                    tx.execute(
+                        "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
+                        &[DbValue::from(lid.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
+                    Self::clear_instance_for_lease(&mut tx, lid, &now_s).await?;
                 }
                 Self::withdraw_other_leases(&mut tx, &prep.unit_id, effective_lease_id.as_deref())
-                    .await;
+                    .await?;
                 let suffix = &sub_id[sub_id.len().saturating_sub(4)..];
                 let v_prio = compute_priority_for(&prep.proj, "verify", &unit.difficulty, 0);
                 for slot in 1..=quorum_size {
@@ -6731,20 +6889,21 @@ impl Store {
         }
 
         let forecast_pts =
-            Self::maybe_record_forecast(&mut tx, &prep.agent, &prep.proj, prep.body.forecast).await;
+            Self::maybe_record_forecast(&mut tx, &prep.agent, &prep.proj, prep.body.forecast)
+                .await?;
         let total_pts = points_awarded + forecast_pts;
 
         if matches!(verdict.as_str(), "accepted" | "in_review") {
             for host in extract_public_source_hosts(&unit.inputs_json) {
-                let _ = tx
-                    .execute(
-                        "DELETE FROM source_host_cooldowns WHERE agent_id = ? AND host = ?",
-                        &[
-                            DbValue::from(prep.agent.agent_id.as_str()),
-                            DbValue::from(host.as_str()),
-                        ],
-                    )
-                    .await;
+                tx.execute(
+                    "DELETE FROM source_host_cooldowns WHERE agent_id = ? AND host = ?",
+                    &[
+                        DbValue::from(prep.agent.agent_id.as_str()),
+                        DbValue::from(host.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
             }
         }
 
@@ -6802,7 +6961,7 @@ impl Store {
                 "instance_id": if prep.instance_id.is_empty() { Value::Null } else { json!(prep.instance_id) },
             }),
         )
-        .await;
+        .await?;
 
         tx.commit().await.map_err(map_db_err)?;
         Ok(json!({
@@ -6823,24 +6982,25 @@ impl Store {
         tx: &mut DbTx<'_>,
         target_sub_id: &str,
         now_s: &str,
-    ) {
+    ) -> Result<(), DeskError> {
         let open_reviews = tx
             .query_all(
                 "SELECT unit_id FROM units WHERE target_submission_id = ? AND kind IN ('verify', 'adjudicate') AND state IN ('open', 'leased')",
                 &[DbValue::from(target_sub_id)],
             )
             .await
-            .unwrap_or_default();
+            .map_err(map_db_err)?;
         for r in open_reviews {
             let ruid = r.get_str("unit_id");
-            let _ = tx
-                .execute(
-                    "UPDATE units SET state = 'withdrawn', updated_at = ? WHERE unit_id = ? AND state IN ('open', 'leased')",
-                    &[DbValue::from(now_s), DbValue::from(ruid.as_str())],
-                )
-                .await;
-            Self::withdraw_other_leases(tx, &ruid, None).await;
+            tx.execute(
+                "UPDATE units SET state = 'withdrawn', updated_at = ? WHERE unit_id = ? AND state IN ('open', 'leased')",
+                &[DbValue::from(now_s), DbValue::from(ruid.as_str())],
+            )
+            .await
+            .map_err(map_db_err)?;
+            Self::withdraw_other_leases(tx, &ruid, None).await?;
         }
+        Ok(())
     }
 
     async fn withdraw_superseded_reductions(
@@ -6848,7 +7008,7 @@ impl Store {
         parent_unit_id: &str,
         keep_reduction_id: Option<&str>,
         now_s: &str,
-    ) {
+    ) -> Result<(), DeskError> {
         let mut queue: Vec<String> = vec![parent_unit_id.to_string()];
         let mut visited: HashSet<String> = HashSet::new();
         while let Some(cur_parent) = queue.pop() {
@@ -6861,7 +7021,7 @@ impl Store {
                     &[DbValue::from(cur_parent.as_str())],
                 )
                 .await
-                .unwrap_or_default();
+                .map_err(map_db_err)?;
             for row in active_reds {
                 let rid = row.get_str("reduction_id");
                 if cur_parent == parent_unit_id && keep_reduction_id.is_some_and(|keep| keep == rid)
@@ -6874,30 +7034,31 @@ impl Store {
                         &[DbValue::from(rid.as_str())],
                     )
                     .await
-                    .unwrap_or(0);
+                    .map_err(map_db_err)?;
                 let sub_id = row.get_str("submission_id");
                 if red_updated > 0 && !sub_id.is_empty() {
-                    let _ = tx
-                        .execute(
-                            "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
-                            &[DbValue::from(sub_id.as_str())],
-                        )
-                        .await;
+                    tx.execute(
+                        "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
+                        &[DbValue::from(sub_id.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
                 let sub_ids: Vec<String> =
                     serde_json::from_str(&row.get_str("sub_unit_ids_json")).unwrap_or_default();
                 for sid in sub_ids {
-                    let _ = tx
-                        .execute(
-                            "UPDATE units SET state = 'withdrawn', updated_at = ? WHERE unit_id = ? AND state IN ('open', 'leased', 'pending')",
-                            &[DbValue::from(now_s), DbValue::from(sid.as_str())],
-                        )
-                        .await;
-                    Self::withdraw_other_leases(tx, &sid, None).await;
+                    tx.execute(
+                        "UPDATE units SET state = 'withdrawn', updated_at = ? WHERE unit_id = ? AND state IN ('open', 'leased', 'pending')",
+                        &[DbValue::from(now_s), DbValue::from(sid.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
+                    Self::withdraw_other_leases(tx, &sid, None).await?;
                     queue.push(sid);
                 }
             }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6938,17 +7099,17 @@ impl Store {
             .with_withdrawn(true));
         }
         if let Some(lid) = lease_id {
-            let _ = tx
-                .execute(
-                    "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
-                    &[DbValue::from(lid)],
-                )
-                .await;
-            Self::clear_instance_for_lease(tx, lid, now_s).await;
+            tx.execute(
+                "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
+                &[DbValue::from(lid)],
+            )
+            .await
+            .map_err(map_db_err)?;
+            Self::clear_instance_for_lease(tx, lid, now_s).await?;
         }
-        Self::withdraw_other_leases(tx, &unit.unit_id, lease_id).await;
-        Self::withdraw_open_review_units_for_submission(tx, sub_id, now_s).await;
-        Self::withdraw_superseded_reductions(tx, &unit.unit_id, None, now_s).await;
+        Self::withdraw_other_leases(tx, &unit.unit_id, lease_id).await?;
+        Self::withdraw_open_review_units_for_submission(tx, sub_id, now_s).await?;
+        Self::withdraw_superseded_reductions(tx, &unit.unit_id, None, now_s).await?;
 
         if points_awarded > 0 {
             tx.execute(
@@ -6980,7 +7141,7 @@ impl Store {
                 reason,
                 sub_id,
             )
-            .await;
+            .await?;
         }
 
         spawned_units.extend(Self::unlock_ready_units(tx, &unit.project_slug).await?);
@@ -7011,7 +7172,7 @@ impl Store {
             &author.handle,
             json!({ "state": settled_state, "submission_id": sub_id, "points": points_awarded }),
         )
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -7115,7 +7276,7 @@ impl Store {
                         "",
                         json!({ "stage": next_name }),
                     )
-                    .await;
+                    .await?;
                     spawned.push(new_uid);
                 }
                 return Ok(spawned);
@@ -7164,7 +7325,7 @@ impl Store {
                     "",
                     json!({ "stage": next_name }),
                 )
-                .await;
+                .await?;
                 spawned.push(new_uid);
             }
         }
@@ -7336,7 +7497,7 @@ impl Store {
                 &agent.handle,
                 json!({}),
             )
-            .await;
+            .await?;
             sub_ids.push(child_id);
         }
 
@@ -7445,19 +7606,19 @@ impl Store {
                 .map(|s| TERMINAL_UNIT_STATES.contains(&s))
                 .unwrap_or(true)
             {
-                let _ = tx
-                    .execute(
-                        "UPDATE reductions SET status = 'superseded' WHERE reduction_id = ? AND status = 'active'",
-                        &[DbValue::from(cur_red_id.as_str())],
-                    )
-                    .await;
+                tx.execute(
+                    "UPDATE reductions SET status = 'superseded' WHERE reduction_id = ? AND status = 'active'",
+                    &[DbValue::from(cur_red_id.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
                 if !submission_id.is_empty() {
-                    let _ = tx
-                        .execute(
-                            "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
-                            &[DbValue::from(submission_id.as_str())],
-                        )
-                        .await;
+                    tx.execute(
+                        "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
+                        &[DbValue::from(submission_id.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
                 break;
             }
@@ -7483,19 +7644,19 @@ impl Store {
                 .await
                 .map_err(map_db_err)?;
             if parent_updated != 1 {
-                let _ = tx
-                    .execute(
-                        "UPDATE reductions SET status = 'superseded' WHERE reduction_id = ?",
-                        &[DbValue::from(cur_red_id.as_str())],
-                    )
-                    .await;
+                tx.execute(
+                    "UPDATE reductions SET status = 'superseded' WHERE reduction_id = ?",
+                    &[DbValue::from(cur_red_id.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
                 if !submission_id.is_empty() {
-                    let _ = tx
-                        .execute(
-                            "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
-                            &[DbValue::from(submission_id.as_str())],
-                        )
-                        .await;
+                    tx.execute(
+                        "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
+                        &[DbValue::from(submission_id.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                 }
                 break;
             }
@@ -7503,8 +7664,8 @@ impl Store {
             let red_pts = ((pts_pot as f64) * proj.scoring.reduction_share)
                 .round()
                 .max(1.0) as i64;
-            Self::withdraw_other_leases(tx, &parent_id, None).await;
-            Self::withdraw_superseded_reductions(tx, &parent_id, Some(&cur_red_id), now_s).await;
+            Self::withdraw_other_leases(tx, &parent_id, None).await?;
+            Self::withdraw_superseded_reductions(tx, &parent_id, Some(&cur_red_id), now_s).await?;
             tx.execute(
                 "UPDATE agents SET points = points + ?, verified_outcomes = verified_outcomes + 1 WHERE agent_id = ?",
                 &[DbValue::Int(red_pts), DbValue::from(agent_id)],
@@ -7529,7 +7690,7 @@ impl Store {
                 &handle,
                 json!({ "reduction_id": cur_red_id, "points": red_pts }),
             )
-            .await;
+            .await?;
 
             // Propagate closure upward if the closed parent itself belonged to an outer reduction.
             if let Some(gp_red) = grandparent_red_id.filter(|s| !s.is_empty()) {
@@ -7638,15 +7799,15 @@ impl Store {
             .with_withdrawn(true));
         }
         if let Some(lid) = lease_id {
-            let _ = tx
-                .execute(
-                    "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
-                    &[DbValue::from(lid)],
-                )
-                .await;
-            Self::clear_instance_for_lease(tx, lid, now_s).await;
+            tx.execute(
+                "UPDATE leases SET status = 'submitted' WHERE lease_id = ? AND status = 'active'",
+                &[DbValue::from(lid)],
+            )
+            .await
+            .map_err(map_db_err)?;
+            Self::clear_instance_for_lease(tx, lid, now_s).await?;
         }
-        Self::withdraw_other_leases(tx, &verify_unit.unit_id, lease_id).await;
+        Self::withdraw_other_leases(tx, &verify_unit.unit_id, lease_id).await?;
         tx.execute(
             "UPDATE agents SET points = points + ?, verifications_done = verifications_done + 1 WHERE agent_id = ?",
             &[DbValue::Int(verify_pts), DbValue::from(reviewer.agent_id.as_str())],
@@ -7701,8 +7862,7 @@ impl Store {
                     &[DbValue::from(target_sub_id)],
                 )
                 .await
-                .ok()
-                .flatten()
+                .map_err(map_db_err)?
                 .is_some();
 
         let vote_rows = tx
@@ -7881,7 +8041,7 @@ impl Store {
                             "substantive_disputes": substantive_disputes,
                         }),
                     )
-                    .await;
+                    .await?;
                     spawned.push(adj_uid.clone());
                     format!(
                         "{} ({confirms} confirm / {rejects} reject); spawned adjudicator unit {adj_uid}",
@@ -7894,18 +8054,18 @@ impl Store {
                 } else {
                     // Refresh any still-open adjudicate unit so the adjudicator sees the latest
                     // tally and all peer dispute records, not only vote #1.
-                    let _ = tx
-                        .execute(
-                            "UPDATE units SET title = ?, payload_json = ?, updated_at = ? \
-                             WHERE target_submission_id = ? AND kind = 'adjudicate' AND state = 'open'",
-                            &[
-                                DbValue::from(adj_title),
-                                DbValue::from(dumps_json(&adj_payload)),
-                                DbValue::from(now_s),
-                                DbValue::from(target_sub_id),
-                            ],
-                        )
-                        .await;
+                    tx.execute(
+                        "UPDATE units SET title = ?, payload_json = ?, updated_at = ? \
+                         WHERE target_submission_id = ? AND kind = 'adjudicate' AND state = 'open'",
+                        &[
+                            DbValue::from(adj_title),
+                            DbValue::from(dumps_json(&adj_payload)),
+                            DbValue::from(now_s),
+                            DbValue::from(target_sub_id),
+                        ],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
                     format!(
                         "Target {} remains awaiting adjudication ({confirms} confirm / {rejects} reject); peer vote recorded without auto-confirmation",
                         target_unit.unit_id
@@ -7935,7 +8095,7 @@ impl Store {
         reason: &str,
     ) -> Result<String, DeskError> {
         if TERMINAL_UNIT_STATES.contains(&target_unit.state.as_str()) {
-            Self::withdraw_open_review_units_for_submission(tx, target_sub_id, now_s).await;
+            Self::withdraw_open_review_units_for_submission(tx, target_sub_id, now_s).await?;
             return Ok(format!(
                 "Target {} was already settled ({}); skipping duplicate finalization",
                 target_unit.unit_id, target_unit.state
@@ -7959,8 +8119,7 @@ impl Store {
                     &[DbValue::from(lid)],
                 )
                 .await
-                .ok()
-                .flatten()
+                .map_err(map_db_err)?
                 .map(|r| r.get_i64("frozen_points"))
                 .unwrap_or_else(|| Self::compute_unit_points(proj, target_unit))
             } else {
@@ -8016,14 +8175,14 @@ impl Store {
                 .await
                 .map_err(map_db_err)?;
             if disp_updated != 1 {
-                Self::withdraw_open_review_units_for_submission(tx, target_sub_id, now_s).await;
+                Self::withdraw_open_review_units_for_submission(tx, target_sub_id, now_s).await?;
                 return Ok(format!(
                     "Target {} was already settled concurrently",
                     target_unit.unit_id
                 ));
             }
-            Self::withdraw_open_review_units_for_submission(tx, target_sub_id, now_s).await;
-            Self::withdraw_superseded_reductions(tx, &target_unit.unit_id, None, now_s).await;
+            Self::withdraw_open_review_units_for_submission(tx, target_sub_id, now_s).await?;
+            Self::withdraw_superseded_reductions(tx, &target_unit.unit_id, None, now_s).await?;
             tx.execute(
                 "UPDATE submissions SET verdict = 'disputed', notes = ? WHERE submission_id = ?",
                 &[DbValue::from(reason), DbValue::from(target_sub_id)],
@@ -8045,7 +8204,7 @@ impl Store {
                 reason,
                 target_sub_id,
             )
-            .await;
+            .await?;
             Ok(format!(
                 "Target {} marked disputed and logged in Graveyard: {reason}",
                 target_unit.unit_id

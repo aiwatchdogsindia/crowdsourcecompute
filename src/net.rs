@@ -90,6 +90,19 @@ pub fn cloudflare_proxy_nets() -> &'static [IpNet] {
     })
 }
 
+/// Return `true` when environment variable `var_name` is set to a canonical truthy literal
+/// (`"1"`, `"true"`, `"yes"`, `"on"`, case-insensitive, whitespace-trimmed).
+pub fn env_truthy(var_name: &str) -> bool {
+    matches!(
+        std::env::var(var_name)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// Configuration for trusting proxy-forwarded IP and scheme headers (`X-Real-IP`, `X-Forwarded-For`,
 /// `X-Forwarded-Proto`, `CF-Connecting-IP`).
 #[derive(Debug, Clone, Default)]
@@ -103,19 +116,9 @@ impl TrustedProxyConfig {
     /// Load proxy trust settings from `<PREFIX>_TRUST_PROXY`, `<PREFIX>_TRUSTED_PROXY_IPS`,
     /// `<PREFIX>_TRUST_CLOUDFLARE` (and automatically trust loopback/private proxies on Vercel).
     pub fn from_env(prefix: &str) -> Self {
-        let truthy = |name: &str| {
-            matches!(
-                std::env::var(name)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        };
-        let on_vercel = truthy("VERCEL");
-        let trust_proxy = on_vercel || truthy(&format!("{prefix}_TRUST_PROXY"));
-        let trust_cloudflare = truthy(&format!("{prefix}_TRUST_CLOUDFLARE"));
+        let on_vercel = env_truthy("VERCEL");
+        let trust_proxy = on_vercel || env_truthy(&format!("{prefix}_TRUST_PROXY"));
+        let trust_cloudflare = env_truthy(&format!("{prefix}_TRUST_CLOUDFLARE"));
         let raw_ips = std::env::var(format!("{prefix}_TRUSTED_PROXY_IPS")).unwrap_or_default();
         let explicit_nets = parse_ip_nets(&raw_ips);
         // Fail closed: if `<PREFIX>_TRUSTED_PROXY_IPS` was explicitly configured with non-empty

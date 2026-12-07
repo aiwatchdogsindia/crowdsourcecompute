@@ -1710,12 +1710,16 @@ pub async fn serve_with_config(addr: &str, store: Store, config: HubConfig) -> R
         }
     });
 
+    let shutdown_sse = state.store.sse.clone();
     let app = build_router(state);
     let res = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_sse.shutdown();
+    })
     .await
     .map_err(|e| format!("Server error: {e}"));
     reaper.abort();

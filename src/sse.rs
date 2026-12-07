@@ -23,6 +23,8 @@ pub const DEFAULT_AUTH_MAX_PER_CLIENT: usize = 5;
 pub const DEFAULT_RESERVED_AUTH_SLOTS_PCT: usize = 20;
 pub const DEFAULT_MAX_OPENS_PER_MIN: usize = 12;
 pub const DEFAULT_DB_POLL_SECONDS: f64 = 2.0;
+pub const DEFAULT_SSE_MAX_DURATION_SECONDS: u64 = 300;
+pub const DEFAULT_SSE_SEND_TIMEOUT_SECONDS: u64 = 15;
 pub const MAX_PUBLIC_LIMIT: usize = 500;
 const DB_POLL_PAGE_SIZE: usize = 100;
 const MAX_DB_POLL_PAGES_PER_SWEEP: usize = 50;
@@ -46,27 +48,66 @@ pub fn sanitize_event_type(event_type: &str) -> String {
     }
 }
 
-/// Recursively sanitize JSON values so no NaN/Infinity floats ever serialize into SSE or REST JSON.
+/// Iteratively sanitize JSON values so no NaN/Infinity floats ever serialize into SSE or REST JSON,
+/// using an explicit heap stack so deeply nested JSON can never overflow the call stack.
 pub fn sanitize_json_value(value: Value) -> Value {
-    match value {
-        Value::Number(n) => {
-            if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    return Value::Null;
-                }
-            }
-            Value::Number(n)
-        }
-        Value::Array(arr) => Value::Array(arr.into_iter().map(sanitize_json_value).collect()),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k, sanitize_json_value(v));
-            }
-            Value::Object(out)
-        }
-        other => other,
+    enum Frame {
+        Visit(Value),
+        BuildArray(usize),
+        BuildObject(Vec<String>),
     }
+
+    let mut stack = vec![Frame::Visit(value)];
+    let mut results: Vec<Value> = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Visit(v) => match v {
+                Value::Number(n) => {
+                    if n.as_f64().is_some_and(|f| !f.is_finite()) {
+                        results.push(Value::Null);
+                    } else {
+                        results.push(Value::Number(n));
+                    }
+                }
+                Value::Array(arr) => {
+                    stack.push(Frame::BuildArray(arr.len()));
+                    for item in arr.into_iter().rev() {
+                        stack.push(Frame::Visit(item));
+                    }
+                }
+                Value::Object(map) => {
+                    let mut keys = Vec::with_capacity(map.len());
+                    let mut vals = Vec::with_capacity(map.len());
+                    for (k, val) in map {
+                        keys.push(k);
+                        vals.push(val);
+                    }
+                    stack.push(Frame::BuildObject(keys));
+                    for val in vals.into_iter().rev() {
+                        stack.push(Frame::Visit(val));
+                    }
+                }
+                other => results.push(other),
+            },
+            Frame::BuildArray(len) => {
+                let start = results.len().saturating_sub(len);
+                let elems = results.drain(start..).collect();
+                results.push(Value::Array(elems));
+            }
+            Frame::BuildObject(keys) => {
+                let start = results.len().saturating_sub(keys.len());
+                let vals: Vec<Value> = results.drain(start..).collect();
+                let mut out = Map::with_capacity(keys.len());
+                for (k, val) in keys.into_iter().zip(vals) {
+                    out.insert(k, val);
+                }
+                results.push(Value::Object(out));
+            }
+        }
+    }
+
+    results.pop().unwrap_or(Value::Null)
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +283,7 @@ struct BrokerState {
 pub struct SseBroker {
     db: Database,
     tx: broadcast::Sender<Value>,
+    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
     state: Arc<Mutex<BrokerState>>,
     max_subscribers: usize,
     reserved_auth_slots: usize,
@@ -249,6 +291,8 @@ pub struct SseBroker {
     auth_max_per_client: usize,
     max_opens_per_min: usize,
     db_poll_interval: Duration,
+    max_duration: Duration,
+    send_timeout: Duration,
 }
 
 /// RAII slot guard ensuring connection slots are released on stream drop/disconnect.
@@ -298,11 +342,23 @@ impl SseBroker {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.25)
             .unwrap_or(DEFAULT_DB_POLL_SECONDS);
+        let max_duration_secs = std::env::var("CSC_SSE_MAX_DURATION_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s.clamp(10, 86_400))
+            .unwrap_or(DEFAULT_SSE_MAX_DURATION_SECONDS);
+        let send_timeout_secs = std::env::var("CSC_SSE_SEND_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s.clamp(1, 60))
+            .unwrap_or(DEFAULT_SSE_SEND_TIMEOUT_SECONDS);
 
         let (tx, _) = broadcast::channel(2048);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             db,
             tx,
+            shutdown_tx: Arc::new(shutdown_tx),
             state: Arc::new(Mutex::new(BrokerState {
                 client_counts: HashMap::new(),
                 reserved_slots: 0,
@@ -316,7 +372,31 @@ impl SseBroker {
             auth_max_per_client,
             max_opens_per_min,
             db_poll_interval: Duration::from_secs_f64(poll_secs),
+            max_duration: Duration::from_secs(max_duration_secs),
+            send_timeout: Duration::from_secs(send_timeout_secs),
         }
+    }
+
+    /// Signal all active SSE streams to close immediately and reject new slot acquisitions.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Return `true` once [`Self::shutdown`] has been invoked.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    /// Override maximum stream lifetime before clean reconnect cycling (clamped to `>= 50ms`).
+    pub fn with_max_duration(mut self, duration: Duration) -> Self {
+        self.max_duration = duration.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Override per-frame bounded delivery timeout before evicting a slow reader (clamped to `>= 20ms`).
+    pub fn with_send_timeout(mut self, timeout: Duration) -> Self {
+        self.send_timeout = timeout.max(Duration::from_millis(20));
+        self
     }
 
     /// Snapshot of currently reserved SSE connection slots `(total_reserved, unauth_reserved)`.
@@ -341,6 +421,13 @@ impl SseBroker {
         raw_client_ip: &str,
         authenticated: bool,
     ) -> Result<SseSlotGuard, SseLimitError> {
+        if self.is_shutting_down() {
+            return Err(SseLimitError {
+                status_code: 503,
+                message: "SSE stream is shutting down; please reconnect shortly.".to_string(),
+                retry_after_secs: 2,
+            });
+        }
         let client_key = collapse_client_ip_for_sse(raw_client_ip);
         let mut st = self.state.lock();
 
@@ -474,6 +561,10 @@ impl SseBroker {
     /// Create an async SSE event stream that replays recent/missed events from DB, merges live
     /// Tokio broadcast events, and periodically polls DB so multi-replica PostgreSQL deployments
     /// deliver every event without gaps.
+    ///
+    /// Every frame delivery is bounded by `send_timeout`, `max_duration`, and `shutdown()`,
+    /// ensuring slow-reading clients can never bypass stream lifetime limits, pin global
+    /// `SseSlotGuard` slots, or stall graceful server shutdown.
     pub fn stream(
         &self,
         slot_guard: SseSlotGuard,
@@ -481,28 +572,46 @@ impl SseBroker {
     ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
         let broker = self.clone();
         let mut rx = self.tx.subscribe();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         let poll_interval = self.db_poll_interval;
+        let max_duration = self.max_duration;
+        let send_timeout = self.send_timeout;
         let start_after = last_event_id.unwrap_or(0).max(0);
 
         async_stream_like(move |tx| async move {
             let _guard = slot_guard;
-            if tx.is_closed() {
+            let deadline = tokio::time::Instant::now() + max_duration;
+            if tx.is_closed() || *shutdown_rx.borrow() || tokio::time::Instant::now() >= deadline {
                 return;
             }
 
-            let initial = broker
-                .fetch_events_after(start_after, if start_after > 0 { 100 } else { 15 })
-                .await;
-            if tx.is_closed() {
-                return;
-            }
+            let initial = match fetch_events_bounded(
+                &broker,
+                start_after,
+                if start_after > 0 { 100 } else { 15 },
+                &tx,
+                deadline,
+                &mut shutdown_rx,
+            )
+            .await
+            {
+                Some(rows) => rows,
+                None => {
+                    try_send_reconnect(&tx);
+                    return;
+                }
+            };
 
             // For fresh subscribers (`start_after == 0`), `StreamEvalState` initializes
             // `GapTracker` on the first valid delivered event (`eid >= 1`) so we never synthesize
             // a permanent bogus `[1..first-1]` gap that pins `contiguous_id = 0`.
             let mut eval = StreamEvalState::new(start_after);
             for ev in initial {
-                if !eval.process_event(ev, &tx).await {
+                if !eval
+                    .process_event(ev, &tx, send_timeout, deadline, &mut shutdown_rx)
+                    .await
+                {
+                    try_send_reconnect(&tx);
                     return;
                 }
             }
@@ -513,16 +622,27 @@ impl SseBroker {
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => {
+                        try_send_reconnect(&tx);
+                        return;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        try_send_reconnect(&tx);
+                        return;
+                    }
                     _ = tx.closed() => return,
                     recv = rx.recv() => {
                         match recv {
                             Ok(ev) => {
-                                if !eval.process_event(ev, &tx).await {
+                                if !eval.process_event(ev, &tx, send_timeout, deadline, &mut shutdown_rx).await {
+                                    try_send_reconnect(&tx);
                                     return;
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                if !eval.sweep_pending(&broker, &tx).await {
+                                if !eval.sweep_pending(&broker, &tx, send_timeout, deadline, &mut shutdown_rx).await {
+                                    try_send_reconnect(&tx);
                                     return;
                                 }
                             }
@@ -530,13 +650,72 @@ impl SseBroker {
                         }
                     }
                     _ = poll_tick.tick() => {
-                        if !eval.sweep_pending(&broker, &tx).await {
+                        if !eval.sweep_pending(&broker, &tx, send_timeout, deadline, &mut shutdown_rx).await {
+                            try_send_reconnect(&tx);
                             return;
                         }
                     }
                 }
             }
         })
+    }
+}
+
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+fn try_send_reconnect(tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>) {
+    let _ = tx.try_send(Ok(Event::default()
+        .retry(Duration::from_secs(1))
+        .comment("reconnect")));
+}
+
+async fn fetch_events_bounded(
+    broker: &SseBroker,
+    after_id: i64,
+    limit: i64,
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    deadline: tokio::time::Instant,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<Vec<Value>> {
+    if tx.is_closed() || *shutdown_rx.borrow() || tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown_rx) => None,
+        _ = tokio::time::sleep_until(deadline) => None,
+        _ = tx.closed() => None,
+        rows = broker.fetch_events_after(after_id, limit) => {
+            if tx.is_closed() || *shutdown_rx.borrow() || tokio::time::Instant::now() >= deadline {
+                None
+            } else {
+                Some(rows)
+            }
+        }
+    }
+}
+
+async fn send_event_bounded(
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    event: Event,
+    send_timeout: Duration,
+    deadline: tokio::time::Instant,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if tx.is_closed() || *shutdown_rx.borrow() || tokio::time::Instant::now() >= deadline {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown_rx) => false,
+        _ = tokio::time::sleep_until(deadline) => false,
+        _ = tokio::time::sleep(send_timeout) => false,
+        res = tx.send(Ok(event)) => res.is_ok(),
     }
 }
 
@@ -579,6 +758,9 @@ impl StreamEvalState {
         &mut self,
         ev: Value,
         tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+        send_timeout: Duration,
+        deadline: tokio::time::Instant,
+        shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> bool {
         let eid = ev.get("event_id").and_then(Value::as_i64).unwrap_or(0);
         if eid <= 0 || !self.tracker.expects(eid) || !self.record_seen(eid) {
@@ -591,15 +773,17 @@ impl StreamEvalState {
                 .observe(eid, Instant::now(), &self.empty_suppressed);
         }
         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-        tx.send(Ok(Event::default().id(eid.to_string()).data(data)))
-            .await
-            .is_ok()
+        let event = Event::default().id(eid.to_string()).data(data);
+        send_event_bounded(tx, event, send_timeout, deadline, shutdown_rx).await
     }
 
     async fn sweep_pending(
         &mut self,
         broker: &SseBroker,
         tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+        send_timeout: Duration,
+        deadline: tokio::time::Instant,
+        shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> bool {
         self.tracker.expire(Instant::now(), &self.empty_suppressed);
 
@@ -610,16 +794,19 @@ impl StreamEvalState {
             let mut gap_cursor = gap_start.saturating_sub(1);
             let mut pages = 0usize;
             while gap_cursor < gap_end && pages < MAX_DB_POLL_PAGES_PER_SWEEP {
-                if tx.is_closed() {
-                    return false;
-                }
                 pages += 1;
-                let rows = broker
-                    .fetch_events_after(gap_cursor, DB_POLL_PAGE_SIZE as i64)
-                    .await;
-                if tx.is_closed() {
+                let Some(rows) = fetch_events_bounded(
+                    broker,
+                    gap_cursor,
+                    DB_POLL_PAGE_SIZE as i64,
+                    tx,
+                    deadline,
+                    shutdown_rx,
+                )
+                .await
+                else {
                     return false;
-                }
+                };
                 if rows.is_empty() {
                     break;
                 }
@@ -634,7 +821,11 @@ impl StreamEvalState {
                     if eid > max_eid_in_batch {
                         max_eid_in_batch = eid;
                     }
-                    if eid <= gap_end && !self.process_event(ev, tx).await {
+                    if eid <= gap_end
+                        && !self
+                            .process_event(ev, tx, send_timeout, deadline, shutdown_rx)
+                            .await
+                    {
                         return false;
                     }
                 }
@@ -652,15 +843,18 @@ impl StreamEvalState {
         //    when no gaps exist and advances as unseen events arrive).
         let mut cursor = self.tracker.high_water;
         for _ in 0..MAX_DB_POLL_PAGES_PER_SWEEP {
-            if tx.is_closed() {
+            let Some(rows) = fetch_events_bounded(
+                broker,
+                cursor,
+                DB_POLL_PAGE_SIZE as i64,
+                tx,
+                deadline,
+                shutdown_rx,
+            )
+            .await
+            else {
                 return false;
-            }
-            let rows = broker
-                .fetch_events_after(cursor, DB_POLL_PAGE_SIZE as i64)
-                .await;
-            if tx.is_closed() {
-                return false;
-            }
+            };
             let row_count = rows.len();
             let mut max_eid_in_batch = cursor;
             for ev in rows {
@@ -668,7 +862,10 @@ impl StreamEvalState {
                 if eid > max_eid_in_batch {
                     max_eid_in_batch = eid;
                 }
-                if !self.process_event(ev, tx).await {
+                if !self
+                    .process_event(ev, tx, send_timeout, deadline, shutdown_rx)
+                    .await
+                {
                     return false;
                 }
             }
@@ -955,5 +1152,130 @@ mod tests {
             dup.is_err(),
             "must not emit duplicate events after delivering 5200 events and late gap commit"
         );
+    }
+
+    #[tokio::test]
+    async fn vb_h12_slow_reader_evicted_on_send_timeout_and_releases_slot() {
+        let store = Store::open(":memory:", "SSE Slow Reader Hub")
+            .await
+            .unwrap();
+        let broker = store
+            .sse
+            .clone()
+            .with_max_duration(Duration::from_secs(30))
+            .with_send_timeout(Duration::from_millis(200));
+
+        let guard = broker.acquire_slot("127.0.0.10", false).unwrap();
+        assert_eq!(broker.slot_counts(), (1, 1));
+        let _stream = Box::pin(broker.stream(guard, None));
+
+        // Let the producer task subscribe to the broadcast channel before flooding it.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Publish >64 events without ever polling `_stream` so the bounded mpsc channel fills
+        // and `send_event_bounded` hits `send_timeout` and drops the stream's `SseSlotGuard`.
+        for eid in 1..=90 {
+            broker.publish(json!({
+                "event_id": eid,
+                "event_type": "unit_spawned",
+                "summary": format!("ev-{eid}"),
+            }));
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while broker.slot_counts().0 > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            broker.slot_counts(),
+            (0, 0),
+            "slow reader must be evicted within send_timeout and release its SseSlotGuard"
+        );
+    }
+
+    #[tokio::test]
+    async fn vb_h12_max_duration_expires_idle_stream_and_releases_slot() {
+        let store = Store::open(":memory:", "SSE Max Duration Hub")
+            .await
+            .unwrap();
+        let broker = store
+            .sse
+            .clone()
+            .with_max_duration(Duration::from_millis(250))
+            .with_send_timeout(Duration::from_secs(2));
+
+        let guard = broker.acquire_slot("127.0.0.11", false).unwrap();
+        assert_eq!(broker.slot_counts(), (1, 1));
+        let mut stream = Box::pin(broker.stream(guard, None));
+
+        let mut ended = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+                Ok(None) => {
+                    ended = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(ended, "idle SSE stream must terminate at max_duration");
+        assert_eq!(broker.slot_counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn vb_h12_shutdown_terminates_active_streams_and_rejects_new_slots_with_503() {
+        let store = Store::open(":memory:", "SSE Shutdown Hub").await.unwrap();
+        let broker = store
+            .sse
+            .clone()
+            .with_max_duration(Duration::from_secs(300))
+            .with_send_timeout(Duration::from_secs(15));
+
+        let guard = broker.acquire_slot("127.0.0.12", true).unwrap();
+        assert_eq!(broker.slot_counts(), (1, 0));
+        let mut stream = Box::pin(broker.stream(guard, None));
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        broker.shutdown();
+        assert!(broker.is_shutting_down());
+
+        let err = match broker.acquire_slot("127.0.0.13", true) {
+            Ok(_) => panic!("acquire_slot must reject after shutdown()"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status_code, 503);
+
+        // Drain optional best-effort reconnect frame until stream closes.
+        let mut closed = false;
+        for _ in 0..4 {
+            match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
+                Ok(None) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            closed,
+            "active SSE stream must close promptly on shutdown()"
+        );
+        assert_eq!(broker.slot_counts(), (0, 0));
+    }
+
+    #[test]
+    fn vb_h12_sanitize_json_value_handles_deep_nesting_without_stack_overflow() {
+        let mut v = json!({ "msg": "ok", "count": 42, "ratio": 1.5 });
+        for _ in 0..300 {
+            v = json!({ "n": [v] });
+        }
+        let cleaned = sanitize_json_value(v);
+        let s = serde_json::to_string(&cleaned).unwrap();
+        assert!(s.contains("\"msg\":\"ok\""));
+        assert!(s.contains("\"count\":42"));
+        assert!(s.contains("\"ratio\":1.5"));
     }
 }
