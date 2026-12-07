@@ -14,7 +14,7 @@ use sqlx::{Column, Row, TypeInfo, ValueRef};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -193,6 +193,32 @@ impl DbPolicy {
             .and_then(|v| v.parse().ok())
             .unwrap_or(10)
             .clamp(2, 64)
+    }
+
+    /// Number of concurrent read-only SQLite WAL connections for file-backed databases.
+    /// Defaults to 4 (clamped to `1..=16`) so multi-core HTTP reads do not serialize behind
+    /// a single `Mutex<rusqlite::Connection>`.
+    pub fn sqlite_read_pool_size(&self) -> usize {
+        std::env::var(self.var_name("SQLITE_READ_CONNECTIONS"))
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 16)
+    }
+
+    /// SQLite `PRAGMA synchronous` level (`NORMAL` by default; `FULL` when `{PREFIX}_SQLITE_SYNCHRONOUS=FULL`
+    /// for RPO=0 crash durability on local NVMe VPS deployments).
+    pub fn sqlite_synchronous_pragma(&self) -> &'static str {
+        match std::env::var(self.var_name("SQLITE_SYNCHRONOUS"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "FULL" => "FULL",
+            "EXTRA" => "EXTRA",
+            _ => "NORMAL",
+        }
     }
 }
 
@@ -2168,7 +2194,8 @@ pub enum DbBackend {
     Sqlite {
         path: PathBuf,
         write_conn: Arc<Mutex<rusqlite::Connection>>,
-        read_conn: Arc<Mutex<rusqlite::Connection>>,
+        read_conns: Arc<Vec<Arc<Mutex<rusqlite::Connection>>>>,
+        read_cursor: Arc<AtomicUsize>,
     },
     Postgres {
         pool: PgPool,
@@ -2671,12 +2698,13 @@ impl<'a> DbRead<'a> {
                 let Some(translated) = translate_sql_for_postgres(sql) else {
                     return Ok(Vec::new());
                 };
-                let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
+                // Execute read-only queries directly against the pool instead of wrapping every
+                // single SELECT in explicit BEGIN/COMMIT (which tripled network RTTs and statement
+                // counts on serverless/pooled PostgreSQL with no multi-query snapshot benefit).
                 let rows = bind_pg_query(&translated, params)
-                    .fetch_all(&mut *tx)
+                    .fetch_all(*pool)
                     .await
                     .map_err(map_sqlx_err)?;
-                tx.commit().await.map_err(map_sqlx_err)?;
                 Ok(rows.iter().map(pg_row_to_db_row).collect())
             }
         }
@@ -2731,6 +2759,8 @@ impl Database {
             let pool = PgPoolOptions::new()
                 .max_connections(max_conns)
                 .acquire_timeout(Duration::from_secs(10))
+                .idle_timeout(Duration::from_secs(60))
+                .max_lifetime(Duration::from_secs(300))
                 .connect_with(pg_opts)
                 .await
                 .map_err(map_sqlx_err)?;
@@ -2772,22 +2802,32 @@ impl Database {
                     resolved.display()
                 )));
             }
-            let conn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
-                let conn = rusqlite::Connection::open_with_flags(
-                    &resolved,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .map_err(map_sqlite_err)?;
-                let _ = conn.busy_timeout(Duration::from_millis(5000));
-                Ok(conn)
-            })?;
-            let shared = Arc::new(Mutex::new(conn));
+            let read_pool_size = policy.sqlite_read_pool_size();
+            let read_conns = run_blocking_sqlite(
+                || -> Result<Vec<Arc<Mutex<rusqlite::Connection>>>, DbError> {
+                    let mut conns = Vec::with_capacity(read_pool_size);
+                    for _ in 0..read_pool_size {
+                        let conn = rusqlite::Connection::open_with_flags(
+                            &resolved,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )
+                        .map_err(map_sqlite_err)?;
+                        let _ = conn.execute_batch(
+                        "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
+                    );
+                        conns.push(Arc::new(Mutex::new(conn)));
+                    }
+                    Ok(conns)
+                },
+            )?;
+            let primary = Arc::clone(&read_conns[0]);
             return Ok(Self {
                 backend: DbBackend::Sqlite {
                     path: resolved,
-                    write_conn: Arc::clone(&shared),
-                    read_conn: shared,
+                    write_conn: primary,
+                    read_conns: Arc::new(read_conns),
+                    read_cursor: Arc::new(AtomicUsize::new(0)),
                 },
                 read_only: true,
                 write_generation: Arc::new(AtomicU64::new(0)),
@@ -2802,6 +2842,10 @@ impl Database {
             | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
+        let sync_pragma = policy.sqlite_synchronous_pragma();
+        let write_pragmas = format!(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous={sync_pragma}; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
+        );
         let write_conn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
             let write_conn = if is_memory {
                 rusqlite::Connection::open_in_memory().map_err(map_sqlite_err)?
@@ -2810,9 +2854,7 @@ impl Database {
                     .map_err(map_sqlite_err)?
             };
             write_conn
-                .execute_batch(
-                    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-                )
+                .execute_batch(&write_pragmas)
                 .map_err(map_sqlite_err)?;
             Ok(write_conn)
         })?;
@@ -2822,29 +2864,36 @@ impl Database {
         }
 
         let write_arc = Arc::new(Mutex::new(write_conn));
-        let read_arc = if is_memory {
-            Arc::clone(&write_arc)
+        let read_conns = if is_memory {
+            vec![Arc::clone(&write_arc)]
         } else {
-            let rconn = run_blocking_sqlite(|| -> Result<rusqlite::Connection, DbError> {
-                let rconn = rusqlite::Connection::open_with_flags(
-                    &resolved,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .map_err(map_sqlite_err)?;
-                let _ = rconn.execute_batch(
-                    "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-                );
-                Ok(rconn)
-            })?;
-            Arc::new(Mutex::new(rconn))
+            let read_pool_size = policy.sqlite_read_pool_size();
+            run_blocking_sqlite(
+                || -> Result<Vec<Arc<Mutex<rusqlite::Connection>>>, DbError> {
+                    let mut conns = Vec::with_capacity(read_pool_size);
+                    for _ in 0..read_pool_size {
+                        let rconn = rusqlite::Connection::open_with_flags(
+                            &resolved,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )
+                        .map_err(map_sqlite_err)?;
+                        let _ = rconn.execute_batch(
+                        "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
+                    );
+                        conns.push(Arc::new(Mutex::new(rconn)));
+                    }
+                    Ok(conns)
+                },
+            )?
         };
 
         Ok(Self {
             backend: DbBackend::Sqlite {
                 path: resolved,
                 write_conn: write_arc,
-                read_conn: read_arc,
+                read_conns: Arc::new(read_conns),
+                read_cursor: Arc::new(AtomicUsize::new(0)),
             },
             read_only: false,
             write_generation: Arc::new(AtomicU64::new(0)),
@@ -2915,12 +2964,26 @@ impl Database {
         }
     }
 
+    pub fn sqlite_read_pool_len(&self) -> usize {
+        match &self.backend {
+            DbBackend::Sqlite { read_conns, .. } => read_conns.len(),
+            DbBackend::Postgres { .. } => 0,
+        }
+    }
+
     pub async fn read(&self) -> DbRead<'_> {
         match &self.backend {
-            DbBackend::Sqlite { read_conn, .. } => DbRead {
-                inner: DbReadInner::Sqlite(read_conn),
-                is_postgres: false,
-            },
+            DbBackend::Sqlite {
+                read_conns,
+                read_cursor,
+                ..
+            } => {
+                let idx = read_cursor.fetch_add(1, Ordering::Relaxed) % read_conns.len();
+                DbRead {
+                    inner: DbReadInner::Sqlite(&read_conns[idx]),
+                    is_postgres: false,
+                }
+            }
             DbBackend::Postgres { pool, .. } => DbRead {
                 inner: DbReadInner::Postgres(pool),
                 is_postgres: true,

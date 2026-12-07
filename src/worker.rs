@@ -2964,6 +2964,25 @@ pub async fn check_hub_trust_anchors_stop(
     check_anchors_map_stop(&anchors, project, timeout_s).await
 }
 
+/// Deduplicate trust anchors sharing the exact same `(repo_url, branch, stop_file)` tuple
+/// so multi-project hubs hosted in a single git repository do not trigger N identical
+/// `git fetch` calls per worker poll cycle.
+pub fn deduplicate_trust_anchors(anchors: &HashMap<String, TrustAnchor>) -> Vec<&TrustAnchor> {
+    let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+    let mut slugs: Vec<&String> = anchors.keys().collect();
+    slugs.sort();
+    let mut unique = Vec::new();
+    for slug in slugs {
+        if let Some(ta) = anchors.get(slug) {
+            let key = (ta.repo_url.trim(), ta.branch.trim(), ta.stop_file.trim());
+            if seen.insert(key) {
+                unique.push(ta);
+            }
+        }
+    }
+    unique
+}
+
 async fn check_anchors_map_stop(
     anchors: &HashMap<String, TrustAnchor>,
     project: Option<&str>,
@@ -2974,7 +2993,7 @@ async fn check_anchors_map_stop(
             check_remote_trust_anchor_stop(ta, timeout_s).await?;
         }
     } else {
-        for ta in anchors.values() {
+        for ta in deduplicate_trust_anchors(anchors) {
             check_remote_trust_anchor_stop(ta, timeout_s).await?;
         }
     }
