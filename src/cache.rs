@@ -235,23 +235,6 @@ struct FlightLeaderGuard<V: Clone> {
     completed: bool,
 }
 
-impl<V: Clone> FlightLeaderGuard<V> {
-    fn complete(mut self, value: V) {
-        self.completed = true;
-        {
-            let mut st = self.inner.lock();
-            if st
-                .in_flight
-                .get(&self.key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
-            {
-                st.in_flight.remove(&self.key);
-            }
-        }
-        let _ = self.tx.send(FlightState::Ready(value));
-    }
-}
-
 impl<V: Clone> Drop for FlightLeaderGuard<V> {
     fn drop(&mut self) {
         if !self.completed {
@@ -479,19 +462,17 @@ impl ReadCache {
         if let Some((stale_val, bg_opt)) = stale_hit {
             if let Some((leader_guard, start_gen, start_clear_epoch)) = bg_opt {
                 let cache = self.clone();
-                let key_bg = key.clone();
                 tokio::spawn(async move {
                     if let Ok(fresh_val) = compute().await {
-                        cache.store_value(
+                        cache.complete_flight(
+                            leader_guard,
                             is_core,
-                            key_bg,
                             start_gen,
                             start_clear_epoch,
                             fresh_ttl,
                             stale_ttl,
-                            fresh_val.clone(),
+                            fresh_val,
                         );
-                        leader_guard.complete(fresh_val);
                     }
                 });
             }
@@ -604,81 +585,131 @@ impl ReadCache {
                 } => {
                     let f = compute_opt.take().expect("compute called once");
                     let value = f().await?;
-                    self.store_value(
+                    self.complete_flight(
+                        guard,
                         is_core,
-                        key,
                         start_gen,
                         start_clear_epoch,
                         ttl,
                         stale_ttl,
                         value.clone(),
                     );
-                    guard.complete(value.clone());
                     return Ok(value);
                 }
             }
         }
     }
 
+    /// Atomically fence, store, and complete an in-flight leader computation (`W3-CSC-M01`).
+    ///
+    /// A leader is only allowed to persist its result and deliver `FlightState::Ready` if
+    /// `clear_epoch` has not changed AND its exact `watch::Sender` (`Arc::ptr_eq`) is still
+    /// installed in `st.in_flight`. Any concurrent `invalidate`, `invalidate_route`, or `clear`
+    /// detaches the flight from `st.in_flight`, preventing stale pre-mutation values (including
+    /// SWR background refreshes) from resurrecting into the cache or reaching waiters.
     #[allow(clippy::too_many_arguments)]
-    fn store_value(
+    fn complete_flight(
         &self,
+        mut guard: FlightLeaderGuard<serde_json::Value>,
         is_core: bool,
-        key: CacheKey,
         start_gen: u64,
         start_clear_epoch: u64,
         ttl: Duration,
         stale_ttl: Duration,
         value: serde_json::Value,
     ) {
-        let mut st = self.inner.lock();
-        let cur_gen = self.generation.load(Ordering::Acquire);
-        st.advance_generation_locked(cur_gen);
-        if st.clear_epoch != start_clear_epoch {
-            return;
-        }
-        let now_store = Instant::now();
-        let expires_at = now_store + ttl;
-        let stale_until = expires_at + stale_ttl;
-        // Always persist the computed entry under `start_gen` even if `cur_gen` moved forward
-        // during compute: TTL-only and SWR callers immediately get a warm entry instead of
-        // discarding work, while strict generation-checked callers remain monotonic.
-        let entry = CacheEntry {
-            generation: start_gen,
-            expires_at,
-            stale_until,
-            value,
+        guard.completed = true;
+        let still_active = {
+            let mut st = self.inner.lock();
+            let cur_gen = self.generation.load(Ordering::Acquire);
+            st.advance_generation_locked(cur_gen);
+            let active = st.clear_epoch == start_clear_epoch
+                && st
+                    .in_flight
+                    .get(&guard.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &guard.tx));
+            if active {
+                st.in_flight.remove(&guard.key);
+                let now_store = Instant::now();
+                let expires_at = now_store + ttl;
+                let stale_until = expires_at + stale_ttl;
+                // Always persist the computed entry under `start_gen` even if `cur_gen` moved
+                // forward during compute: TTL-only and SWR callers immediately get a warm entry
+                // instead of discarding work, while strict generation-checked callers remain
+                // monotonic.
+                let entry = CacheEntry {
+                    generation: start_gen,
+                    expires_at,
+                    stale_until,
+                    value: value.clone(),
+                };
+                if is_core {
+                    st.core_entries.insert(guard.key.clone(), entry, now_store);
+                } else {
+                    st.entries.insert(guard.key.clone(), entry, now_store);
+                }
+            }
+            active
         };
-        if is_core {
-            st.core_entries.insert(key, entry, now_store);
+        if still_active {
+            let _ = guard.tx.send(FlightState::Ready(value));
         } else {
-            st.entries.insert(key, entry, now_store);
+            let _ = guard.tx.send(FlightState::Aborted);
         }
     }
 
-    /// Invalidate a single `(route, params)` cache entry without touching other routes.
+    /// Invalidate a single `(route, params)` cache entry and detach any in-flight computation
+    /// for that key without touching other routes (`W3-CSC-M01`).
     pub fn invalidate(&self, route: &str, params: &str) {
         let key = CacheKey {
             route: route.to_string(),
             params: params.to_string(),
         };
-        let mut st = self.inner.lock();
-        st.entries.remove(&key);
-        st.core_entries.remove(&key);
+        let detached = {
+            let mut st = self.inner.lock();
+            st.entries.remove(&key);
+            st.core_entries.remove(&key);
+            st.in_flight.remove(&key)
+        };
+        if let Some(tx) = detached {
+            let _ = tx.send(FlightState::Aborted);
+        }
     }
 
-    /// Invalidate all cached entries for a given `route` without wiping unrelated routes.
+    /// Invalidate all cached entries for a given `route` and detach all matching in-flight
+    /// computations without wiping unrelated routes (`W3-CSC-M01`).
     pub fn invalidate_route(&self, route: &str) {
-        let mut st = self.inner.lock();
-        st.entries.remove_route(route);
-        st.core_entries.remove_route(route);
+        let detached: Vec<Arc<watch::Sender<FlightState<serde_json::Value>>>> = {
+            let mut st = self.inner.lock();
+            st.entries.remove_route(route);
+            st.core_entries.remove_route(route);
+            let mut out = Vec::new();
+            st.in_flight.retain(|k, tx| {
+                if k.route == route {
+                    out.push(Arc::clone(tx));
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        for tx in detached {
+            let _ = tx.send(FlightState::Aborted);
+        }
     }
 
     pub fn clear(&self) {
-        let mut st = self.inner.lock();
-        st.clear_epoch = st.clear_epoch.wrapping_add(1);
-        st.entries.clear();
-        st.core_entries.clear();
+        let detached: Vec<Arc<watch::Sender<FlightState<serde_json::Value>>>> = {
+            let mut st = self.inner.lock();
+            st.clear_epoch = st.clear_epoch.wrapping_add(1);
+            st.entries.clear();
+            st.core_entries.clear();
+            st.in_flight.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in detached {
+            let _ = tx.send(FlightState::Aborted);
+        }
     }
 
     /// Snapshot diagnostics `(last_generation, core_entries_len, dynamic_entries_len)`.
