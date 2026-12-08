@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FETCH_BYTES_CEILING: usize = 256 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_HUB_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -1646,8 +1647,9 @@ fn is_valid_trust_anchor_stop_file(stop_file: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// Strictly validate a public HTTPS trust-anchor URL and verify every resolved DNS IP is public.
-async fn validate_public_https_repo_url(repo_url: &str) -> Option<String> {
+/// Strictly validate a public HTTPS trust-anchor URL and verify every resolved DNS IP is public,
+/// enforcing a bounded DNS resolution timeout.
+async fn validate_public_https_repo_url(repo_url: &str, timeout_s: u64) -> Option<String> {
     if repo_url.starts_with('-') {
         return None;
     }
@@ -1658,11 +1660,139 @@ async fn validate_public_https_repo_url(repo_url: &str) -> Option<String> {
     }
     let host = parsed.host_str()?.trim_matches(['[', ']']);
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
+    let dns_timeout = Duration::from_secs(timeout_s.clamp(1, 10));
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .ok()?
+            .ok()?
+            .collect();
     if addrs.is_empty() || !addrs.iter().all(|sa| is_public_ip(sa.ip())) {
         return None;
     }
     Some(cleaned)
+}
+
+/// Derive a direct HTTPS raw-file URL for well-known Git hosting providers (GitHub / GitLab)
+/// so trust-anchor STOP checks can execute via pinned-IP `reqwest` with zero redirects and no
+/// DNS-rebinding TOCTOU (`VB2-CSC-H05`).
+fn derive_pinned_raw_stop_url(repo_url: &str, branch: &str, stop_file: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(repo_url).ok()?;
+    if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if parsed.port().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() != 2 {
+        return None;
+    }
+    let owner = segs[0];
+    let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+    if owner.is_empty()
+        || repo.is_empty()
+        || owner == "."
+        || owner == ".."
+        || repo == "."
+        || repo == ".."
+    {
+        return None;
+    }
+    let valid_seg = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        return None;
+    }
+    match host.as_str() {
+        "github.com" => Some(format!(
+            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{stop_file}"
+        )),
+        "gitlab.com" => Some(format!(
+            "https://gitlab.com/{owner}/{repo}/-/raw/{branch}/{stop_file}"
+        )),
+        _ => None,
+    }
+}
+
+/// Perform a pinned-IP HTTPS fetch for a trust-anchor raw STOP file (`VB2-CSC-H05`).
+/// Returns:
+/// - `Some(Err(StopNoticeError))` when HTTP 200 confirms a STOP notice is present
+/// - `Some(Ok(()))` when HTTP 404 confirms no STOP file exists
+/// - `None` when the direct raw probe is inconclusive (e.g. non-200/404) so caller may fall back
+async fn check_pinned_https_raw_stop(
+    raw_url: &str,
+    repo_url: &str,
+    branch: &str,
+    stop_file: &str,
+    timeout_s: u64,
+) -> Option<Result<(), StopNoticeError>> {
+    let cleaned = validate_safe_http_url_opts(raw_url, true, false, 2048).ok()?;
+    let parsed = reqwest::Url::parse(&cleaned).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let timeout = Duration::from_secs(timeout_s.clamp(1, 30));
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+        timeout.min(Duration::from_secs(10)),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .collect();
+    if addrs.is_empty() || !addrs.iter().all(|sa| is_public_ip(sa.ip())) {
+        return Some(Ok(()));
+    }
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
+        .timeout(timeout)
+        .resolve_to_addrs(&host, &addrs)
+        .build()
+        .ok()?;
+    let mut resp = http.get(&cleaned).send().await.ok()?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Some(Ok(()));
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    const MAX_STOP_BYTES: usize = 4096;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let rem = MAX_STOP_BYTES.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+        if buf.len() >= MAX_STOP_BYTES {
+            break;
+        }
+    }
+    let line = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let clean = sanitize_terminal_text(
+        if line.is_empty() {
+            "Emergency halt active"
+        } else {
+            line.as_str()
+        },
+        200,
+    );
+    Some(Err(StopNoticeError(format!(
+        "STOPPED by trust anchor {repo_url} ({branch}:{stop_file}): {clean}"
+    ))))
 }
 
 fn hardened_git_command(cwd: Option<&Path>) -> Command {
@@ -1673,11 +1803,29 @@ fn hardened_git_command(cwd: Option<&Path>) -> Command {
         "-c",
         "protocol.https.allow=always",
         "-c",
+        "http.followRedirects=false",
+        "-c",
+        "http.proxy=",
+        "-c",
+        "http.cookieFile=",
+        "-c",
         "core.hooksPath=/dev/null",
         "-c",
         "credential.helper=",
     ])
     .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env_remove("GIT_CONFIG_PARAMETERS")
+    .env_remove("GIT_CONFIG_COUNT")
+    .env_remove("HTTP_PROXY")
+    .env_remove("HTTPS_PROXY")
+    .env_remove("ALL_PROXY")
+    .env_remove("NO_PROXY")
+    .env_remove("http_proxy")
+    .env_remove("https_proxy")
+    .env_remove("all_proxy")
+    .env_remove("no_proxy")
     .kill_on_drop(true);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -1699,8 +1847,13 @@ pub async fn check_trust_anchor_stop_opts(
     if repo_url.is_empty() || repo_url.starts_with('-') {
         return Ok(());
     }
-    // Never permit `file://` URLs (prevents git argument/protocol abuse).
-    if repo_url.len() >= 5 && repo_url[..5].eq_ignore_ascii_case("file:") {
+    // Never permit `file://` URLs (prevents git argument/protocol abuse), using UTF-8-safe
+    // byte-slice prefix checking (`VB2-CSC-H02`).
+    if repo_url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
+    {
         return Ok(());
     }
 
@@ -1743,6 +1896,8 @@ pub async fn check_trust_anchor_stop_opts(
                                 &obj_spec,
                             ])
                             .env("GIT_TERMINAL_PROMPT", "0")
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_CONFIG_NOSYSTEM", "1")
                             .kill_on_drop(true)
                             .output(),
                     )
@@ -1763,6 +1918,8 @@ pub async fn check_trust_anchor_stop_opts(
                                     &obj_spec,
                                 ])
                                 .env("GIT_TERMINAL_PROMPT", "0")
+                                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                                .env("GIT_CONFIG_NOSYSTEM", "1")
                                 .kill_on_drop(true)
                                 .output(),
                         )
@@ -1793,9 +1950,19 @@ pub async fn check_trust_anchor_stop_opts(
     if !repo_url.starts_with("https://") {
         return Ok(());
     }
-    let Some(cleaned_url) = validate_public_https_repo_url(repo_url).await else {
+    let Some(cleaned_url) = validate_public_https_repo_url(repo_url, timeout_s).await else {
         return Ok(());
     };
+
+    // Prefer pinned-IP HTTPS raw STOP fetch for GitHub/GitLab trust anchors so there is zero
+    // DNS-rebinding TOCTOU and zero subprocess overhead (`VB2-CSC-H05`).
+    if let Some(raw_stop_url) = derive_pinned_raw_stop_url(&cleaned_url, branch, stop_file) {
+        if let Some(res) =
+            check_pinned_https_raw_stop(&raw_stop_url, repo_url, branch, stop_file, timeout_s).await
+        {
+            return res;
+        }
+    }
 
     let Ok(tmp) = tempfile::Builder::new().prefix("csc-stop-").tempdir() else {
         return Ok(());
@@ -1952,8 +2119,27 @@ pub async fn safe_fetch_streaming(
     let (mut current_url, initial_is_loopback) = validate_fetch_hop(initial_url, allow_loopback)?;
     // A public origin may NEVER redirect into loopback even when local loopback fetches are allowed.
     let hop_allow_loopback = allow_loopback && initial_is_loopback;
+    let fetch_timeout_s = input_fetch_timeout_s_from_env();
+    let overall_deadline = Instant::now() + Duration::from_secs(fetch_timeout_s);
 
     for hop in 0..=MAX_REDIRECT_HOPS {
+        let Some(remaining) = overall_deadline.checked_duration_since(Instant::now()) else {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded across redirects for '{initial_url}'"
+                ),
+            }));
+        };
+        if remaining.is_zero() {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded across redirects for '{initial_url}'"
+                ),
+            }));
+        }
+
         let (parsed, is_loopback) = if hop == 0 {
             (current_url.clone(), initial_is_loopback)
         } else {
@@ -1967,13 +2153,10 @@ pub async fn safe_fetch_streaming(
             .port_or_known_default()
             .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
 
-        let fetch_timeout_s = input_fetch_timeout_s_from_env();
-        let dns_timeout_s = fetch_timeout_s.min(15);
-        let connect_timeout_s = fetch_timeout_s.min(20);
-        let read_timeout_s = (fetch_timeout_s / 2).clamp(5, 30);
+        let dns_timeout = Duration::from_secs(fetch_timeout_s.min(15)).min(remaining);
 
         let resolved: Vec<SocketAddr> = match tokio::time::timeout(
-            Duration::from_secs(dns_timeout_s),
+            dns_timeout,
             tokio::net::lookup_host((host_unbracketed, port)),
         )
         .await
@@ -1989,7 +2172,8 @@ pub async fn safe_fetch_streaming(
                 return Err(WorkerError::InputFetch(InputFetchError {
                     status: None,
                     message: format!(
-                        "DNS resolution timed out after {dns_timeout_s}s for '{parsed}'"
+                        "DNS resolution timed out after {}s for '{parsed}'",
+                        dns_timeout.as_secs().max(1)
                     ),
                 }));
             }
@@ -2014,12 +2198,34 @@ pub async fn safe_fetch_streaming(
             }
         }
 
+        let Some(remaining_after_dns) = overall_deadline.checked_duration_since(Instant::now())
+        else {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded for '{parsed}'"
+                ),
+            }));
+        };
+        if remaining_after_dns.is_zero() {
+            return Err(WorkerError::InputFetch(InputFetchError {
+                status: None,
+                message: format!(
+                    "Overall fetch deadline ({fetch_timeout_s}s) exceeded for '{parsed}'"
+                ),
+            }));
+        }
+        let connect_timeout = Duration::from_secs(fetch_timeout_s.min(20)).min(remaining_after_dns);
+        let read_timeout =
+            Duration::from_secs((fetch_timeout_s / 2).clamp(5, 30)).min(remaining_after_dns);
+
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host_unbracketed, &resolved)
-            .connect_timeout(Duration::from_secs(connect_timeout_s))
-            .read_timeout(Duration::from_secs(read_timeout_s))
-            .timeout(Duration::from_secs(fetch_timeout_s))
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .timeout(remaining_after_dns)
             .user_agent(format!("crowdsourcecompute-cli/{PROTOCOL_VERSION}"))
             .build()
             .map_err(|e| WorkerError::Other(e.to_string()))?;
@@ -2297,6 +2503,9 @@ pub struct Client {
 impl Client {
     pub fn new(hub_url: impl Into<String>, token: Option<String>) -> Result<Self, String> {
         let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("Failed building HTTP client: {e}"))?;
@@ -2368,7 +2577,7 @@ impl Client {
             if let Some(b) = body {
                 req = req.json(b);
             }
-            let resp = req
+            let mut resp = req
                 .send()
                 .await
                 .map_err(|e| WorkerError::Other(format!("Request to {url} failed: {e}")))?;
@@ -2378,9 +2587,25 @@ impl Client {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let raw_text = resp.text().await.map_err(|e| {
+            if let Some(cl) = resp.content_length() {
+                if cl > MAX_HUB_JSON_RESPONSE_BYTES as u64 {
+                    return Err(WorkerError::Other(format!(
+                        "Hub response from {url} exceeds maximum allowed size ({cl} > {MAX_HUB_JSON_RESPONSE_BYTES} bytes)"
+                    )));
+                }
+            }
+            let mut body_bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
                 WorkerError::Other(format!("Failed reading response body from {url}: {e}"))
-            })?;
+            })? {
+                if body_bytes.len().saturating_add(chunk.len()) > MAX_HUB_JSON_RESPONSE_BYTES {
+                    return Err(WorkerError::Other(format!(
+                        "Hub response from {url} exceeded maximum allowed size ({MAX_HUB_JSON_RESPONSE_BYTES} bytes)"
+                    )));
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+            let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
             if status == 204 {
                 return Ok(json!({
                     "lease": Value::Null,
@@ -2963,6 +3188,25 @@ pub async fn check_hub_trust_anchors_stop(
     check_anchors_map_stop(&anchors, project, timeout_s).await
 }
 
+/// Deduplicate trust anchors sharing the exact same `(repo_url, branch, stop_file)` tuple
+/// so multi-project hubs hosted in a single git repository do not trigger N identical
+/// `git fetch` calls per worker poll cycle.
+pub fn deduplicate_trust_anchors(anchors: &HashMap<String, TrustAnchor>) -> Vec<&TrustAnchor> {
+    let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+    let mut slugs: Vec<&String> = anchors.keys().collect();
+    slugs.sort();
+    let mut unique = Vec::new();
+    for slug in slugs {
+        if let Some(ta) = anchors.get(slug) {
+            let key = (ta.repo_url.trim(), ta.branch.trim(), ta.stop_file.trim());
+            if seen.insert(key) {
+                unique.push(ta);
+            }
+        }
+    }
+    unique
+}
+
 async fn check_anchors_map_stop(
     anchors: &HashMap<String, TrustAnchor>,
     project: Option<&str>,
@@ -2973,7 +3217,7 @@ async fn check_anchors_map_stop(
             check_remote_trust_anchor_stop(ta, timeout_s).await?;
         }
     } else {
-        for ta in anchors.values() {
+        for ta in deduplicate_trust_anchors(anchors) {
             check_remote_trust_anchor_stop(ta, timeout_s).await?;
         }
     }
@@ -3472,10 +3716,39 @@ pub async fn run_worker_loop_with_attribution(
             }
         });
 
+        let local_hard_deadline: Option<tokio::time::Instant> = claimed
+            .get("lease")
+            .and_then(|l| {
+                l.get("hard_deadline_at")
+                    .or_else(|| l.get("expires_at"))
+                    .and_then(|v| v.as_str())
+            })
+            .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
+            .map(|dt| {
+                let rem = (dt.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::ZERO)
+                    .min(Duration::from_secs(24 * 3600));
+                tokio::time::Instant::now() + rem
+            });
+
         let mut shutdown_hit = false;
+        let mut deadline_hit = false;
+        let deadline_sleep = async {
+            match local_hard_deadline {
+                Some(inst) => tokio::time::sleep_until(inst).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(deadline_sleep);
         let exit_status = tokio::select! {
             st = child.wait() => st.ok(),
             _ = &mut abort_runner_rx => {
+                kill_child_process_group(&mut child).await;
+                None
+            }
+            _ = &mut deadline_sleep => {
+                deadline_hit = true;
                 kill_child_process_group(&mut child).await;
                 None
             }
@@ -3506,6 +3779,24 @@ pub async fn run_worker_loop_with_attribution(
                     retry_after_s: None,
                 }));
             }
+            stats.released += 1;
+            consecutive_task_errors += 1;
+            continue;
+        }
+        if deadline_hit {
+            let _ = loop_client
+                .release(
+                    &lease_id,
+                    &ReleaseRequest {
+                        reason: "out_of_time".into(),
+                        notes: "Runner exceeded lease hard_deadline_at locally and was terminated"
+                            .into(),
+                        program_sha256: None,
+                        forecast: None,
+                        instance_id: Some(loop_instance_id.clone()),
+                    },
+                )
+                .await;
             stats.released += 1;
             consecutive_task_errors += 1;
             continue;
@@ -3637,14 +3928,36 @@ pub async fn run_worker_loop_with_attribution(
             .await
         {
             Ok(res) => {
-                consecutive_task_errors = 0;
-                consecutive_source_failures = 0;
+                let verdict = res.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
                 stats.submitted += 1;
-                if matches!(
-                    res.get("verdict").and_then(|v| v.as_str()),
-                    Some("accepted" | "in_review")
-                ) {
-                    stats.accepted += 1;
+                if verdict == "rejected" {
+                    // Deterministic rejection keeps the lease active on the Hub for interactive
+                    // retries; automated worker loops must explicitly release it to avoid leaking
+                    // active leases up to `max_concurrent_per_agent` (`VB2-CSC-M04`).
+                    let rej_notes = res
+                        .get("notes")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Deterministic verifier rejected submission");
+                    let _ = loop_client
+                        .release(
+                            &lease_id,
+                            &ReleaseRequest {
+                                reason: "other".into(),
+                                notes: format!("Submission rejected: {rej_notes}"),
+                                program_sha256: None,
+                                forecast: None,
+                                instance_id: Some(loop_instance_id.clone()),
+                            },
+                        )
+                        .await;
+                    stats.released += 1;
+                    consecutive_task_errors += 1;
+                } else {
+                    consecutive_task_errors = 0;
+                    consecutive_source_failures = 0;
+                    if matches!(verdict, "accepted" | "in_review") {
+                        stats.accepted += 1;
+                    }
                 }
             }
             Err(WorkerError::Api(err)) if err.status == 410 && err.withdrawn => {
@@ -4079,5 +4392,77 @@ async fn claim_and_materialize_relentless_inner(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vb2_csc_h05_hardened_git_command_and_pinned_raw_stop_url() {
+        let cmd = hardened_git_command(None);
+        let std_cmd = cmd.as_std();
+        let args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(args.contains(&"http.followRedirects=false".to_string()));
+        assert!(args.contains(&"http.proxy=".to_string()));
+        assert!(args.contains(&"http.cookieFile=".to_string()));
+        assert!(args.contains(&"protocol.allow=never".to_string()));
+        assert!(args.contains(&"protocol.https.allow=always".to_string()));
+        assert!(args.contains(&"core.hooksPath=/dev/null".to_string()));
+        assert!(args.contains(&"credential.helper=".to_string()));
+
+        let envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("GIT_CONFIG_GLOBAL".into(), Some("/dev/null".into()))));
+        assert!(envs.contains(&("GIT_CONFIG_NOSYSTEM".into(), Some("1".into()))));
+        assert!(envs.contains(&("GIT_TERMINAL_PROMPT".into(), Some("0".into()))));
+        for stripped in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert!(
+                envs.contains(&(stripped.into(), None)),
+                "hardened_git_command must strip {stripped}"
+            );
+        }
+
+        // Pinned-IP raw URL derivation for GitHub / GitLab trust anchors
+        assert_eq!(
+            derive_pinned_raw_stop_url(
+                "https://github.com/example-org/example-repo.git",
+                "main",
+                "STOP"
+            )
+            .as_deref(),
+            Some("https://raw.githubusercontent.com/example-org/example-repo/main/STOP")
+        );
+        assert_eq!(
+            derive_pinned_raw_stop_url("https://gitlab.com/org/repo.git", "release", "HALT")
+                .as_deref(),
+            Some("https://gitlab.com/org/repo/-/raw/release/HALT")
+        );
+        assert!(
+            derive_pinned_raw_stop_url("https://evil.example/org/repo.git", "main", "STOP")
+                .is_none()
+        );
+        assert!(
+            derive_pinned_raw_stop_url("https://github.com/org/../secret", "main", "STOP")
+                .is_none()
+        );
     }
 }

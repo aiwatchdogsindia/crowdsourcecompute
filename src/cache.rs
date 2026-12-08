@@ -1,8 +1,10 @@
-//! Thread-safe monotonic single-flight TTL read cache with protected core hot-route partitioning.
+//! Thread-safe monotonic single-flight TTL / stale-while-revalidate read cache with
+//! protected core hot-route partitioning.
 //!
 //! Designed to protect high-traffic public read endpoints (`/v1/head`, `/v1/projects`,
 //! `/v1/leaderboard`, or application-defined core routes) from cache eviction by dynamic
-//! query floods, while guaranteeing monotonic write-generation invalidation.
+//! query floods, while preventing global write-generation cache wiping and cross-generation
+//! single-flight stampedes.
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -10,6 +12,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 pub const DEFAULT_TTL_SECONDS: f64 = 5.0;
 pub const DEFAULT_MAX_ENTRIES: usize = 512;
@@ -47,17 +50,28 @@ pub fn read_cache_ttl_from_env() -> Duration {
     read_cache_ttl_from_env_var("CSC_READ_CACHE_TTL")
 }
 
+/// Cache key scoped solely by `(route, params)` — intentionally decoupled from
+/// `write_generation` so single-flight coalescing never splits across concurrent writes
+/// and generation bumps never wipe the entire cache.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    generation: u64,
     route: String,
     params: String,
 }
 
 #[derive(Clone)]
 struct CacheEntry<V> {
+    generation: u64,
     expires_at: Instant,
+    stale_until: Instant,
     value: V,
+}
+
+#[derive(Clone)]
+enum FlightState<V> {
+    Pending,
+    Ready(V),
+    Aborted,
 }
 
 struct LruPartition<V> {
@@ -75,32 +89,69 @@ impl<V: Clone> LruPartition<V> {
         }
     }
 
-    fn get_fresh(&mut self, key: &CacheKey, now: Instant) -> Option<V> {
-        if let Some(entry) = self.map.get(key) {
-            if entry.expires_at > now {
-                let val = entry.value.clone();
+    fn get_fresh(&mut self, key: &CacheKey, required_gen: Option<u64>, now: Instant) -> Option<V> {
+        let state = self.map.get(key).map(|entry| {
+            let gen_ok = required_gen.is_none_or(|g| entry.generation >= g);
+            let time_ok = entry.expires_at > now;
+            let hard_expired = entry.stale_until <= now;
+            (gen_ok && time_ok, hard_expired, entry.value.clone())
+        });
+        match state {
+            Some((true, _, val)) => {
                 self.touch(key);
-                return Some(val);
+                Some(val)
             }
-            self.map.remove(key);
-            self.order.retain(|k| k != key);
+            Some((false, true, _)) => {
+                self.map.remove(key);
+                self.order.retain(|k| k != key);
+                None
+            }
+            _ => None,
         }
-        None
     }
 
-    fn insert(
+    /// Look up an entry for stale-while-revalidate serving.
+    /// Returns `(value, needs_background_refresh)`.
+    fn get_swr(
         &mut self,
-        key: CacheKey,
-        expires_at: Instant,
-        value: V,
-        generation: u64,
+        key: &CacheKey,
+        required_gen: Option<u64>,
         now: Instant,
-    ) {
-        self.map
-            .insert(key.clone(), CacheEntry { expires_at, value });
+    ) -> Option<(V, bool)> {
+        let state = self.map.get(key).map(|entry| {
+            let gen_ok = required_gen.is_none_or(|g| entry.generation >= g);
+            let fresh = gen_ok && entry.expires_at > now;
+            let stale_ok = entry.stale_until > now;
+            (fresh, stale_ok, entry.value.clone())
+        });
+        match state {
+            Some((true, _, val)) => {
+                self.touch(key);
+                Some((val, false))
+            }
+            Some((false, true, val)) => {
+                self.touch(key);
+                Some((val, true))
+            }
+            Some((false, false, _)) => {
+                self.map.remove(key);
+                self.order.retain(|k| k != key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, entry: CacheEntry<V>, now: Instant) {
+        if let Some(existing) = self.map.get(&key) {
+            if existing.generation > entry.generation && existing.expires_at > now {
+                return;
+            }
+        }
+        self.map.insert(key.clone(), entry);
         self.touch(&key);
         if self.map.len() > self.cap {
-            self.prune(generation, now);
+            self.prune(now);
         }
     }
 
@@ -109,11 +160,11 @@ impl<V: Clone> LruPartition<V> {
         self.order.push_back(key.clone());
     }
 
-    fn prune(&mut self, generation: u64, now: Instant) {
+    fn prune(&mut self, now: Instant) {
         let stale: Vec<CacheKey> = self
             .map
             .iter()
-            .filter(|(k, v)| v.expires_at <= now || k.generation != generation)
+            .filter(|(_, v)| v.stale_until <= now)
             .map(|(k, _)| k.clone())
             .collect();
         if !stale.is_empty() {
@@ -131,13 +182,20 @@ impl<V: Clone> LruPartition<V> {
         }
     }
 
+    fn remove(&mut self, key: &CacheKey) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn remove_route(&mut self, route: &str) {
+        self.map.retain(|k, _| k.route != route);
+        self.order.retain(|k| k.route != route);
+    }
+
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
-    }
-
-    fn contains(&self, key: &CacheKey) -> bool {
-        self.map.contains_key(key)
     }
 
     fn len(&self) -> usize {
@@ -145,83 +203,65 @@ impl<V: Clone> LruPartition<V> {
     }
 }
 
-struct KeyLockSlot {
-    lock: Arc<tokio::sync::Mutex<()>>,
-    waiters: usize,
-}
-
 struct CacheInner<V> {
     last_generation: Option<u64>,
+    clear_epoch: u64,
     entries: LruPartition<V>,
     core_entries: LruPartition<V>,
-    key_locks: HashMap<CacheKey, KeyLockSlot>,
+    /// Per-`(route, params)` single-flight channels (decoupled from `write_generation`).
+    in_flight: HashMap<CacheKey, Arc<watch::Sender<FlightState<V>>>>,
 }
 
 impl<V: Clone> CacheInner<V> {
+    /// Advance `last_generation` monotonically WITHOUT wiping cached partitions, so
+    /// TTL-only and stale-while-revalidate entries remain warm across concurrent writes.
     fn advance_generation_locked(&mut self, gen: u64) {
         match self.last_generation {
             None => {
                 self.last_generation = Some(gen);
             }
             Some(prev) if gen > prev => {
-                self.entries.clear();
-                self.core_entries.clear();
-                self.key_locks
-                    .retain(|_, slot| slot.waiters > 0 || slot.lock.try_lock().is_err());
                 self.last_generation = Some(gen);
             }
             Some(_) => {}
         }
     }
-
-    fn prune_all(&mut self, gen: u64, now: Instant) {
-        self.entries.prune(gen, now);
-        self.core_entries.prune(gen, now);
-        self.key_locks.retain(|k, slot| {
-            self.entries.contains(k)
-                || self.core_entries.contains(k)
-                || slot.waiters > 0
-                || slot.lock.try_lock().is_err()
-        });
-    }
 }
 
-struct WaiterGuard<V: Clone> {
+struct FlightLeaderGuard<V: Clone> {
     inner: Arc<Mutex<CacheInner<V>>>,
     key: CacheKey,
-    total_cap: usize,
+    tx: Arc<watch::Sender<FlightState<V>>>,
+    completed: bool,
 }
 
-impl<V: Clone> Drop for WaiterGuard<V> {
+impl<V: Clone> Drop for FlightLeaderGuard<V> {
     fn drop(&mut self) {
-        let mut st = self.inner.lock();
-        let mut should_remove = false;
-        if let Some(slot) = st.key_locks.get_mut(&self.key) {
-            slot.waiters = slot.waiters.saturating_sub(1);
-            if slot.waiters == 0
-                && slot.lock.try_lock().is_ok()
-                && !st.entries.contains(&self.key)
-                && !st.core_entries.contains(&self.key)
-                && st.key_locks.len() > self.total_cap
+        if !self.completed {
             {
-                should_remove = true;
+                let mut st = self.inner.lock();
+                if st
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+                {
+                    st.in_flight.remove(&self.key);
+                }
             }
-        }
-        if should_remove {
-            st.key_locks.remove(&self.key);
+            let _ = self.tx.send(FlightState::Aborted);
         }
     }
 }
 
-/// Async single-flight TTL read cache keyed by `(generation, route, params)`.
+/// Async single-flight TTL / stale-while-revalidate read cache keyed by `(route, params)`.
 #[derive(Clone)]
 pub struct ReadCache {
     generation: Arc<AtomicU64>,
     ttl: Duration,
-    max_entries: usize,
-    max_core_entries: usize,
     protected_routes: Arc<Vec<String>>,
     protected_prefixes: Arc<Vec<String>>,
+    ttl_only_routes: Arc<Vec<String>>,
+    ttl_only_prefixes: Arc<Vec<String>>,
     inner: Arc<Mutex<CacheInner<serde_json::Value>>>,
 }
 
@@ -264,8 +304,6 @@ impl ReadCache {
         Self {
             generation,
             ttl: ttl.unwrap_or_else(read_cache_ttl_from_env),
-            max_entries: eff_max,
-            max_core_entries: eff_core,
             protected_routes: Arc::new(protected_routes.iter().map(|s| (*s).to_string()).collect()),
             protected_prefixes: Arc::new(
                 protected_prefixes
@@ -273,19 +311,38 @@ impl ReadCache {
                     .map(|s| (*s).to_string())
                     .collect(),
             ),
+            ttl_only_routes: Arc::new(Vec::new()),
+            ttl_only_prefixes: Arc::new(Vec::new()),
             inner: Arc::new(Mutex::new(CacheInner {
                 last_generation: None,
+                clear_epoch: 0,
                 entries: LruPartition::new(eff_max),
                 core_entries: LruPartition::new(eff_core),
-                key_locks: HashMap::new(),
+                in_flight: HashMap::new(),
             })),
         }
+    }
+
+    /// Configure routes/prefixes whose `get_or_compute` calls use pure TTL freshness
+    /// decoupled from global `write_generation` invalidation.
+    pub fn with_ttl_only_routes(mut self, routes: &[&str], prefixes: &[&str]) -> Self {
+        self.ttl_only_routes = Arc::new(routes.iter().map(|s| (*s).to_string()).collect());
+        self.ttl_only_prefixes = Arc::new(prefixes.iter().map(|s| (*s).to_string()).collect());
+        self
     }
 
     pub fn is_protected_route(&self, route: &str) -> bool {
         self.protected_routes.iter().any(|r| r == route)
             || self
                 .protected_prefixes
+                .iter()
+                .any(|p| route.starts_with(p.as_str()))
+    }
+
+    pub fn is_ttl_only_route(&self, route: &str) -> bool {
+        self.ttl_only_routes.iter().any(|r| r == route)
+            || self
+                .ttl_only_prefixes
                 .iter()
                 .any(|p| route.starts_with(p.as_str()))
     }
@@ -300,113 +357,359 @@ impl ReadCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<serde_json::Value, E>>,
     {
-        if self.ttl.is_zero() {
+        let enforce_generation = !self.is_ttl_only_route(route);
+        self.get_or_compute_inner(
+            route,
+            params,
+            self.ttl,
+            Duration::ZERO,
+            enforce_generation,
+            compute,
+        )
+        .await
+    }
+
+    /// Route-scoped TTL cache lookup decoupled from global `write_generation` invalidation,
+    /// with full single-flight deduplication keyed on `(route, params)`.
+    pub async fn get_or_compute_ttl<F, Fut, E>(
+        &self,
+        route: &str,
+        params: &str,
+        ttl: Duration,
+        compute: F,
+    ) -> Result<serde_json::Value, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<serde_json::Value, E>>,
+    {
+        self.get_or_compute_inner(route, params, ttl, Duration::ZERO, false, compute)
+            .await
+    }
+
+    /// Stale-while-revalidate lookup:
+    /// - Returns immediately on a fresh hit (`now < expires_at`).
+    /// - On a stale-usable hit (`now < expires_at + stale_ttl`, including entries superseded by a
+    ///   `write_generation` bump), returns the cached value immediately and spawns at most one
+    ///   single-flight background refresh task.
+    /// - On a cold or hard-expired miss, coalesces concurrent callers via single-flight so only
+    ///   one caller runs `compute`.
+    pub async fn get_or_compute_swr<F, Fut, E>(
+        &self,
+        route: &str,
+        params: &str,
+        fresh_ttl: Duration,
+        stale_ttl: Duration,
+        compute: F,
+    ) -> Result<serde_json::Value, E>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<serde_json::Value, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        if fresh_ttl.is_zero() && stale_ttl.is_zero() {
             return compute().await;
         }
 
         let is_core = self.is_protected_route(route);
-        let now = Instant::now();
-        let (gen, key, key_lock_opt) = {
+        let enforce_generation = !self.is_ttl_only_route(route);
+        let key = CacheKey {
+            route: route.to_string(),
+            params: params.to_string(),
+        };
+
+        let stale_hit = {
+            let now = Instant::now();
             let mut st = self.inner.lock();
             let gen = self.generation.load(Ordering::Acquire);
             st.advance_generation_locked(gen);
-            if st.last_generation.is_some_and(|last| gen < last) {
-                (
-                    gen,
-                    CacheKey {
-                        generation: gen,
-                        route: route.to_string(),
-                        params: params.to_string(),
-                    },
-                    None,
-                )
+            let required_gen = if enforce_generation { Some(gen) } else { None };
+            let rollback = enforce_generation && st.last_generation.is_some_and(|last| gen < last);
+            if rollback {
+                None
             } else {
-                let key = CacheKey {
-                    generation: gen,
-                    route: route.to_string(),
-                    params: params.to_string(),
-                };
-                let hit = if is_core {
-                    st.core_entries.get_fresh(&key, now)
+                let swr = if is_core {
+                    st.core_entries.get_swr(&key, required_gen, now)
                 } else {
-                    st.entries.get_fresh(&key, now)
+                    st.entries.get_swr(&key, required_gen, now)
                 };
-                if let Some(val) = hit {
-                    return Ok(val);
+                match swr {
+                    Some((val, false)) => return Ok(val),
+                    Some((val, true)) => {
+                        let bg_guard = if st.in_flight.contains_key(&key) {
+                            None
+                        } else {
+                            let (tx, _rx) = watch::channel(FlightState::Pending);
+                            let tx = Arc::new(tx);
+                            st.in_flight.insert(key.clone(), Arc::clone(&tx));
+                            Some((
+                                FlightLeaderGuard {
+                                    inner: Arc::clone(&self.inner),
+                                    key: key.clone(),
+                                    tx,
+                                    completed: false,
+                                },
+                                gen,
+                                st.clear_epoch,
+                            ))
+                        };
+                        Some((val, bg_guard))
+                    }
+                    None => None,
                 }
-                let slot = st
-                    .key_locks
-                    .entry(key.clone())
-                    .or_insert_with(|| KeyLockSlot {
-                        lock: Arc::new(tokio::sync::Mutex::new(())),
-                        waiters: 0,
-                    });
-                slot.waiters += 1;
-                let lk = Arc::clone(&slot.lock);
-                if st.key_locks.len() > 2 * (self.max_entries + self.max_core_entries) {
-                    st.prune_all(gen, now);
-                }
-                (gen, key, Some(lk))
             }
         };
 
-        let Some(key_lock) = key_lock_opt else {
+        if let Some((stale_val, bg_opt)) = stale_hit {
+            if let Some((leader_guard, start_gen, start_clear_epoch)) = bg_opt {
+                let cache = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(fresh_val) = compute().await {
+                        cache.complete_flight(
+                            leader_guard,
+                            is_core,
+                            start_gen,
+                            start_clear_epoch,
+                            fresh_ttl,
+                            stale_ttl,
+                            fresh_val,
+                        );
+                    }
+                });
+            }
+            return Ok(stale_val);
+        }
+
+        self.get_or_compute_inner(
+            route,
+            params,
+            fresh_ttl,
+            stale_ttl,
+            enforce_generation,
+            compute,
+        )
+        .await
+    }
+
+    async fn get_or_compute_inner<F, Fut, E>(
+        &self,
+        route: &str,
+        params: &str,
+        ttl: Duration,
+        stale_ttl: Duration,
+        enforce_generation: bool,
+        compute: F,
+    ) -> Result<serde_json::Value, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<serde_json::Value, E>>,
+    {
+        if ttl.is_zero() && stale_ttl.is_zero() {
             return compute().await;
+        }
+
+        let is_core = self.is_protected_route(route);
+        let key = CacheKey {
+            route: route.to_string(),
+            params: params.to_string(),
         };
 
-        let _waiter_guard = WaiterGuard {
-            inner: Arc::clone(&self.inner),
-            key: key.clone(),
-            total_cap: self.max_entries + self.max_core_entries,
-        };
+        enum Decision {
+            Hit(serde_json::Value),
+            Bypass,
+            Wait(watch::Receiver<FlightState<serde_json::Value>>),
+            Lead {
+                guard: FlightLeaderGuard<serde_json::Value>,
+                start_gen: u64,
+                start_clear_epoch: u64,
+            },
+        }
 
-        let _flight_guard = key_lock.lock().await;
+        let mut compute_opt = Some(compute);
 
-        {
-            let mut st = self.inner.lock();
-            let cur_gen = self.generation.load(Ordering::Acquire);
-            st.advance_generation_locked(cur_gen);
-            if cur_gen == gen && st.last_generation.is_none_or(|last| gen >= last) {
-                let now_check = Instant::now();
-                let hit = if is_core {
-                    st.core_entries.get_fresh(&key, now_check)
+        loop {
+            let decision = {
+                let now = Instant::now();
+                let mut st = self.inner.lock();
+                let gen = self.generation.load(Ordering::Acquire);
+                st.advance_generation_locked(gen);
+                if enforce_generation && st.last_generation.is_some_and(|last| gen < last) {
+                    Decision::Bypass
                 } else {
-                    st.entries.get_fresh(&key, now_check)
-                };
-                if let Some(val) = hit {
-                    return Ok(val);
+                    let required_gen = if enforce_generation { Some(gen) } else { None };
+                    let hit = if is_core {
+                        st.core_entries.get_fresh(&key, required_gen, now)
+                    } else {
+                        st.entries.get_fresh(&key, required_gen, now)
+                    };
+                    if let Some(val) = hit {
+                        Decision::Hit(val)
+                    } else if let Some(tx) = st.in_flight.get(&key) {
+                        Decision::Wait(tx.subscribe())
+                    } else {
+                        let (tx, _rx) = watch::channel(FlightState::Pending);
+                        let tx = Arc::new(tx);
+                        st.in_flight.insert(key.clone(), Arc::clone(&tx));
+                        Decision::Lead {
+                            guard: FlightLeaderGuard {
+                                inner: Arc::clone(&self.inner),
+                                key: key.clone(),
+                                tx,
+                                completed: false,
+                            },
+                            start_gen: gen,
+                            start_clear_epoch: st.clear_epoch,
+                        }
+                    }
+                }
+            };
+
+            match decision {
+                Decision::Hit(val) => return Ok(val),
+                Decision::Bypass => {
+                    let f = compute_opt.take().expect("compute called once");
+                    return f().await;
+                }
+                Decision::Wait(mut rx) => {
+                    if let Ok(state_ref) = rx.wait_for(|s| !matches!(s, FlightState::Pending)).await
+                    {
+                        if let FlightState::Ready(val) = &*state_ref {
+                            return Ok(val.clone());
+                        }
+                    }
+                    // Leader failed or was cancelled; loop to re-check cache or become leader.
+                }
+                Decision::Lead {
+                    guard,
+                    start_gen,
+                    start_clear_epoch,
+                } => {
+                    let f = compute_opt.take().expect("compute called once");
+                    let value = f().await?;
+                    self.complete_flight(
+                        guard,
+                        is_core,
+                        start_gen,
+                        start_clear_epoch,
+                        ttl,
+                        stale_ttl,
+                        value.clone(),
+                    );
+                    return Ok(value);
                 }
             }
         }
+    }
 
-        let value = compute().await?;
-
-        {
+    /// Atomically fence, store, and complete an in-flight leader computation (`W3-CSC-M01`).
+    ///
+    /// A leader is only allowed to persist its result and deliver `FlightState::Ready` if
+    /// `clear_epoch` has not changed AND its exact `watch::Sender` (`Arc::ptr_eq`) is still
+    /// installed in `st.in_flight`. Any concurrent `invalidate`, `invalidate_route`, or `clear`
+    /// detaches the flight from `st.in_flight`, preventing stale pre-mutation values (including
+    /// SWR background refreshes) from resurrecting into the cache or reaching waiters.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_flight(
+        &self,
+        mut guard: FlightLeaderGuard<serde_json::Value>,
+        is_core: bool,
+        start_gen: u64,
+        start_clear_epoch: u64,
+        ttl: Duration,
+        stale_ttl: Duration,
+        value: serde_json::Value,
+    ) {
+        guard.completed = true;
+        let still_active = {
             let mut st = self.inner.lock();
             let cur_gen = self.generation.load(Ordering::Acquire);
             st.advance_generation_locked(cur_gen);
-            if cur_gen == gen && st.last_generation.is_none_or(|last| gen >= last) {
+            let active = st.clear_epoch == start_clear_epoch
+                && st
+                    .in_flight
+                    .get(&guard.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &guard.tx));
+            if active {
+                st.in_flight.remove(&guard.key);
                 let now_store = Instant::now();
-                let exp = now_store + self.ttl;
+                let expires_at = now_store + ttl;
+                let stale_until = expires_at + stale_ttl;
+                // Always persist the computed entry under `start_gen` even if `cur_gen` moved
+                // forward during compute: TTL-only and SWR callers immediately get a warm entry
+                // instead of discarding work, while strict generation-checked callers remain
+                // monotonic.
+                let entry = CacheEntry {
+                    generation: start_gen,
+                    expires_at,
+                    stale_until,
+                    value: value.clone(),
+                };
                 if is_core {
-                    st.core_entries
-                        .insert(key, exp, value.clone(), cur_gen, now_store);
+                    st.core_entries.insert(guard.key.clone(), entry, now_store);
                 } else {
-                    st.entries
-                        .insert(key, exp, value.clone(), cur_gen, now_store);
+                    st.entries.insert(guard.key.clone(), entry, now_store);
                 }
             }
+            active
+        };
+        if still_active {
+            let _ = guard.tx.send(FlightState::Ready(value));
+        } else {
+            let _ = guard.tx.send(FlightState::Aborted);
         }
+    }
 
-        Ok(value)
+    /// Invalidate a single `(route, params)` cache entry and detach any in-flight computation
+    /// for that key without touching other routes (`W3-CSC-M01`).
+    pub fn invalidate(&self, route: &str, params: &str) {
+        let key = CacheKey {
+            route: route.to_string(),
+            params: params.to_string(),
+        };
+        let detached = {
+            let mut st = self.inner.lock();
+            st.entries.remove(&key);
+            st.core_entries.remove(&key);
+            st.in_flight.remove(&key)
+        };
+        if let Some(tx) = detached {
+            let _ = tx.send(FlightState::Aborted);
+        }
+    }
+
+    /// Invalidate all cached entries for a given `route` and detach all matching in-flight
+    /// computations without wiping unrelated routes (`W3-CSC-M01`).
+    pub fn invalidate_route(&self, route: &str) {
+        let detached: Vec<Arc<watch::Sender<FlightState<serde_json::Value>>>> = {
+            let mut st = self.inner.lock();
+            st.entries.remove_route(route);
+            st.core_entries.remove_route(route);
+            let mut out = Vec::new();
+            st.in_flight.retain(|k, tx| {
+                if k.route == route {
+                    out.push(Arc::clone(tx));
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        for tx in detached {
+            let _ = tx.send(FlightState::Aborted);
+        }
     }
 
     pub fn clear(&self) {
-        let mut st = self.inner.lock();
-        st.entries.clear();
-        st.core_entries.clear();
-        st.key_locks
-            .retain(|_, slot| slot.waiters > 0 || slot.lock.try_lock().is_err());
+        let detached: Vec<Arc<watch::Sender<FlightState<serde_json::Value>>>> = {
+            let mut st = self.inner.lock();
+            st.clear_epoch = st.clear_epoch.wrapping_add(1);
+            st.entries.clear();
+            st.core_entries.clear();
+            st.in_flight.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in detached {
+            let _ = tx.send(FlightState::Aborted);
+        }
     }
 
     /// Snapshot diagnostics `(last_generation, core_entries_len, dynamic_entries_len)`.

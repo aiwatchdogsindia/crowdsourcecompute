@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        CARGO_FEATURES: ${CSC_CARGO_FEATURES:-}
     container_name: crowdsourcecompute-hub
     restart: unless-stopped
     ports:
@@ -34,6 +36,9 @@ services:
       POSTGRES_URL: ${POSTGRES_URL:-}
       CSC_REQUIRE_POSTGRES: ${CSC_REQUIRE_POSTGRES:-0}
       CSC_PG_MAX_CONNECTIONS: ${CSC_PG_MAX_CONNECTIONS:-}
+      CSC_SQLITE_WAL_AUTOCHECKPOINT: ${CSC_SQLITE_WAL_AUTOCHECKPOINT:-}
+      CSC_SQLITE_SYNCHRONOUS: ${CSC_SQLITE_SYNCHRONOUS:-}
+      CSC_SQLITE_READ_CONNECTIONS: ${CSC_SQLITE_READ_CONNECTIONS:-}
       CSC_ALLOWED_HOSTS: ${CSC_ALLOWED_HOSTS:-}
       CSC_CORS_ORIGINS: ${CSC_CORS_ORIGINS:-}
       # REQUIRED in production (>= 16 chars each, distinct, e.g. `openssl rand -hex 32`):
@@ -49,6 +54,8 @@ services:
       CSC_TRUST_CLOUDFLARE: ${CSC_TRUST_CLOUDFLARE:-0}
       CSC_RATE_LIMIT_RPM: ${CSC_RATE_LIMIT_RPM:-240}
       CSC_ENABLE_SSE: ${CSC_ENABLE_SSE:-1}
+      CSC_SSE_MAX_DURATION_SECONDS: ${CSC_SSE_MAX_DURATION_SECONDS:-}
+      CSC_SSE_SEND_TIMEOUT_SECONDS: ${CSC_SSE_SEND_TIMEOUT_SECONDS:-}
       CSC_ENABLE_MCP: ${CSC_ENABLE_MCP:-1}
     volumes:
       - csc_data:/app/data
@@ -72,13 +79,14 @@ services:
       - ALL
     cap_add:
       - CHOWN
+      - DAC_READ_SEARCH
     security_opt:
       - no-new-privileges:true
     read_only: true
     pids_limit: 32
     mem_limit: 64m
     cpus: "0.25"
-    entrypoint: ["chown", "-R", "1000:1000", "/data", "/config"]
+    entrypoint: ["sh", "-c", "for d in /data /config; do [ \"$$(stat -c %u:%g \"$$d\")\" = '1000:1000' ] || chown 1000:1000 \"$$d\"; done"]
     volumes:
       - caddy_data:/data
       - caddy_config:/config

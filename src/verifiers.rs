@@ -16,6 +16,38 @@ pub const MAX_VERIFIER_OUTPUT_BYTES: usize = 65_536;
 pub const MAX_DISCOVERY_SOURCES: usize = 64;
 const ALLOWED_REDUCTION_SUB_KINDS: &[&str] = &["execute", "refute", "search", "extract"];
 
+const SAFE_VERIFIER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "CSC_TEST_CMD",
+    "CSC_REPO_DIR",
+    "CSC_SANDBOX_IMAGE",
+    "CSC_ALLOW_UNSANDBOXED_TEST_CMD",
+    "CSC_ALLOWED_PATHS",
+];
+
+fn apply_safe_verifier_env<F>(command: &mut Command, get_var: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    // Strip Hub secrets (DATABASE_URL, CSC_ADMIN_TOKEN, CSC_TOKEN_PEPPER, CSC_IP_HASH_SECRET, etc.)
+    // before executing a deterministic verifier subprocess.
+    command.env_clear();
+    for safe_var in SAFE_VERIFIER_ENV_VARS {
+        if let Some(val) = get_var(safe_var) {
+            command.env(safe_var, val);
+        }
+    }
+}
+
 struct ProcessGroupGuard {
     pgid: Option<u32>,
 }
@@ -134,12 +166,17 @@ pub async fn run_deterministic_verifier(
     let unit_path = tmp.path().join("unit.json");
     let sub_path = tmp.path().join("submission.json");
 
-    if std::fs::write(&artifact_path, canonical_json_bytes(&submission.artifact)).is_err()
-        || std::fs::write(&unit_path, canonical_json_bytes(unit_json)).is_err()
-        || std::fs::write(
+    if tokio::fs::write(&artifact_path, canonical_json_bytes(&submission.artifact))
+        .await
+        .is_err()
+        || tokio::fs::write(&unit_path, canonical_json_bytes(unit_json))
+            .await
+            .is_err()
+        || tokio::fs::write(
             &sub_path,
             serde_json::to_vec(submission).unwrap_or_default(),
         )
+        .await
         .is_err()
     {
         return VerificationResult {
@@ -158,27 +195,7 @@ pub async fn run_deterministic_verifier(
     if cmd.len() > 1 {
         command.args(&cmd[1..]);
     }
-    // Strip Hub secrets (DATABASE_URL, CSC_ADMIN_TOKEN, CSC_TOKEN_PEPPER, CSC_IP_HASH_SECRET, etc.)
-    // before executing a deterministic verifier subprocess.
-    command.env_clear();
-    for safe_var in [
-        "PATH",
-        "HOME",
-        "USER",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "LANG",
-        "LC_ALL",
-        "RUSTUP_HOME",
-        "CARGO_HOME",
-        "CSC_TEST_CMD",
-        "CSC_REPO_DIR",
-    ] {
-        if let Ok(val) = std::env::var(safe_var) {
-            command.env(safe_var, val);
-        }
-    }
+    apply_safe_verifier_env(&mut command, |name| std::env::var(name).ok());
     command
         .current_dir(&cwd)
         .env("CSC_ARTIFACT_PATH", &artifact_path)
@@ -420,7 +437,13 @@ pub fn verify_grounded_extraction(
                 ));
                 continue;
             };
-            let (start_i, end_i) = (start_u as usize, end_u as usize);
+            let (Ok(start_i), Ok(end_i)) = (usize::try_from(start_u), usize::try_from(end_u))
+            else {
+                violations.push(format!(
+                    "claims[{idx}] span [{start_u}:{end_u}] exceeds addressable byte range"
+                ));
+                continue;
+            };
             if end_i <= start_i {
                 violations.push(format!("claims[{idx}] requires start_byte < end_byte"));
                 continue;
@@ -679,4 +702,157 @@ pub fn validate_discovery_artifact(submission: &SubmitRequest) -> Vec<String> {
     }
 
     violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::scaffold_manifest;
+    use crate::models::UnitInput;
+    use serde_json::json;
+    use std::ffi::OsStr;
+
+    fn sample_submission(artifact: Value) -> SubmitRequest {
+        SubmitRequest {
+            outcome: "result".to_string(),
+            transport: "direct".to_string(),
+            artifact,
+            artifact_sha256: None,
+            usage: None,
+            forecast: None,
+            instance_id: None,
+            harness: None,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn deterministic_verifier_safe_env_forwards_sandbox_and_strips_secrets() {
+        let mut cmd = Command::new("true");
+        let mock_env: HashMap<&str, &str> = HashMap::from([
+            ("PATH", "/usr/bin:/bin"),
+            ("CSC_TEST_CMD", "cargo test"),
+            ("CSC_REPO_DIR", "/tmp/repo"),
+            ("CSC_SANDBOX_IMAGE", "alpine:3.20"),
+            ("CSC_ALLOW_UNSANDBOXED_TEST_CMD", "1"),
+            ("CSC_ALLOWED_PATHS", "src/,tests/,Cargo.toml"),
+            ("DATABASE_URL", "postgres://secret"),
+            ("CSC_ADMIN_TOKEN", "super-secret-admin"),
+            ("CSC_TOKEN_PEPPER", "pepper"),
+            ("CSC_IP_HASH_SECRET", "ip-secret"),
+        ]);
+
+        apply_safe_verifier_env(&mut cmd, |k| mock_env.get(k).map(|v| (*v).to_string()));
+
+        let envs: HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get("CSC_SANDBOX_IMAGE"),
+            Some(&Some("alpine:3.20".to_string()))
+        );
+        assert_eq!(
+            envs.get("CSC_ALLOW_UNSANDBOXED_TEST_CMD"),
+            Some(&Some("1".to_string()))
+        );
+        assert_eq!(
+            envs.get("CSC_ALLOWED_PATHS"),
+            Some(&Some("src/,tests/,Cargo.toml".to_string()))
+        );
+        assert_eq!(
+            envs.get("CSC_TEST_CMD"),
+            Some(&Some("cargo test".to_string()))
+        );
+        assert_eq!(
+            envs.get("CSC_REPO_DIR"),
+            Some(&Some("/tmp/repo".to_string()))
+        );
+        assert!(!envs.contains_key("DATABASE_URL"));
+        assert!(!envs.contains_key("CSC_ADMIN_TOKEN"));
+        assert!(!envs.contains_key("CSC_TOKEN_PEPPER"));
+        assert!(!envs.contains_key("CSC_IP_HASH_SECRET"));
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .all(|(k, _)| k != OsStr::new("DATABASE_URL")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deterministic_verifier_writes_temp_inputs_async() {
+        let mut proj = scaffold_manifest(
+            "oss-code",
+            "verifiers-async-io",
+            "Verifier Async IO",
+            "Tests async temp input file creation.",
+            "",
+        )
+        .unwrap();
+        proj.verification.command = Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "test -s \"$CSC_ARTIFACT_PATH\" && test -s \"$CSC_UNIT_PATH\" && test -s \"$CSC_SUBMISSION_PATH\" && printf '{\"verdict\":\"accepted\",\"notes\":\"inputs present\"}\\n'".into(),
+        ]);
+
+        let res = run_deterministic_verifier(
+            &proj,
+            &json!({ "unit_id": "u-1" }),
+            &sample_submission(json!({ "patch": "diff", "tests_passed": true })),
+        )
+        .await;
+
+        assert_eq!(res.verdict, "accepted");
+        assert_eq!(res.notes, "inputs present");
+    }
+
+    #[test]
+    fn grounded_extraction_handles_valid_and_overflow_spans() {
+        let mut proj = scaffold_manifest(
+            "lit-extract",
+            "extract-bounds",
+            "Extract Bounds",
+            "Tests span boundary checks.",
+            "",
+        )
+        .unwrap();
+        proj.verification.require_exact_spans = true;
+        proj.verification.required_extraction_fields = vec![];
+
+        let doc = "alpha beta gamma";
+        let inputs = vec![UnitInput {
+            name: "doc.txt".to_string(),
+            url: None,
+            sha256: Some(sha256_hex(doc.as_bytes())),
+            inline_text: Some(doc.to_string()),
+        }];
+
+        let valid = sample_submission(json!({
+            "claims": [{
+                "source": "doc.txt",
+                "quote": "beta",
+                "start_byte": 6,
+                "end_byte": 10
+            }]
+        }));
+        assert!(verify_grounded_extraction(&proj, &inputs, &valid).is_empty());
+
+        let huge_span = sample_submission(json!({
+            "claims": [{
+                "source": "doc.txt",
+                "quote": "beta",
+                "start_byte": 0,
+                "end_byte": u64::MAX
+            }]
+        }));
+        let violations = verify_grounded_extraction(&proj, &inputs, &huge_span);
+        assert_eq!(violations.len(), 1);
+    }
 }

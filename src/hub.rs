@@ -10,12 +10,13 @@
 //! - Pluggable custom frontend (`--web-dist` / `CSC_WEB_DIST`) + composable router extensions
 
 use crate::cache::ReadCache;
-use crate::crypto::{constant_time_eq_bytes, CSC_CRYPTO};
+use crate::crypto::constant_time_eq_bytes;
 use crate::manifest::validate_manifest;
 use crate::models::{
-    is_valid_slug, normalize_instance_id, BeatRequest, ClaimRequest, DisconnectRequest,
-    EnqueueUnitsRequest, ProjectManifest, RecoverChallengeRequest, RecoverConfirmRequest,
-    RegisterRequest, ReleaseRequest, SubmitRequest, UsageReportRequest, VerifyHandleRequest,
+    is_valid_slug, normalize_instance_id, AgentRecord, BeatRequest, ClaimRequest,
+    DisconnectRequest, EnqueueUnitsRequest, ProjectManifest, RecoverChallengeRequest,
+    RecoverConfirmRequest, RegisterRequest, ReleaseRequest, SubmitRequest, UsageReportRequest,
+    VerifyHandleRequest,
 };
 use crate::net::{
     apply_security_headers, build_cors_layer, collapse_client_ip_for_sse, extract_client_ip,
@@ -70,6 +71,33 @@ impl<S: Send + Sync> FromRequestParts<S> for OptPeerAddr {
                 .map(|ci| ci.0),
         ))
     }
+}
+
+#[derive(Clone)]
+struct AuthenticatedAgent(AgentRecord);
+
+struct OptAuthenticatedAgent(Option<AgentRecord>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptAuthenticatedAgent {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts.extensions.remove::<AuthenticatedAgent>().map(|a| a.0),
+        ))
+    }
+}
+
+async fn resolve_authenticated_agent(
+    state: &HubState,
+    headers: &HeaderMap,
+    cached: Option<AgentRecord>,
+) -> Result<AgentRecord, DeskError> {
+    if let Some(agent) = cached {
+        return Ok(agent);
+    }
+    let tok = extract_token(headers);
+    state.store.authenticate(tok.as_deref()).await
 }
 
 /// Production Hub runtime configuration (combinable from CLI flags and `CSC_*` env vars).
@@ -425,7 +453,7 @@ fn desk_error_response(err: DeskError) -> Response {
 
 async fn protocol_middleware(
     State(state): State<HubState>,
-    req: Request<axum::body::Body>,
+    mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let peer = req
@@ -480,7 +508,11 @@ async fn protocol_middleware(
             format!("ip:{client_ip_key}")
         } else if let Some(tok) = extract_token(req.headers()) {
             match state.store.authenticate(Some(&tok)).await {
-                Ok(agent) => format!("tok:{}", agent.agent_id),
+                Ok(agent) => {
+                    let key = format!("tok:{}", agent.agent_id);
+                    req.extensions_mut().insert(AuthenticatedAgent(agent));
+                    key
+                }
                 Err(_) => format!("ip:{client_ip_key}"),
             }
         } else {
@@ -1042,9 +1074,12 @@ async fn h_register(
     }
 }
 
-async fn h_rotate_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+async fn h_rotate_token(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
+) -> Response {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1054,9 +1089,12 @@ async fn h_rotate_token(State(state): State<HubState>, headers: HeaderMap) -> Re
     }
 }
 
-async fn h_revoke_token(State(state): State<HubState>, headers: HeaderMap) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+async fn h_revoke_token(
+    State(state): State<HubState>,
+    headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
+) -> Response {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1069,10 +1107,10 @@ async fn h_revoke_token(State(state): State<HubState>, headers: HeaderMap) -> Re
 async fn h_disconnect(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     body: Option<Json<DisconnectRequest>>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1149,10 +1187,10 @@ async fn h_recover_confirm(
 async fn h_verify_handle(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     Json(req): Json<VerifyHandleRequest>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1165,10 +1203,10 @@ async fn h_verify_handle(
 async fn h_claim(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     body: Option<Json<ClaimRequest>>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1221,10 +1259,10 @@ async fn h_claim(
 async fn h_usage(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     Json(req): Json<UsageReportRequest>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1260,11 +1298,11 @@ async fn h_unit_status(State(state): State<HubState>, Path(unit_id): Path<String
 async fn h_beat(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     Path(lease_id): Path<String>,
     body: Option<Json<BeatRequest>>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1279,11 +1317,11 @@ async fn h_beat(
 async fn h_submit_lease(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     Path(lease_id): Path<String>,
     Json(mut req): Json<SubmitRequest>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1301,11 +1339,11 @@ async fn h_submit_lease(
 async fn h_submit_unit(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     Path(unit_id): Path<String>,
     Json(mut req): Json<SubmitRequest>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1323,11 +1361,11 @@ async fn h_submit_unit(
 async fn h_release(
     State(state): State<HubState>,
     headers: HeaderMap,
+    OptAuthenticatedAgent(cached_agent): OptAuthenticatedAgent,
     Path(lease_id): Path<String>,
     Json(mut req): Json<ReleaseRequest>,
 ) -> Response {
-    let tok = extract_token(&headers);
-    let agent = match state.store.authenticate(tok.as_deref()).await {
+    let agent = match resolve_authenticated_agent(&state, &headers, cached_agent).await {
         Ok(a) => a,
         Err(e) => return desk_error_response(e),
     };
@@ -1643,7 +1681,9 @@ async fn h_events_stream(
 /// Start the production CrowdsourceCompute Hub server with graceful SIGINT/SIGTERM shutdown,
 /// fail-closed production secret validation, ConnectInfo peer IP capture, and background reaper.
 pub async fn serve_with_config(addr: &str, store: Store, config: HubConfig) -> Result<(), String> {
-    CSC_CRYPTO.validate_production_crypto_secrets_opts(false, false)?;
+    store
+        .crypto
+        .validate_production_crypto_secrets_opts(false, false)?;
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -1685,12 +1725,16 @@ pub async fn serve_with_config(addr: &str, store: Store, config: HubConfig) -> R
         }
     });
 
+    let shutdown_sse = state.store.sse.clone();
     let app = build_router(state);
     let res = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_sse.shutdown();
+    })
     .await
     .map_err(|e| format!("Server error: {e}"));
     reaper.abort();

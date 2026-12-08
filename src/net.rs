@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 use std::sync::OnceLock;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
@@ -89,6 +90,19 @@ pub fn cloudflare_proxy_nets() -> &'static [IpNet] {
     })
 }
 
+/// Return `true` when environment variable `var_name` is set to a canonical truthy literal
+/// (`"1"`, `"true"`, `"yes"`, `"on"`, case-insensitive, whitespace-trimmed).
+pub fn env_truthy(var_name: &str) -> bool {
+    matches!(
+        std::env::var(var_name)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// Configuration for trusting proxy-forwarded IP and scheme headers (`X-Real-IP`, `X-Forwarded-For`,
 /// `X-Forwarded-Proto`, `CF-Connecting-IP`).
 #[derive(Debug, Clone, Default)]
@@ -102,19 +116,9 @@ impl TrustedProxyConfig {
     /// Load proxy trust settings from `<PREFIX>_TRUST_PROXY`, `<PREFIX>_TRUSTED_PROXY_IPS`,
     /// `<PREFIX>_TRUST_CLOUDFLARE` (and automatically trust loopback/private proxies on Vercel).
     pub fn from_env(prefix: &str) -> Self {
-        let truthy = |name: &str| {
-            matches!(
-                std::env::var(name)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        };
-        let on_vercel = truthy("VERCEL");
-        let trust_proxy = on_vercel || truthy(&format!("{prefix}_TRUST_PROXY"));
-        let trust_cloudflare = truthy(&format!("{prefix}_TRUST_CLOUDFLARE"));
+        let on_vercel = env_truthy("VERCEL");
+        let trust_proxy = on_vercel || env_truthy(&format!("{prefix}_TRUST_PROXY"));
+        let trust_cloudflare = env_truthy(&format!("{prefix}_TRUST_CLOUDFLARE"));
         let raw_ips = std::env::var(format!("{prefix}_TRUSTED_PROXY_IPS")).unwrap_or_default();
         let explicit_nets = parse_ip_nets(&raw_ips);
         // Fail closed: if `<PREFIX>_TRUSTED_PROXY_IPS` was explicitly configured with non-empty
@@ -241,8 +245,12 @@ pub fn extract_client_ip(
 
     if peer_trusted {
         if proxy_cfg.trust_cloudflare && peer_is_cloudflare {
+            // Inspect the last (proxy-appended) CF-Connecting-IP header line so a client-spoofed
+            // earlier header line can never win behind multi-header proxies.
             if let Some(ip) = headers
-                .get("cf-connecting-ip")
+                .get_all("cf-connecting-ip")
+                .iter()
+                .next_back()
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_forwarded_ip)
             {
@@ -251,16 +259,28 @@ pub fn extract_client_ip(
         }
         // Prefer X-Forwarded-For (right-to-left skipping trusted proxy hops) over X-Real-IP,
         // because proxies such as AWS ALB, GCP LB, Envoy, and default Caddy append to XFF
-        // without stripping a client-spoofed X-Real-IP header.
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            let parts: Vec<&str> = xff
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
+        // without stripping a client-spoofed X-Real-IP header. Collect tokens across ALL
+        // X-Forwarded-For header lines in order (RFC 9110) before right-to-left traversal.
+        let mut xff_parts: Vec<&str> = Vec::new();
+        for hv in headers.get_all("x-forwarded-for") {
+            match hv.to_str() {
+                Ok(s) => {
+                    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                        xff_parts.push(part);
+                    }
+                }
+                Err(_) => {
+                    // Preserve positional invalidity so a corrupt rightmost header fails closed
+                    // while a corrupt client-supplied left header cannot poison a valid rightmost
+                    // proxy-appended hop.
+                    xff_parts.push("\0");
+                }
+            }
+        }
+        if !xff_parts.is_empty() {
             let mut saw_invalid = false;
             let mut leftmost_valid: Option<IpAddr> = None;
-            for candidate in parts.iter().rev() {
+            for candidate in xff_parts.iter().rev() {
                 if let Some(ip) = parse_forwarded_ip(candidate) {
                     leftmost_valid = Some(ip);
                     if !proxy_cfg.is_trusted_peer(ip) {
@@ -278,7 +298,9 @@ pub fn extract_client_ip(
             }
         }
         if let Some(ip) = headers
-            .get("x-real-ip")
+            .get_all("x-real-ip")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(parse_forwarded_ip)
         {
@@ -290,7 +312,7 @@ pub fn extract_client_ip(
 }
 
 /// Detect whether the request arrived over HTTPS (honoring the rightmost proxy-appended
-/// `X-Forwarded-Proto` entry only from trusted proxies).
+/// `X-Forwarded-Proto` entry across all header lines, only from trusted proxies).
 pub fn is_https_request(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -300,13 +322,26 @@ pub fn is_https_request(
         .map(|sa| proxy_cfg.is_trusted_peer(sa.ip()))
         .unwrap_or(proxy_cfg.trust_proxy);
     if peer_trusted {
-        if let Some(proto) = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.rsplit(',').map(str::trim).find(|part| !part.is_empty()))
-            .map(str::to_ascii_lowercase)
-        {
-            return proto == "https";
+        let mut rightmost_proto: Option<String> = None;
+        let mut corrupt = false;
+        for hv in headers.get_all("x-forwarded-proto") {
+            match hv.to_str() {
+                Ok(s) => {
+                    if let Some(part) = s.rsplit(',').map(str::trim).find(|p| !p.is_empty()) {
+                        rightmost_proto = Some(part.to_ascii_lowercase());
+                        corrupt = false;
+                    }
+                }
+                Err(_) => {
+                    corrupt = true;
+                    rightmost_proto = None;
+                }
+            }
+        }
+        if !corrupt {
+            if let Some(proto) = rightmost_proto {
+                return proto == "https";
+            }
         }
     }
     false
@@ -333,6 +368,36 @@ pub fn collapse_client_ip_for_sse(raw_ip: &str) -> String {
         }
     } else {
         trimmed.chars().take(64).collect()
+    }
+}
+
+/// Parse a bracketed IPv6 literal (`[addr]` or `[addr]:port`) via `IpAddr::from_str`,
+/// rejecting zone IDs (`%`), IPv4-in-brackets, and malformed ports.
+fn parse_bracketed_ipv6_host_port(input: &str) -> Option<(&str, Option<&str>)> {
+    let rest = input.strip_prefix('[')?;
+    let close_idx = rest.find(']')?;
+    let addr_str = &rest[..close_idx];
+    if addr_str.is_empty() || addr_str.contains('%') {
+        return None;
+    }
+    match IpAddr::from_str(addr_str) {
+        Ok(IpAddr::V6(_)) => {}
+        _ => return None,
+    }
+    let bracketed = &input[..close_idx + 2];
+    let after = &rest[close_idx + 1..];
+    if after.is_empty() {
+        Some((bracketed, None))
+    } else if let Some(port_str) = after.strip_prefix(':') {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().is_err()
+        {
+            return None;
+        }
+        Some((bracketed, Some(port_str)))
+    } else {
+        None
     }
 }
 
@@ -391,7 +456,12 @@ pub fn normalize_public_url(base_url: &str, fallback: &str) -> String {
         return fallback.trim_end_matches('/').to_string();
     };
     let host = host_raw.to_ascii_lowercase();
-    if !safe_host_re().is_match(&host) {
+    let valid_host = if host.starts_with('[') {
+        matches!(parse_bracketed_ipv6_host_port(&host), Some((_, None)))
+    } else {
+        safe_host_re().is_match(&host)
+    };
+    if !valid_host {
         return fallback.trim_end_matches('/').to_string();
     }
     let path = parsed.path().trim_end_matches('/');
@@ -414,13 +484,24 @@ pub fn validate_host_header(raw_host: &str, allowed_hosts: &[String]) -> Option<
     if cleaned.is_empty() || cleaned.len() > 255 {
         return None;
     }
-    let (host_only, port_opt) = match cleaned.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h, Some(p)),
-        _ => (cleaned.as_str(), None),
+    let (host_only, port_opt) = if cleaned.starts_with('[') {
+        parse_bracketed_ipv6_host_port(&cleaned)?
+    } else {
+        let (h, p_opt) = match cleaned.rsplit_once(':') {
+            Some((h, p))
+                if !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().is_ok() =>
+            {
+                (h, Some(p))
+            }
+            _ => (cleaned.as_str(), None),
+        };
+        if !safe_host_re().is_match(h) {
+            return None;
+        }
+        (h, p_opt)
     };
-    if !safe_host_re().is_match(host_only) {
-        return None;
-    }
     if !allowed_hosts.is_empty()
         && !allowed_hosts
             .iter()
@@ -724,6 +805,71 @@ pub fn apply_security_headers(headers: &mut HeaderMap, is_https: bool, csp: &str
             headers,
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=63072000; includeSubDomains; preload"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_normalize_public_url_and_validate_host_header() {
+        assert_eq!(
+            normalize_public_url("http://[::1]:8787/", "http://127.0.0.1:8787"),
+            "http://[::1]:8787"
+        );
+        assert_eq!(
+            normalize_public_url("https://[2001:DB8::1]:443/hub/", "http://127.0.0.1:8787"),
+            "https://[2001:db8::1]/hub"
+        );
+        assert_eq!(
+            normalize_public_url("http://[::1]:80/", "http://127.0.0.1:8787"),
+            "http://[::1]"
+        );
+        assert_eq!(
+            normalize_public_url("http://[::1%25eth0]:8787", "http://127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_public_url("http://[127.0.0.1]:8787", "http://127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+
+        assert_eq!(
+            validate_host_header("[::1]", &[]),
+            Some("[::1]".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[::1]:8787", &[]),
+            Some("[::1]:8787".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[2001:DB8::1]:443", &["[2001:db8::1]".to_string()]),
+            Some("[2001:db8::1]:443".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[::1]:8787", &["[::1]:8787".to_string()]),
+            Some("[::1]:8787".to_string())
+        );
+        assert_eq!(
+            validate_host_header("[::1]:8787", &["trusted.example.org".to_string()]),
+            None
+        );
+
+        // Reject zone IDs, malformed ports, IPv4-in-brackets, unbracketed IPv6, and header injection.
+        assert_eq!(validate_host_header("[::1%eth0]", &[]), None);
+        assert_eq!(validate_host_header("[::1%25eth0]:8787", &[]), None);
+        assert_eq!(validate_host_header("[::1]:99999", &[]), None);
+        assert_eq!(validate_host_header("[::1]:", &[]), None);
+        assert_eq!(validate_host_header("[::1]:+80", &[]), None);
+        assert_eq!(validate_host_header("[::1]evil", &[]), None);
+        assert_eq!(validate_host_header("[127.0.0.1]", &[]), None);
+        assert_eq!(validate_host_header("::1", &[]), None);
+        assert_eq!(validate_host_header("example.com:+80", &[]), None);
+        assert_eq!(
+            validate_host_header("example.com:8080", &["example.com".to_string()]),
+            Some("example.com:8080".to_string())
         );
     }
 }

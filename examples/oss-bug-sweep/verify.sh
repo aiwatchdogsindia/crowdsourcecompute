@@ -37,10 +37,10 @@ allowed_raw = os.environ.get("CSC_ALLOWED_PATHS", "src/,tests/")
 allowed_paths = [p.strip() for p in allowed_raw.split(",") if p.strip()]
 
 def is_path_allowed(rel: str) -> bool:
-    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
+    if not rel or "\x00" in rel or "\\" in rel or ":" in rel or rel.startswith("/"):
         return False
     parts = rel.split("/")
-    if any(p in ("", ".", "..", ".git") for p in parts):
+    if any(p in ("", ".", "..") or p.lower() == ".git" for p in parts):
         return False
     if not allowed_paths:
         return True
@@ -55,6 +55,16 @@ def is_path_allowed(rel: str) -> bool:
             if rel == pat or rel.startswith(pat + "/"):
                 return True
     return False
+
+def is_regular_file_mode(mode_str: str) -> bool:
+    s = mode_str.strip()
+    if not s or any(ch not in "01234567" for ch in s):
+        return False
+    try:
+        mode = int(s, 8)
+    except ValueError:
+        return False
+    return (mode & ~0o777) == 0o100000
 
 def ensure_no_symlink_components(rel: str) -> str:
     cur = work_real
@@ -136,16 +146,52 @@ if has_patch:
         sys.exit(1)
 
     touched = []
+    seen_touched = set()
+    def add_touched(path: str):
+        p = path.strip()
+        if p and p not in seen_touched:
+            seen_touched.add(p)
+            touched.append(p)
+
     for line in inspect.stdout.splitlines():
         if "\t" in line:
             cols = line.split("\t")
             if len(cols) >= 3:
-                touched.extend(parse_git_rename_paths(cols[2].strip()))
+                for p in parse_git_rename_paths(cols[2].strip()):
+                    add_touched(p)
         else:
-            # Reject any symlink mode creation or mode change (120000).
-            if re.search(r"\b120000\b", line):
-                sys.stderr.write(f"Symlink mode change rejected in patch: {line}\n")
+            stripped = line.strip()
+            if not stripped:
+                continue
+            m_cd = re.match(r"^(?:create|delete) mode ([0-7]+)\s+(.+)$", stripped)
+            if m_cd:
+                if not is_regular_file_mode(m_cd.group(1)):
+                    sys.stderr.write(f"Non-regular file mode rejected in patch: {line}\n")
+                    sys.exit(1)
+                add_touched(m_cd.group(2))
+                continue
+            m_mc = re.match(r"^mode change ([0-7]+)\s*=>\s*([0-7]+)\s+(.+)$", stripped)
+            if m_mc:
+                if not is_regular_file_mode(m_mc.group(1)) or not is_regular_file_mode(m_mc.group(2)):
+                    sys.stderr.write(f"Non-regular file mode change rejected in patch: {line}\n")
+                    sys.exit(1)
+                add_touched(m_mc.group(3))
+                continue
+            m_rc = re.match(r"^(?:rename|copy)\s+(.+?)\s+\(\d+%\)$", stripped)
+            if m_rc:
+                for p in parse_git_rename_paths(m_rc.group(1).strip()):
+                    add_touched(p)
+                continue
+            m_rw = re.match(r"^rewrite\s+(.+?)\s+\(\d+%\)$", stripped)
+            if m_rw:
+                add_touched(m_rw.group(1))
+                continue
+            # Fail closed on unrecognized summary lines or any symlink/gitlink mode token.
+            if re.search(r"\b(?:0*120[0-7]{3}|0*160[0-7]{3})\b", stripped):
+                sys.stderr.write(f"Symlink/gitlink mode rejected in patch: {line}\n")
                 sys.exit(1)
+            sys.stderr.write(f"Unrecognized git apply summary line rejected: {line}\n")
+            sys.exit(1)
 
     if not touched:
         sys.stderr.write("Patch touches no files\n")
@@ -236,16 +282,16 @@ fi
 # Structural fallback mode: strictly parse JSON (never raw grep).
 if command -v python3 >/dev/null 2>&1; then
   if python3 - "$CSC_ARTIFACT_PATH" <<'PY'
-import json, os, sys
+import json, os, re, sys
 
 allowed_raw = os.environ.get("CSC_ALLOWED_PATHS", "src/,tests/")
 allowed_paths = [p.strip() for p in allowed_raw.split(",") if p.strip()]
 
 def is_path_allowed(rel: str) -> bool:
-    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
+    if not rel or "\x00" in rel or "\\" in rel or ":" in rel or rel.startswith("/"):
         return False
     parts = rel.split("/")
-    if any(p in ("", ".", "..", ".git") for p in parts):
+    if any(p in ("", ".", "..") or p.lower() == ".git" for p in parts):
         return False
     if not allowed_paths:
         return True
@@ -261,6 +307,103 @@ def is_path_allowed(rel: str) -> bool:
                 return True
     return False
 
+def is_regular_file_mode(mode_str: str) -> bool:
+    s = mode_str.strip()
+    if not s or any(ch not in "01234567" for ch in s):
+        return False
+    try:
+        mode = int(s, 8)
+    except ValueError:
+        return False
+    return (mode & ~0o777) == 0o100000
+
+def unquote_diff_path(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        inner = s[1:-1]
+        out = []
+        i = 0
+        while i < len(inner):
+            if inner[i] == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in ('"', "\\"):
+                    out.append(nxt)
+                else:
+                    out.append("\\" + nxt)
+                i += 2
+            else:
+                out.append(inner[i])
+                i += 1
+        return "".join(out)
+    return s
+
+def parse_diff_git_tokens(rest: str):
+    toks = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        while i < n and rest[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if rest[i] == '"':
+            start = i
+            i += 1
+            while i < n:
+                if rest[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if rest[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            toks.append(unquote_diff_path(rest[start:i]))
+        else:
+            start = i
+            while i < n and not rest[i].isspace():
+                i += 1
+            toks.append(rest[start:i])
+    return toks
+
+def validate_patch_header_path(raw_path: str, require_ab: bool) -> bool:
+    cleaned = unquote_diff_path(raw_path.split("\t", 1)[0])
+    if cleaned == "/dev/null":
+        return True
+    if require_ab:
+        if cleaned.startswith("a/") or cleaned.startswith("b/"):
+            rel = cleaned[2:]
+        else:
+            return False
+    else:
+        rel = cleaned
+    return is_path_allowed(rel)
+
+def parse_hunk_counts(line: str):
+    if not line.startswith("@@ "):
+        return None
+    end = line.find(" @@", 3)
+    if end == -1:
+        return None
+    header = line[3:end]
+    old_c, new_c = 1, 1
+    saw_old = saw_new = False
+    for part in header.split():
+        if part.startswith("-"):
+            saw_old = True
+            if "," in part:
+                try:
+                    old_c = int(part.split(",", 1)[1])
+                except ValueError:
+                    return None
+        elif part.startswith("+"):
+            saw_new = True
+            if "," in part:
+                try:
+                    new_c = int(part.split(",", 1)[1])
+                except ValueError:
+                    return None
+    return (old_c, new_c) if (saw_old and saw_new) else None
+
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
         art = json.load(fh)
@@ -275,15 +418,57 @@ files = art.get("files")
 valid_patch = False
 if isinstance(patch, str) and patch.strip():
     valid_patch = True
-    for line in patch.splitlines():
-        if line.startswith("+++ ") or line.startswith("--- "):
-            raw = line[4:].split("\t", 1)[0].strip()
-            if raw == "/dev/null":
+    old_rem = new_rem = 0
+    for raw_line in patch.splitlines():
+        line = raw_line.rstrip("\r")
+        if line.startswith("diff --git "):
+            old_rem = new_rem = 0
+            for tok in parse_diff_git_tokens(line[11:]):
+                if not validate_patch_header_path(tok, True):
+                    sys.exit(1)
+            continue
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith(" "):
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
                 continue
-            if raw.startswith("a/") or raw.startswith("b/"):
-                raw = raw[2:]
-            if not is_path_allowed(raw):
+            if line.startswith("-") and not line.startswith("--- "):
+                old_rem = max(0, old_rem - 1)
+                continue
+            if line.startswith("+") and not line.startswith("+++ "):
+                new_rem = max(0, new_rem - 1)
+                continue
+            if line.startswith("\\"):
+                continue
+            if line.startswith("--- ") and old_rem > 0:
+                old_rem -= 1
+                continue
+            if line.startswith("+++ ") and new_rem > 0:
+                new_rem -= 1
+                continue
+            old_rem = new_rem = 0
+        hc = parse_hunk_counts(line)
+        if hc is not None:
+            old_rem, new_rem = hc
+            continue
+        if line.startswith("+++ ") or line.startswith("--- "):
+            if not validate_patch_header_path(line[4:], True):
                 sys.exit(1)
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            rest = line.split(" ", 2)[2]
+            if not validate_patch_header_path(rest, False):
+                sys.exit(1)
+        elif line.startswith(("new file mode ", "old mode ", "new mode ", "deleted file mode ")):
+            mode_tok = line.rsplit(" ", 1)[-1]
+            if not is_regular_file_mode(mode_tok):
+                sys.exit(1)
+        elif line.startswith("index "):
+            parts = line[6:].split()
+            if len(parts) == 2 and ".." in parts[0]:
+                a, b = parts[0].split("..", 1)
+                if a and b and re.fullmatch(r"[0-9a-fA-F]+", a) and re.fullmatch(r"[0-9a-fA-F]+", b):
+                    if not is_regular_file_mode(parts[1]):
+                        sys.exit(1)
 
 valid_files = False
 if isinstance(files, list) and len(files) > 0:
