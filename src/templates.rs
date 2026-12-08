@@ -550,6 +550,14 @@ fn format_models_used_html(row: &Value) -> String {
 }
 
 pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
+    render_dashboard_html_with_options(store, hub_url, false).await
+}
+
+pub async fn render_dashboard_html_with_options(
+    store: &Store,
+    hub_url: &str,
+    admin_enabled: bool,
+) -> String {
     let base = hub_url.trim_end_matches('/');
     let head = store.get_head().await.unwrap_or_else(|_| json!({}));
     let projects = store.get_projects_summary().await.unwrap_or_default();
@@ -669,6 +677,12 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
             .join("\n")
     };
 
+    let admin_nav = if admin_enabled {
+        r#" · <a href="/admin">/admin</a>"#
+    } else {
+        ""
+    };
+
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -687,7 +701,7 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
       <h1>{hub_name}</h1>
       <div class="muted">CrowdsourceCompute Engine (<code>{PROTOCOL_ID}</code> · <code>{backend}</code>) · Crowdsourced verified open-source compute</div>
     </div>
-    <div class="muted"><a href="/join.txt">/join.txt</a> · <a href="/enlist.txt">/enlist.txt</a> · <a href="/v1/live">/v1/live</a> · <a href="/admin">/admin</a> · <a href="/llms.txt">/llms.txt</a> · <a href="/.well-known/crowdsourcecompute.json">/.well-known</a></div>
+    <div class="muted"><a href="/join.txt">/join.txt</a> · <a href="/enlist.txt">/enlist.txt</a> · <a href="/v1/live">/v1/live</a>{admin_nav} · <a href="/llms.txt">/llms.txt</a> · <a href="/.well-known/crowdsourcecompute.json">/.well-known</a></div>
   </div>
 
   <div class="join-box">
@@ -1642,6 +1656,7 @@ const ADMIN_PAGE: &str = r#"<!doctype html>
       <input id="tok" type="password" placeholder="CSC_ADMIN_TOKEN" autocomplete="off"/>
     </div>
     <button id="savebtn">Save token</button>
+    <button id="clearbtn" class="ghost">Clear token</button>
     <span id="tokstate" class="muted"></span>
   </div>
 
@@ -1682,31 +1697,40 @@ const ADMIN_PAGE: &str = r#"<!doctype html>
   function tokState() { $('tokstate').textContent = (sessionStorage.getItem(KEY) || '') ? '✓ token saved in this tab' : 'no token set'; }
   tokState();
   $('savebtn').addEventListener('click', function () {
-    sessionStorage.setItem(KEY, tokEl.value.trim());
+    var trimmed = tokEl.value.trim();
+    if (trimmed) { sessionStorage.setItem(KEY, trimmed); } else { sessionStorage.removeItem(KEY); }
+    tokState();
+  });
+  $('clearbtn').addEventListener('click', function () {
+    sessionStorage.removeItem(KEY);
+    tokEl.value = '';
     tokState();
   });
   function show(obj) { $('out').textContent = (typeof obj === 'string') ? obj : JSON.stringify(obj, null, 2); }
-  function call(method, path, body) {
+  function call(method, path, body, reqOpts) {
+    var cfg = reqOpts || {};
     var headers = { accept: 'application/json' };
-    var t = (sessionStorage.getItem(KEY) || '').trim();
-    if (t) headers.authorization = 'Bearer ' + t;
+    if (cfg.auth) {
+      var t = (sessionStorage.getItem(KEY) || '').trim();
+      if (t) headers.authorization = 'Bearer ' + t;
+    }
     var opts = { method: method, headers: headers };
     if (body !== undefined) { headers['content-type'] = 'application/json'; opts.body = JSON.stringify(body); }
     return fetch(path, opts).then(function (res) {
       return res.text().then(function (text) {
         var data; try { data = JSON.parse(text); } catch (e) { data = text; }
-        show({ status: res.status, ok: res.ok, body: data });
+        if (!cfg.silent) show({ status: res.status, ok: res.ok, body: data });
         return { ok: res.ok, data: data };
       });
-    }).catch(function (err) { show({ error: String(err) }); });
+    }).catch(function (err) { if (!cfg.silent) show({ error: String(err) }); });
   }
   function cell(tr, value, mono) {
     var td = document.createElement('td');
     if (mono) { var c = document.createElement('code'); c.textContent = value; td.appendChild(c); } else { td.textContent = value; }
     tr.appendChild(td);
   }
-  function loadProjects() {
-    call('GET', '/v1/projects').then(function (r) {
+  function loadProjects(silent) {
+    call('GET', '/v1/projects', undefined, { auth: false, silent: Boolean(silent) }).then(function (r) {
       if (!r) return;
       var tbody = $('projrows'); tbody.textContent = '';
       var list = (r.data && r.data.projects) || [];
@@ -1726,7 +1750,7 @@ const ADMIN_PAGE: &str = r#"<!doctype html>
       });
     });
   }
-  $('refreshbtn').addEventListener('click', loadProjects);
+  $('refreshbtn').addEventListener('click', function () { loadProjects(false); });
   $('mfile').addEventListener('change', function () {
     var f = this.files && this.files[0]; if (!f) return;
     var rd = new FileReader();
@@ -1737,9 +1761,9 @@ const ADMIN_PAGE: &str = r#"<!doctype html>
     var manifest; try { manifest = JSON.parse($('manifest').value.trim()); }
     catch (e) { show({ error: 'Manifest is not valid JSON: ' + e.message }); return; }
     $('loadstate').textContent = 'loading…';
-    call('POST', '/v1/admin/projects', manifest).then(function (r) {
+    call('POST', '/v1/admin/projects', manifest, { auth: true }).then(function (r) {
       $('loadstate').textContent = (r && r.ok) ? 'loaded ✓' : 'failed';
-      if (r && r.ok) loadProjects();
+      if (r && r.ok) loadProjects(true);
     });
   });
   $('enqbtn').addEventListener('click', function () {
@@ -1748,12 +1772,12 @@ const ADMIN_PAGE: &str = r#"<!doctype html>
     var body; try { body = JSON.parse($('units').value.trim()); }
     catch (e) { show({ error: 'Units body is not valid JSON: ' + e.message }); return; }
     $('enqstate').textContent = 'enqueuing…';
-    call('POST', '/v1/admin/projects/' + encodeURIComponent(slug) + '/units', body).then(function (r) {
+    call('POST', '/v1/admin/projects/' + encodeURIComponent(slug) + '/units', body, { auth: true }).then(function (r) {
       $('enqstate').textContent = (r && r.ok) ? 'enqueued ✓' : 'failed';
-      if (r && r.ok) loadProjects();
+      if (r && r.ok) loadProjects(true);
     });
   });
-  loadProjects();
+  loadProjects(true);
 })();
 </script>
 </body>
