@@ -37,7 +37,7 @@ use crate::{PROTOCOL_ID, PROTOCOL_VERSION};
 use chrono::Duration;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -2355,12 +2355,17 @@ impl Store {
     async fn bump_unlocks_for_deps(
         tx: &mut DbTx<'_>,
         proj: &ProjectManifest,
-        deps: &[String],
+        dep_counts: &BTreeMap<String, i64>,
     ) -> Result<(), DeskError> {
-        for dep_id in deps {
+        let select_sql = if tx.is_postgres() {
+            "SELECT kind, difficulty, unlocks_count FROM units WHERE unit_id = ? AND project_slug = ? FOR UPDATE"
+        } else {
+            "SELECT kind, difficulty, unlocks_count FROM units WHERE unit_id = ? AND project_slug = ?"
+        };
+        for (dep_id, delta) in dep_counts {
             let info = tx
                 .query_opt(
-                    "SELECT kind, difficulty, unlocks_count FROM units WHERE unit_id = ? AND project_slug = ?",
+                    select_sql,
                     &[
                         DbValue::from(dep_id.as_str()),
                         DbValue::from(proj.slug.as_str()),
@@ -2371,7 +2376,7 @@ impl Store {
             if let Some(row) = info {
                 let kind = row.get_str("kind");
                 let diff = row.get_str("difficulty");
-                let new_unlocks = row.get_i64("unlocks_count") + 1;
+                let new_unlocks = row.get_i64("unlocks_count") + *delta;
                 let new_prio = compute_priority_for(proj, &kind, &diff, new_unlocks);
                 tx.execute(
                     "UPDATE units SET unlocks_count = ?, priority_score = ? WHERE unit_id = ? AND project_slug = ?",
@@ -2637,6 +2642,11 @@ impl Store {
         manifest: &ProjectManifest,
     ) -> Result<(String, usize), DeskError> {
         let mut tx = self.db.tx().await.map_err(map_db_err)?;
+        // Canonical top-of-tx `ADV(dag_unlock, project_slug)` prevents PostgreSQL `READ COMMITTED`
+        // write-skew in `unlock_ready_units` without inverting `units` row locks (`W3-CSC-H02`).
+        tx.pg_advisory_xact_lock("dag_unlock", &manifest.slug)
+            .await
+            .map_err(map_db_err)?;
         let now_s = iso_utc(utc_now());
         let m_json = serde_json::to_string(manifest).unwrap_or_default();
 
@@ -2766,6 +2776,11 @@ impl Store {
         }
 
         let mut tx = self.db.tx().await.map_err(map_db_err)?;
+        // Canonical top-of-tx `ADV(dag_unlock, project_slug)` prevents PostgreSQL `READ COMMITTED`
+        // write-skew between concurrent settlements and newly enqueued pending units (`W3-CSC-H02`).
+        tx.pg_advisory_xact_lock("dag_unlock", project_slug)
+            .await
+            .map_err(map_db_err)?;
         let proj = Self::get_manifest_tx(&mut tx, project_slug).await?;
 
         for u in units {
@@ -2875,9 +2890,15 @@ impl Store {
             inserted_units.push(u);
         }
 
+        let mut dep_counts: BTreeMap<String, i64> = BTreeMap::new();
         for u in &inserted_units {
-            Self::bump_unlocks_for_deps(tx, proj, &u.depends_on).await?;
-            if emit_events {
+            for dep in &u.depends_on {
+                *dep_counts.entry(dep.clone()).or_insert(0) += 1;
+            }
+        }
+        Self::bump_unlocks_for_deps(tx, proj, &dep_counts).await?;
+        if emit_events {
+            for u in &inserted_units {
                 self.emit_event(
                     tx,
                     "unit_spawned",
@@ -4819,14 +4840,13 @@ impl Store {
 
                 if matches!(u.kind.as_str(), "verify" | "adjudicate") {
                     if let Some(ref target_sub) = u.target_submission_id {
-                        tx.pg_advisory_xact_lock("target_sub", target_sub)
-                            .await
-                            .map_err(map_db_err)?;
-                        let participants =
+                        // 1. Unlocked diversity pre-check FIRST: skip already-ineligible targets
+                        // without acquiring any transaction-scoped advisory lock (`W3-CSC-H03` 3a).
+                        let participants_pre =
                             Self::get_submission_participants(&mut tx, target_sub, None, true)
                                 .await?;
                         if let Err((block_kind, _)) = classify_pairwise_independence(
-                            &participants,
+                            &participants_pre,
                             &candidate_part,
                             &proj.verification.distinct_fields,
                         ) {
@@ -4847,6 +4867,45 @@ impl Store {
                                 }
                             }
                             continue;
+                        }
+
+                        // 2. Non-blocking `pg_try_advisory_xact_lock("target_sub", target_sub)`:
+                        // skip contended targets instead of blocking/hoarding locks across `'scan`,
+                        // eliminating `ADV(S1) <-> ADV(S2)` PostgreSQL 40P01 deadlocks (`W3-CSC-H03` 3a).
+                        if tx.is_postgres() {
+                            if !tx
+                                .pg_try_advisory_xact_lock("target_sub", target_sub)
+                                .await
+                                .map_err(map_db_err)?
+                            {
+                                continue;
+                            }
+                            let participants_locked =
+                                Self::get_submission_participants(&mut tx, target_sub, None, true)
+                                    .await?;
+                            if let Err((block_kind, _)) = classify_pairwise_independence(
+                                &participants_locked,
+                                &candidate_part,
+                                &proj.verification.distinct_fields,
+                            ) {
+                                match block_kind {
+                                    IndependenceBlockKind::MissingCandidateAttribution => {
+                                        diag_missing_attribution += 1;
+                                    }
+                                    IndependenceBlockKind::LegacyPriorAttribution => {
+                                        diag_diversity_blocked += 1;
+                                        diag_legacy_attribution_blocked += 1;
+                                    }
+                                    _ => {
+                                        diag_diversity_blocked += 1;
+                                        diag_independent_peer_blocked += 1;
+                                        for f in &proj.verification.distinct_fields {
+                                            diag_diversity_fields.insert(f.clone());
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
@@ -5757,6 +5816,37 @@ impl Store {
         }
 
         let proj = Self::get_manifest_tx(&mut tx, &lease.project_slug).await?;
+        // Exhausted search releases settle the unit, withdraw superseded reductions, and unlock
+        // DAG dependents; enforce the global canonical PostgreSQL lock hierarchy
+        // `ADV(dag_unlock) -> ADV(reduction_parent) -> units(parent) -> units(sub) -> leases`
+        // BEFORE locking `units` (`W3-CSC-H02` / `W3-CSC-H03`).
+        if req.reason == "exhausted" {
+            let ancestor_chain =
+                Self::resolve_reduction_ancestor_chain(&mut tx, &lease.unit_id).await?;
+            let root_parent_id = ancestor_chain
+                .first()
+                .cloned()
+                .unwrap_or_else(|| lease.unit_id.clone());
+            tx.pg_advisory_xact_lock("dag_unlock", &lease.project_slug)
+                .await
+                .map_err(map_db_err)?;
+            tx.pg_advisory_xact_lock("reduction_parent", &root_parent_id)
+                .await
+                .map_err(map_db_err)?;
+            if tx.is_postgres() {
+                for ancestor_uid in &ancestor_chain {
+                    if ancestor_uid != &lease.unit_id {
+                        let _ = tx
+                            .query_opt(
+                                "SELECT 1 FROM units WHERE unit_id = ? FOR UPDATE",
+                                &[DbValue::from(ancestor_uid.as_str())],
+                            )
+                            .await
+                            .map_err(map_db_err)?;
+                    }
+                }
+            }
+        }
         // Lock `units` BEFORE updating `leases` (canonical `units -> leases` order, `VB2-CSC-H04`).
         let unit_select_sql = if tx.is_postgres() {
             "SELECT * FROM units WHERE unit_id = ? FOR UPDATE"
@@ -6822,15 +6912,104 @@ impl Store {
         self.expire_stale_leases_if_needed().await?;
 
         let mut tx = self.db.tx().await.map_err(map_db_err)?;
-        // Enforce canonical `ADV(target_sub) -> ROW(units) -> ROW(leases)` lock hierarchy on
-        // PostgreSQL BEFORE locking `units` with `FOR UPDATE` (`VB2-CSC-H04`).
+        // Enforce the global canonical PostgreSQL lock hierarchy BEFORE locking any `units` row
+        // (`W3-CSC-H02` / `W3-CSC-H03`):
+        //   ADV(dag_unlock, project_slug)         [when tx may settle & unlock DAG dependents]
+        //   -> ADV(reduction_parent, root_parent) [always, resolved unlocked from immutable tree]
+        //   -> ADV(target_sub, target_sub_id)     [for verify/adjudicate submissions]
+        //   -> units(parent) -> units(sub) -> units(verify) -> leases -> agents
+        let is_review_unit = matches!(prep.unit_kind.as_str(), "verify" | "adjudicate");
+        let is_confirm_vote = is_review_unit
+            && canonical_peer_verdict(
+                prep.body
+                    .artifact
+                    .get("verdict")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            ) == Some("confirm");
+        let may_unlock_dag = if prep.body.outcome == "reduction" {
+            false
+        } else if is_review_unit {
+            is_confirm_vote
+        } else if let Some(ref det) = det_result {
+            det.verdict == "accepted"
+        } else if matches!(
+            prep.effective_ver_mode.as_str(),
+            "peer_quorum" | "grounded_extraction"
+        ) {
+            prep.proj.verification.quorum_size == 0
+        } else {
+            prep.effective_ver_mode == "auto_accept"
+        };
+
+        let target_sub_id_opt = if is_review_unit {
+            if prep.target_submission_id.is_some() {
+                prep.target_submission_id.clone()
+            } else {
+                tx.query_opt(
+                    "SELECT target_submission_id FROM units WHERE unit_id = ?",
+                    &[DbValue::from(prep.unit_id.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?
+                .and_then(|r| r.get_opt_str("target_submission_id"))
+            }
+        } else {
+            None
+        };
+        let target_unit_id_opt = if let Some(ref tsub_id) = target_sub_id_opt {
+            tx.query_opt(
+                "SELECT unit_id FROM submissions WHERE submission_id = ?",
+                &[DbValue::from(tsub_id.as_str())],
+            )
+            .await
+            .map_err(map_db_err)?
+            .map(|r| r.get_str("unit_id"))
+            .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let chain_leaf = target_unit_id_opt.as_deref().unwrap_or(&prep.unit_id);
+        let ancestor_chain = Self::resolve_reduction_ancestor_chain(&mut tx, chain_leaf).await?;
+        let root_parent_id = ancestor_chain
+            .first()
+            .cloned()
+            .unwrap_or_else(|| chain_leaf.to_string());
+
+        if may_unlock_dag {
+            tx.pg_advisory_xact_lock("dag_unlock", &prep.proj.slug)
+                .await
+                .map_err(map_db_err)?;
+        }
+        tx.pg_advisory_xact_lock("reduction_parent", &root_parent_id)
+            .await
+            .map_err(map_db_err)?;
+
         let mut locked_target_sub: Option<String> = None;
-        if matches!(prep.unit_kind.as_str(), "verify" | "adjudicate") {
-            if let Some(ref target_sub_id) = prep.target_submission_id {
+        if is_review_unit {
+            if let Some(ref target_sub_id) = target_sub_id_opt {
                 tx.pg_advisory_xact_lock("target_sub", target_sub_id)
                     .await
                     .map_err(map_db_err)?;
                 locked_target_sub = Some(target_sub_id.clone());
+            }
+        }
+
+        // Pre-lock reduction parent / target unit rows strictly top-down BEFORE locking `prep.unit_id`
+        // (`units(parent) -> units(sub) -> units(verify)`), preventing AB-BA deadlocks with direct
+        // parent settlement (`withdraw_superseded_reductions`) and `check_reduction_closure`.
+        if tx.is_postgres() {
+            for ancestor_uid in &ancestor_chain {
+                if ancestor_uid != &prep.unit_id {
+                    let _ = tx
+                        .query_opt(
+                            "SELECT 1 FROM units WHERE unit_id = ? FOR UPDATE",
+                            &[DbValue::from(ancestor_uid.as_str())],
+                        )
+                        .await
+                        .map_err(map_db_err)?;
+                }
             }
         }
 
@@ -7345,6 +7524,48 @@ impl Store {
         }))
     }
 
+    /// Resolve the immutable reduction ancestry chain `[root_parent_id, ..., leaf_unit_id]`
+    /// unlocked so callers can acquire `ADV(reduction_parent, root_parent_id)` and lock `units`
+    /// strictly top-down (`parent -> sub -> verify`) without AB-BA deadlocks (`W3-CSC-H02`/`H03`).
+    async fn resolve_reduction_ancestor_chain(
+        tx: &mut DbTx<'_>,
+        leaf_unit_id: &str,
+    ) -> Result<Vec<String>, DeskError> {
+        let mut rev_chain: Vec<String> = Vec::with_capacity(2);
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut cur = leaf_unit_id.to_string();
+        while visited.insert(cur.clone()) {
+            rev_chain.push(cur.clone());
+            let parent_red_id = tx
+                .query_opt(
+                    "SELECT parent_reduction_id FROM units WHERE unit_id = ?",
+                    &[DbValue::from(cur.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?
+                .and_then(|r| r.get_opt_str("parent_reduction_id"))
+                .filter(|s| !s.is_empty());
+            let Some(red_id) = parent_red_id else {
+                break;
+            };
+            let parent_uid = tx
+                .query_opt(
+                    "SELECT parent_unit_id FROM reductions WHERE reduction_id = ?",
+                    &[DbValue::from(red_id.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?
+                .map(|r| r.get_str("parent_unit_id"))
+                .filter(|s| !s.is_empty());
+            let Some(puid) = parent_uid else {
+                break;
+            };
+            cur = puid;
+        }
+        rev_chain.reverse();
+        Ok(rev_chain)
+    }
+
     async fn withdraw_open_review_units_for_submission(
         tx: &mut DbTx<'_>,
         target_sub_id: &str,
@@ -7384,7 +7605,7 @@ impl Store {
             }
             let active_reds = tx
                 .query_all(
-                    "SELECT reduction_id, submission_id, sub_unit_ids_json FROM reductions WHERE parent_unit_id = ? AND status = 'active'",
+                    "SELECT reduction_id, submission_id, sub_unit_ids_json FROM reductions WHERE parent_unit_id = ? AND status = 'active' ORDER BY reduction_id ASC",
                     &[DbValue::from(cur_parent.as_str())],
                 )
                 .await
@@ -7429,7 +7650,7 @@ impl Store {
                     Self::withdraw_other_leases(tx, &sid, None).await?;
                     let in_review_subs = tx
                         .query_all(
-                            "SELECT submission_id FROM submissions WHERE unit_id = ? AND verdict = 'in_review'",
+                            "SELECT submission_id FROM submissions WHERE unit_id = ? AND verdict = 'in_review' ORDER BY submission_id ASC",
                             &[DbValue::from(sid.as_str())],
                         )
                         .await
@@ -7742,6 +7963,8 @@ impl Store {
                 "Nested reductions are not permitted on a reduction sub-unit.",
             ));
         }
+        // Reentrant safety guard (`commit_submission` already acquires `ADV(reduction_parent,
+        // root_parent_id)` at tx entry before any `units` row locks; `W3-CSC-H02`/`H03`).
         tx.pg_advisory_xact_lock("reduction_parent", &parent.unit_id)
             .await
             .map_err(map_db_err)?;

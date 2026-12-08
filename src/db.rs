@@ -3203,6 +3203,18 @@ impl<'a> DbTx<'a> {
         Ok(())
     }
 
+    fn pg_advisory_lock_id(scope: &str, key: &str) -> i64 {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(scope.as_bytes());
+        h.update(b":");
+        h.update(key.as_bytes());
+        let digest = h.finalize();
+        i64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ])
+    }
+
     /// Acquire a transaction-scoped advisory lock on PostgreSQL (no-op on SQLite, where
     /// `BEGIN IMMEDIATE` already serializes writers).
     pub async fn pg_advisory_xact_lock(&mut self, scope: &str, key: &str) -> Result<(), DbError> {
@@ -3210,19 +3222,35 @@ impl<'a> DbTx<'a> {
             let _ = (scope, key);
             return Ok(());
         }
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(scope.as_bytes());
-        h.update(b":");
-        h.update(key.as_bytes());
-        let digest = h.finalize();
-        let lock_id = i64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ]);
+        let lock_id = Self::pg_advisory_lock_id(scope, key);
         let _ = self
             .query_opt("SELECT pg_advisory_xact_lock(?)", &[DbValue::Int(lock_id)])
             .await?;
         Ok(())
+    }
+
+    /// Attempt to acquire a transaction-scoped advisory lock on PostgreSQL without blocking.
+    /// Returns `Ok(true)` if acquired (and always `Ok(true)` on SQLite, where `BEGIN IMMEDIATE`
+    /// already serializes writers), or `Ok(false)` if another transaction currently holds it.
+    pub async fn pg_try_advisory_xact_lock(
+        &mut self,
+        scope: &str,
+        key: &str,
+    ) -> Result<bool, DbError> {
+        if !self.is_postgres {
+            let _ = (scope, key);
+            return Ok(true);
+        }
+        let lock_id = Self::pg_advisory_lock_id(scope, key);
+        let locked = self
+            .query_opt(
+                "SELECT pg_try_advisory_xact_lock(?) AS locked",
+                &[DbValue::Int(lock_id)],
+            )
+            .await?
+            .map(|r| r.get_bool("locked"))
+            .unwrap_or(false);
+        Ok(locked)
     }
 
     pub async fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64, DbError> {

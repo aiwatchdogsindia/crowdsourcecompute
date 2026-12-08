@@ -1697,10 +1697,20 @@ fn validate_patch_path(
         return;
     }
     let rel = if strip_ab_prefix {
-        cleaned
+        if let Some(stripped) = cleaned
             .strip_prefix("a/")
             .or_else(|| cleaned.strip_prefix("b/"))
-            .unwrap_or(&cleaned)
+        {
+            stripped
+        } else {
+            let msg = format!(
+                "illegal artifact.patch path '{cleaned}' (unified diff headers must use explicit 'a/' or 'b/' prefix)"
+            );
+            if seen_violations.insert(msg.clone()) {
+                violations.push(msg);
+            }
+            return;
+        }
     } else {
         cleaned.as_str()
     };
@@ -1709,9 +1719,9 @@ fn validate_patch_path(
         || rel.contains('\\')
         || rel.contains('\0')
         || rel.contains(':')
-        || rel
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == ".." || seg == "." || seg == ".git");
+        || rel.split('/').any(|seg| {
+            seg.is_empty() || seg == ".." || seg == "." || seg.eq_ignore_ascii_case(".git")
+        });
     if has_illegal_syntax {
         let msg = format!(
             "illegal artifact.patch path '{rel}' (no absolute, backslash, NUL, '.git', or '..' paths)"
@@ -1721,11 +1731,31 @@ fn validate_patch_path(
         }
         return;
     }
-    if !allowed_paths
-        .iter()
-        .any(|p| path_matches_allowed_pattern(rel, p))
+    if !allowed_paths.is_empty()
+        && !allowed_paths
+            .iter()
+            .any(|p| path_matches_allowed_pattern(rel, p))
     {
         let msg = format!("artifact.patch path '{rel}' is outside allowed_paths {allowed_paths:?}");
+        if seen_violations.insert(msg.clone()) {
+            violations.push(msg);
+        }
+    }
+}
+
+fn validate_patch_mode(
+    mode_rest: &str,
+    seen_violations: &mut HashSet<String>,
+    violations: &mut Vec<String>,
+) {
+    let trimmed = mode_rest.trim();
+    let is_regular_file = !trimmed.is_empty()
+        && trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        && u32::from_str_radix(trimmed, 8).is_ok_and(|mode| (mode & !0o777) == 0o100000);
+    if !is_regular_file {
+        let msg = format!(
+            "artifact.patch non-regular file mode '{trimmed}' is forbidden (only regular file modes 100xxx are permitted)"
+        );
         if seen_violations.insert(msg.clone()) {
             violations.push(msg);
         }
@@ -1800,10 +1830,19 @@ fn check_patch_allowed_paths(patch: &str, allowed_paths: &[String], violations: 
             .or_else(|| line.strip_prefix("new mode "))
             .or_else(|| line.strip_prefix("deleted file mode "))
         {
-            if mode_rest.trim() == "120000" {
-                let msg = "artifact.patch symlink mode change (120000) is forbidden".to_string();
-                if seen_violations.insert(msg.clone()) {
-                    violations.push(msg);
+            validate_patch_mode(mode_rest, &mut seen_violations, violations);
+        } else if let Some(index_rest) = line.strip_prefix("index ") {
+            let mut parts = index_rest.split_whitespace();
+            if let (Some(range), Some(mode_tok), None) = (parts.next(), parts.next(), parts.next())
+            {
+                if let Some((a, b)) = range.split_once("..") {
+                    if !a.is_empty()
+                        && !b.is_empty()
+                        && a.bytes().all(|c| c.is_ascii_hexdigit())
+                        && b.bytes().all(|c| c.is_ascii_hexdigit())
+                    {
+                        validate_patch_mode(mode_tok, &mut seen_violations, violations);
+                    }
                 }
             }
         }
@@ -1929,12 +1968,12 @@ pub fn check_submission_policies_with_context(
         }
     }
 
-    // Static `allowed_paths` & symlink-mode enforcement on unified diffs in `artifact.patch`
-    // (`VB2-CSC-M02`) so out-of-scope or traversal diffs are blocked before verifier execution.
-    if !allowed_paths.is_empty() {
-        if let Some(patch_text) = submission.artifact.get("patch").and_then(|v| v.as_str()) {
-            check_patch_allowed_paths(patch_text, &allowed_paths, &mut violations);
-        }
+    // Static path-safety, `allowed_paths`, and regular-file mode enforcement on unified diffs
+    // in `artifact.patch` (`VB2-CSC-M02` / `W3-CSC-H01`): always runs even when `allowed_paths`
+    // is empty so traversal, `.git`, custom `-p1` prefix, symlink, and gitlink diffs are blocked
+    // before verifier execution.
+    if let Some(patch_text) = submission.artifact.get("patch").and_then(|v| v.as_str()) {
+        check_patch_allowed_paths(patch_text, &allowed_paths, &mut violations);
     }
 
     let mut all_strings = Vec::new();
