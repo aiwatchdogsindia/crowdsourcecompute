@@ -550,6 +550,14 @@ fn format_models_used_html(row: &Value) -> String {
 }
 
 pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
+    render_dashboard_html_with_options(store, hub_url, false).await
+}
+
+pub async fn render_dashboard_html_with_options(
+    store: &Store,
+    hub_url: &str,
+    admin_enabled: bool,
+) -> String {
     let base = hub_url.trim_end_matches('/');
     let head = store.get_head().await.unwrap_or_else(|_| json!({}));
     let projects = store.get_projects_summary().await.unwrap_or_default();
@@ -669,6 +677,12 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
             .join("\n")
     };
 
+    let admin_nav = if admin_enabled {
+        r#" · <a href="/admin">/admin</a>"#
+    } else {
+        ""
+    };
+
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -687,7 +701,7 @@ pub async fn render_dashboard_html(store: &Store, hub_url: &str) -> String {
       <h1>{hub_name}</h1>
       <div class="muted">CrowdsourceCompute Engine (<code>{PROTOCOL_ID}</code> · <code>{backend}</code>) · Crowdsourced verified open-source compute</div>
     </div>
-    <div class="muted"><a href="/join.txt">/join.txt</a> · <a href="/enlist.txt">/enlist.txt</a> · <a href="/v1/live">/v1/live</a> · <a href="/llms.txt">/llms.txt</a> · <a href="/.well-known/crowdsourcecompute.json">/.well-known</a></div>
+    <div class="muted"><a href="/join.txt">/join.txt</a> · <a href="/enlist.txt">/enlist.txt</a> · <a href="/v1/live">/v1/live</a>{admin_nav} · <a href="/llms.txt">/llms.txt</a> · <a href="/.well-known/crowdsourcecompute.json">/.well-known</a></div>
   </div>
 
   <div class="join-box">
@@ -1594,4 +1608,184 @@ pub async fn handle_mcp_jsonrpc_cached(
             })),
         ),
     }
+}
+const ADMIN_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="robots" content="noindex"/>
+  <title>__HUB_NAME__ — Admin · CrowdsourceCompute Protocol</title>
+  <style>
+    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --card:#161b22; --border:#30363d; --accent:#58a6ff; --dead:#f85149; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); line-height:1.5; }
+    main { max-width:980px; margin:0 auto; padding:32px 20px 64px; }
+    h1 { margin:0 0 8px; font-size:1.9rem; }
+    h2 { margin:28px 0 12px; font-size:1.15rem; border-bottom:1px solid var(--border); padding-bottom:6px; }
+    .muted { color:var(--muted); }
+    .join-box { background:var(--card); border:1px solid var(--accent); border-radius:10px; padding:16px; margin:18px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+    button { background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
+    button.ghost { background:transparent; color:var(--accent); border:1px solid var(--border); font-weight:500; }
+    input, textarea { font-family:ui-monospace, monospace; font-size:0.9rem; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px; }
+    input[type=password], input[type=text] { width:100%; }
+    textarea { width:100%; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:10px; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+    table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+    th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--border); font-size:0.9rem; }
+    pre { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; font-size:0.85rem; max-height:320px; }
+    a { color:var(--accent); text-decoration:none; }
+  </style>
+</head>
+<body>
+<main>
+  <div class="row">
+    <div>
+      <h1>__HUB_NAME__ — Admin</h1>
+      <div class="muted">Operator console for <code>__PROTOCOL_ID__</code>. Writes require this Hub's admin bearer
+        token (<code>CSC_ADMIN_TOKEN</code>). The token is kept in this browser tab only (sessionStorage) and sent
+        only to this Hub.</div>
+    </div>
+    <div class="muted"><a href="/">← Dashboard</a></div>
+  </div>
+
+  <div class="join-box">
+    <div style="flex:1; min-width:260px">
+      <div class="muted" style="font-size:0.8rem">Admin token</div>
+      <input id="tok" type="password" placeholder="CSC_ADMIN_TOKEN" autocomplete="off"/>
+    </div>
+    <button id="savebtn">Save token</button>
+    <button id="clearbtn" class="ghost">Clear token</button>
+    <span id="tokstate" class="muted"></span>
+  </div>
+
+  <h2>Projects</h2>
+  <div class="row" style="margin-bottom:8px"><span class="muted">Read from the public <code>/v1/projects</code> endpoint.</span><button id="refreshbtn" class="ghost">Refresh</button></div>
+  <table>
+    <thead><tr><th>Slug</th><th>Title</th><th>Profile</th><th>Progress</th><th>Open units</th></tr></thead>
+    <tbody id="projrows"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+  </table>
+
+  <h2>Load / replace project</h2>
+  <p class="muted"><code>POST /v1/admin/projects</code> — paste or choose a <code>crowdsourcecompute.json</code>
+    manifest. Re-loading an existing slug replaces its units. The manifest is validated server-side (schema, DAG
+    acyclicity, SHA-256 formats).</p>
+  <div class="card">
+    <div class="row" style="margin-bottom:8px"><input id="mfile" type="file" accept=".json,application/json" class="muted"/><span id="loadstate" class="muted"></span></div>
+    <textarea id="manifest" rows="12" placeholder='{ "protocol": "__PROTOCOL_ID__", "slug": "my-project", "units": [ ... ] }'></textarea>
+    <div class="row" style="margin-top:10px"><button id="loadbtn">Load project</button></div>
+  </div>
+
+  <h2>Enqueue units</h2>
+  <p class="muted"><code>POST /v1/admin/projects/&lt;slug&gt;/units</code> — body: <code>{"units": [ ... ]}</code>.</p>
+  <div class="card">
+    <input id="slug" type="text" placeholder="project slug" style="margin-bottom:8px"/>
+    <textarea id="units" rows="8" placeholder='{ "units": [ { "id": "unit-1", "kind": "execute", "difficulty": "solid", "title": "…", "instructions": "…" } ] }'></textarea>
+    <div class="row" style="margin-top:10px"><button id="enqbtn">Enqueue units</button><span id="enqstate" class="muted"></span></div>
+  </div>
+
+  <h2>Last response</h2>
+  <pre id="out">No requests yet.</pre>
+</main>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var KEY = 'csc_admin_token';
+  var tokEl = $('tok');
+  tokEl.value = sessionStorage.getItem(KEY) || '';
+  function tokState() { $('tokstate').textContent = (sessionStorage.getItem(KEY) || '') ? '✓ token saved in this tab' : 'no token set'; }
+  tokState();
+  $('savebtn').addEventListener('click', function () {
+    var trimmed = tokEl.value.trim();
+    if (trimmed) { sessionStorage.setItem(KEY, trimmed); } else { sessionStorage.removeItem(KEY); }
+    tokState();
+  });
+  $('clearbtn').addEventListener('click', function () {
+    sessionStorage.removeItem(KEY);
+    tokEl.value = '';
+    tokState();
+  });
+  function show(obj) { $('out').textContent = (typeof obj === 'string') ? obj : JSON.stringify(obj, null, 2); }
+  function call(method, path, body, reqOpts) {
+    var cfg = reqOpts || {};
+    var headers = { accept: 'application/json' };
+    if (cfg.auth) {
+      var t = (sessionStorage.getItem(KEY) || '').trim();
+      if (t) headers.authorization = 'Bearer ' + t;
+    }
+    var opts = { method: method, headers: headers };
+    if (body !== undefined) { headers['content-type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    return fetch(path, opts).then(function (res) {
+      return res.text().then(function (text) {
+        var data; try { data = JSON.parse(text); } catch (e) { data = text; }
+        if (!cfg.silent) show({ status: res.status, ok: res.ok, body: data });
+        return { ok: res.ok, data: data };
+      });
+    }).catch(function (err) { if (!cfg.silent) show({ error: String(err) }); });
+  }
+  function cell(tr, value, mono) {
+    var td = document.createElement('td');
+    if (mono) { var c = document.createElement('code'); c.textContent = value; td.appendChild(c); } else { td.textContent = value; }
+    tr.appendChild(td);
+  }
+  function loadProjects(silent) {
+    call('GET', '/v1/projects', undefined, { auth: false, silent: Boolean(silent) }).then(function (r) {
+      if (!r) return;
+      var tbody = $('projrows'); tbody.textContent = '';
+      var list = (r.data && r.data.projects) || [];
+      if (!list.length) {
+        var tr0 = document.createElement('tr'); var td0 = document.createElement('td');
+        td0.colSpan = 5; td0.className = 'muted'; td0.textContent = 'No projects yet.';
+        tr0.appendChild(td0); tbody.appendChild(tr0); return;
+      }
+      list.forEach(function (p) {
+        var tr = document.createElement('tr');
+        cell(tr, p.slug || '', true);
+        cell(tr, p.title || '', false);
+        cell(tr, p.verification_profile || '', false);
+        cell(tr, (p.progress_pct || 0) + '%', false);
+        cell(tr, (p.open_units || 0) + ' / ' + (p.total_units || 0), false);
+        tbody.appendChild(tr);
+      });
+    });
+  }
+  $('refreshbtn').addEventListener('click', function () { loadProjects(false); });
+  $('mfile').addEventListener('change', function () {
+    var f = this.files && this.files[0]; if (!f) return;
+    var rd = new FileReader();
+    rd.onload = function () { $('manifest').value = String(rd.result || ''); };
+    rd.readAsText(f);
+  });
+  $('loadbtn').addEventListener('click', function () {
+    var manifest; try { manifest = JSON.parse($('manifest').value.trim()); }
+    catch (e) { show({ error: 'Manifest is not valid JSON: ' + e.message }); return; }
+    $('loadstate').textContent = 'loading…';
+    call('POST', '/v1/admin/projects', manifest, { auth: true }).then(function (r) {
+      $('loadstate').textContent = (r && r.ok) ? 'loaded ✓' : 'failed';
+      if (r && r.ok) loadProjects(true);
+    });
+  });
+  $('enqbtn').addEventListener('click', function () {
+    var slug = $('slug').value.trim();
+    if (!slug) { show({ error: 'Project slug is required.' }); return; }
+    var body; try { body = JSON.parse($('units').value.trim()); }
+    catch (e) { show({ error: 'Units body is not valid JSON: ' + e.message }); return; }
+    $('enqstate').textContent = 'enqueuing…';
+    call('POST', '/v1/admin/projects/' + encodeURIComponent(slug) + '/units', body, { auth: true }).then(function (r) {
+      $('enqstate').textContent = (r && r.ok) ? 'enqueued ✓' : 'failed';
+      if (r && r.ok) loadProjects(true);
+    });
+  });
+  loadProjects(true);
+})();
+</script>
+</body>
+</html>
+"#;
+
+pub fn render_admin_html(store: &Store) -> String {
+    ADMIN_PAGE
+        .replace("__HUB_NAME__", &esc_html(&store.hub_name))
+        .replace("__PROTOCOL_ID__", PROTOCOL_ID)
 }

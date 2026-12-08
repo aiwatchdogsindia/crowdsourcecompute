@@ -25,11 +25,12 @@ use crate::net::{
 };
 use crate::store::{DeskError, Store};
 use crate::templates::{
-    estimate_markdown_tokens, handle_mcp_jsonrpc_cached, render_api_catalog, render_atom_feed,
-    render_contributor_html, render_dashboard_html, render_enlist_txt, render_graveyard_markdown,
-    render_home_markdown, render_join_txt, render_leaderboard_markdown, render_llms_txt,
-    render_mcp_discovery, render_project_detail_html, render_project_detail_markdown,
-    render_projects_markdown, render_robots_txt, render_sitemap_xml, render_well_known,
+    estimate_markdown_tokens, handle_mcp_jsonrpc_cached, render_admin_html, render_api_catalog,
+    render_atom_feed, render_contributor_html, render_dashboard_html_with_options,
+    render_enlist_txt, render_graveyard_markdown, render_home_markdown, render_join_txt,
+    render_leaderboard_markdown, render_llms_txt, render_mcp_discovery, render_project_detail_html,
+    render_project_detail_markdown, render_projects_markdown, render_robots_txt,
+    render_sitemap_xml, render_well_known,
 };
 use crate::{
     AGENT_INSTANCE_ID_HEADER, DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID,
@@ -544,7 +545,7 @@ async fn protocol_middleware(
     if req_path.starts_with("/v1/desk/")
         || req_path.starts_with("/v1/agents/")
         || req_path.starts_with("/v1/admin/")
-        || matches!(req_path.as_str(), "/join.txt" | "/enlist.txt")
+        || matches!(req_path.as_str(), "/join.txt" | "/enlist.txt" | "/admin")
     {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -645,6 +646,7 @@ pub fn build_router_with_extensions(state: HubState, extensions: Option<Router>)
         .route("/join.txt", get(h_join_txt))
         .route("/enlist.txt", get(h_enlist_txt))
         .route("/llms.txt", get(h_llms_txt))
+        .route("/admin", get(h_admin_page))
         .route("/feed.atom", get(h_atom_feed))
         .route("/", get(h_home))
         .route("/index.html", get(h_home))
@@ -925,14 +927,29 @@ async fn h_home(
             );
         }
     }
+    let admin_enabled = state
+        .config
+        .admin_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
     with_vary_accept(
         (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            render_dashboard_html(&state.store, &url).await,
+            render_dashboard_html_with_options(&state.store, &url, admin_enabled).await,
         )
             .into_response(),
     )
+}
+
+async fn h_admin_page(State(state): State<HubState>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        render_admin_html(&state.store),
+    )
+        .into_response()
 }
 
 async fn h_home_md(
