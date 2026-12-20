@@ -226,6 +226,35 @@ docker compose --profile tls up --build -d
 
 Deploy directly to Vercel's Container Runtime (Fluid Compute) backed by **Neon PostgreSQL** using [`Dockerfile.vercel`](Dockerfile.vercel) (non-root user with `cap_net_bind_service=+ep` binding `PORT=80`) and [`vercel.json`](vercel.json) (`"framework": "container"`). Configure `DATABASE_URL`, `CSC_ENV=production`, `CSC_REQUIRE_POSTGRES=1`, `CSC_TOKEN_PEPPER`, and `CSC_IP_HASH_SECRET` in Vercel environment variables (see [`.env.example`](.env.example)).
 
+### Fly.io HTTP Proxy and per-client stream limits
+
+When Fly Proxy connects directly to the Hub, set these variables in the
+`[env]` section of `fly.toml` and redeploy. Use the socket peer IPs or CIDRs
+for your deployment. The range below is an example. [Fly Proxy addresses can
+change](https://community.fly.io/t/security-guidance-verifying-fly-proxy-socket-peers-and-forwarded-headers/28891).
+
+```toml
+[env]
+  CSC_TRUST_PROXY = "1"
+  CSC_TRUSTED_PROXY_IPS = "172.16.0.0/16" # Confirm the proxy range before use
+  CSC_TRUST_FLY_PROXY = "1"
+```
+
+Only enable this mode when the allowed peers are exclusively Fly HTTP proxies.
+Restrict direct access to the Hub. Leave it off for the bundled Caddy setup,
+raw TCP services, or another proxy in front of Fly.
+
+Fly places the app's public IP last in [`X-Forwarded-For`](https://docs.fly.io/networking/request-headers).
+Using that address for every visitor can exhaust the default two anonymous
+streams (`CSC_SSE_MAX_PER_CLIENT`) across the whole deployment. In Fly mode
+the Hub uses a single valid `Fly-Client-IP` for SSE, rate limiting, and
+registration IP hashing. An untrusted peer or a missing, repeated, or invalid
+header falls back to the socket IP. IPv6 clients still share a limit per /64.
+
+To check the configuration, keep two anonymous `/v1/events/stream` responses
+open from one client. With default limits, a third request from that IP should
+return 429 while a request from another public IP or IPv6 /64 should return 200.
+
 ---
 
 ## Security & Production Hardening

@@ -221,6 +221,30 @@ pub fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
     None
 }
 
+/// Fly Proxy appends the app's public IP to X-Forwarded-For. Use only the
+/// single Fly-Client-IP it sets, and only from explicitly allowed socket peers.
+/// Generic private-network and Cloudflare trust do not imply Fly header trust.
+pub(crate) fn extract_fly_client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    proxy_cfg: &TrustedProxyConfig,
+) -> Option<String> {
+    let peer_ip = normalize_ip_addr(peer?.ip());
+    if proxy_cfg.trust_proxy && proxy_cfg.explicit_nets.iter().any(|n| n.contains(&peer_ip)) {
+        let mut values = headers.get_all("fly-client-ip").iter();
+        if let (Some(value), None) = (values.next(), values.next()) {
+            if let Some(ip) = value
+                .to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                return Some(normalize_ip_addr(ip).to_string());
+            }
+        }
+    }
+    Some(peer_ip.to_string())
+}
+
 /// Extract the best verified client IP address.
 ///
 /// Never trusts caller-supplied `X-Real-IP` / `X-Forwarded-For` unless `proxy_cfg.trust_proxy`
@@ -812,6 +836,46 @@ pub fn apply_security_headers(headers: &mut HeaderMap, is_https: bool, csp: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fly_client_ip_requires_one_address_and_an_explicitly_trusted_peer() {
+        let mut cfg = TrustedProxyConfig {
+            trust_proxy: true,
+            explicit_nets: parse_ip_nets("172.16.0.0/16"),
+            ..Default::default()
+        };
+        let peer = Some("[::ffff:172.16.1.2]:1234".parse().unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
+        headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.2"));
+        let fallback = Some("172.16.1.2".to_string());
+        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        for invalid in ["bad-ip", "192.0.2.3, 192.0.2.4", "192.0.2.5:8080"] {
+            headers.insert("fly-client-ip", HeaderValue::from_static(invalid));
+            assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        }
+        headers.insert(
+            "fly-client-ip",
+            HeaderValue::from_static("::ffff:192.0.2.6"),
+        );
+        assert_eq!(
+            extract_fly_client_ip(&headers, peer, &cfg).as_deref(),
+            Some("192.0.2.6")
+        );
+        assert_eq!(extract_fly_client_ip(&headers, None, &cfg), None);
+        cfg.trust_proxy = false;
+        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        cfg.trust_proxy = true;
+        headers.append("fly-client-ip", HeaderValue::from_static("192.0.2.7"));
+        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        headers.insert("fly-client-ip", HeaderValue::from_static("2001:db8::1"));
+        assert_eq!(
+            extract_fly_client_ip(&headers, peer, &cfg).as_deref(),
+            Some("2001:db8::1")
+        );
+        cfg.explicit_nets.clear();
+        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+    }
 
     #[test]
     fn ipv6_normalize_public_url_and_validate_host_header() {

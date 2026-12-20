@@ -953,6 +953,56 @@ async fn cc006_join_txt_gist_url_matches_parse_github_gist_url_contract() {
     );
 }
 
+#[tokio::test]
+async fn sse_limits_follow_fly_clients_only_behind_a_trusted_proxy() {
+    let app = {
+        let _lock = ENV_LOCK.write().await;
+        let _guard = EnvGuard::set(&[
+            ("CSC_ENABLE_SSE", Some("1")),
+            ("CSC_SSE_MAX_PER_CLIENT", Some("2")),
+            ("CSC_SSE_MAX_OPENS_PER_MIN", Some("0")),
+            ("CSC_TRUST_PROXY", Some("1")),
+            ("CSC_TRUSTED_PROXY_IPS", Some("172.16.0.0/16")),
+            ("CSC_TRUST_FLY_PROXY", Some("1")),
+        ]);
+        let store = Store::open(":memory:", "Fly SSE test").await.unwrap();
+        let state = HubState::new(store, "http://localhost".into(), None, 0);
+        build_router(state)
+    };
+    let open = |peer: SocketAddr, client: &str| {
+        let req = Request::builder()
+            .uri("/v1/events/stream")
+            .extension(ConnectInfo(peer))
+            .header("fly-client-ip", client)
+            // Fly appends the app's public address after the client.
+            .header("x-forwarded-for", format!("{client}, 203.0.113.10"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+
+    // Keep the response bodies alive so their slots stay occupied.
+    let proxy = "172.16.1.2:1234".parse().unwrap();
+    let first = open(proxy, "198.51.100.1").await.unwrap();
+    let second = open(proxy, "198.51.100.1").await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let capped = open(proxy, "198.51.100.1").await.unwrap();
+    assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(capped.headers()[header::RETRY_AFTER], "5");
+    let other = open(proxy, "198.51.100.2").await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+
+    // A direct client cannot obtain more slots by varying Fly-Client-IP.
+    let direct = "192.0.2.1:1234".parse().unwrap();
+    let a = open(direct, "198.51.100.3").await.unwrap();
+    let b = open(direct, "198.51.100.4").await.unwrap();
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    let denied = open(direct, "198.51.100.5").await.unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
 // ---------------------------------------------------------------------------
 // CC-007: SSE stream catches up across >100 events past a rolled-back
 // event_id gap without stalling and delivers out-of-order late commits
