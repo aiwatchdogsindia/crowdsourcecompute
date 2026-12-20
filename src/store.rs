@@ -2641,6 +2641,13 @@ impl Store {
         &self,
         manifest: &ProjectManifest,
     ) -> Result<(String, usize), DeskError> {
+        // Library callers can pass a manifest directly without running validate_manifest.
+        if let Some(violation) = manifest.units.iter().find_map(SeedUnit::kind_violation) {
+            return Err(
+                DeskError::new(422, "invalid_manifest", "Invalid project manifest")
+                    .with_violations(vec![violation]),
+            );
+        }
         let mut tx = self.db.tx().await.map_err(map_db_err)?;
         // Canonical top-of-tx `ADV(dag_unlock, project_slug)` prevents PostgreSQL `READ COMMITTED`
         // write-skew in `unlock_ready_units` without inverting `units` row locks (`W3-CSC-H02`).
@@ -2689,8 +2696,8 @@ impl Store {
             } else if !seen.insert(u.id.as_str()) {
                 violations.push(format!("duplicate unit id '{}' in batch", u.id));
             }
-            if !UNIT_KINDS.contains(&u.kind.as_str()) {
-                violations.push(format!("unit '{}' has invalid kind '{}'", u.id, u.kind));
+            if let Some(violation) = u.kind_violation() {
+                violations.push(violation);
             }
             if !DIFFICULTIES.contains(&u.difficulty.as_str()) {
                 violations.push(format!(
@@ -4558,8 +4565,10 @@ impl Store {
             "(CASE WHEN u.kind IN ('verify','adjudicate') THEN 2 ELSE 0 END + CASE WHEN u.retry_count = 0 THEN 0 ELSE 1 END)"
         };
 
+        // Older hubs allowed targetless review units. Skip them before paging candidates.
         let mut base_sql = format!(
-            "SELECT u.*, {sort_tier_expr} AS _sort_tier FROM units u WHERE u.state = 'open' AND (u.available_at = '' OR u.available_at <= ?)"
+            "SELECT u.*, {sort_tier_expr} AS _sort_tier FROM units u WHERE u.state = 'open' AND (u.available_at = '' OR u.available_at <= ?) \
+             AND (u.kind NOT IN ('verify', 'adjudicate') OR u.target_submission_id IS NOT NULL)"
         );
         let mut base_params: Vec<DbValue> = vec![DbValue::from(now_s.as_str())];
 
@@ -4957,7 +4966,7 @@ impl Store {
                 }
                 let target_row = tx
                     .query_opt(
-                        "SELECT unit_id, project_slug, state, available_at FROM units WHERE unit_id = ? LIMIT 1",
+                        "SELECT unit_id, project_slug, state, available_at, kind, target_submission_id FROM units WHERE unit_id = ? LIMIT 1",
                         &[DbValue::from(raw_uid)],
                     )
                     .await
@@ -5019,6 +5028,17 @@ impl Store {
                                     format!(
                                         "Requested unit '{uid}' is currently '{st}' (not open for claiming)."
                                     ),
+                                )
+                            } else if matches!(r.get_str("kind").as_str(), "verify" | "adjudicate")
+                                && r.get_opt_str("target_submission_id").is_none()
+                            {
+                                (
+                                    st,
+                                    Value::Null,
+                                    15,
+                                    1,
+                                    0,
+                                    format!("Review unit '{uid}' has no target submission and cannot be claimed."),
                                 )
                             } else if in_backoff {
                                 let rem_s = avail_dt

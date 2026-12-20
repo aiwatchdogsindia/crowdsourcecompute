@@ -38,6 +38,17 @@
     "policies": { "type": "object" },
     "lease_defaults": { "type": "object" },
     "scoring": { "type": "object" },
-    "units": { "type": "array", "items": { "$ref": "./work-unit.schema.json" } }
+    "units": {
+      "type": "array",
+      "items": {
+        "$ref": "./work-unit.schema.json",
+        "properties": {
+          "kind": {
+            "description": "Only the Hub can create review units for a target submission.",
+            "not": { "enum": ["verify", "adjudicate"] }
+          }
+        }
+      }
+    }
   }
 }

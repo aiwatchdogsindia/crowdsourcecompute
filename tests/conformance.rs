@@ -142,6 +142,101 @@ fn test_all_example_manifests_schemas_and_scaffolder_templates_valid() {
     }
 }
 
+#[tokio::test]
+async fn test_review_units_rejected_in_manifests_and_admin_batches() {
+    let token = "adm_review_test_token";
+    let (url, store) = start_hub_with_options(&[], 0, Some(token.into()), ":memory:").await;
+    let client = Client::new(&url, None).unwrap();
+    let mut project = scaffold_manifest(
+        "peer-audit",
+        "review-test",
+        "Peer review test",
+        "Only the Hub can create review units.",
+        "",
+    )
+    .unwrap();
+    let primary = project.units.pop().unwrap();
+    client.admin_load_project(token, &project).await.unwrap();
+
+    for kind in ["verify", "adjudicate"] {
+        let mut review = primary.clone();
+        review.id = "bad-review".into();
+        review.kind = kind.into();
+        project.units = vec![primary.clone(), review];
+        let invalid = validate_manifest(project.clone(), None).unwrap_err();
+        assert!(invalid.violations[0].contains("bad-review"));
+        assert!(invalid.violations[0].contains(kind));
+        assert!(invalid.violations[0].contains("target submission"));
+        let direct = store.load_project(&project).await.unwrap_err();
+        assert_eq!(direct.error, "invalid_manifest");
+
+        let batch = EnqueueUnitsRequest {
+            units: project.units.clone(),
+        };
+        for (result, code) in [
+            (
+                client.admin_load_project(token, &project).await,
+                "invalid_manifest",
+            ),
+            (
+                client
+                    .admin_enqueue_units(token, &project.slug, &batch)
+                    .await,
+                "invalid_units",
+            ),
+        ] {
+            let WorkerError::Api(err) = result.unwrap_err() else {
+                panic!("expected a validation error");
+            };
+            assert_eq!(err.status, 422);
+            assert_eq!(err.body["error"], code);
+            assert_eq!(err.body["violations"], json!(invalid.violations));
+        }
+    }
+    // No valid prefix of a rejected batch should have been inserted.
+    project.units = vec![primary];
+    assert_eq!(store.load_project(&project).await.unwrap().1, 1);
+}
+
+#[tokio::test]
+async fn test_targetless_review_units_from_older_hubs_are_not_claimable() {
+    let project = scaffold_manifest(
+        "peer-audit",
+        "legacy-review",
+        "Legacy review test",
+        "Simulate review units loaded by an older Hub.",
+        "",
+    )
+    .unwrap();
+    let (url, store) =
+        start_hub_with_options(std::slice::from_ref(&project), 0, None, ":memory:").await;
+    let mut worker = Client::new(&url, None).unwrap();
+    worker
+        .register(&reg_req(Some("reviewer"), "Codex", "review-model"))
+        .await
+        .unwrap();
+    for kind in ["verify", "adjudicate"] {
+        let mut tx = store.db.tx().await.unwrap();
+        tx.execute("UPDATE units SET kind = ?", &[kind.into()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let poll = worker.claim(&ClaimRequest::default(), None).await.unwrap();
+        assert!(poll["lease"].is_null());
+        let request = ClaimRequest {
+            unit_id: Some(project.units[0].id.clone()),
+            ..ClaimRequest::default()
+        };
+        let targeted = worker.claim(&request, None).await.unwrap();
+        assert!(targeted["lease"].is_null());
+        assert!(targeted["diagnostics"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("no target submission"));
+    }
+}
+
 #[test]
 fn test_manifest_rejects_dag_cycles() {
     let cyclic: ProjectManifest = serde_json::from_value(json!({

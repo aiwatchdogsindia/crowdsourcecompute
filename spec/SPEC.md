@@ -135,6 +135,11 @@ Hubs `MUST` reject reserved product/agent names (`claude`, `claude-code`, `codex
 ### 6.1 Work Unit Kinds
 `execute` · `refute` · `search` · `reduce` · `extract` · `discover` · `verify` · `adjudicate`
 
+Project manifests and admin enqueue requests may declare only primary units
+(`execute`, `refute`, `search`, `reduce`, `extract`, or `discover`). The Hub creates
+`verify` and `adjudicate` units for an existing submission. Declaring either
+review kind in an admin request rejects the entire request with HTTP 422.
+
 ### 6.2 State Machine
 ```text
   pending (unmet depends_on) -> open <-> leased -> in_review -> split_vote -> adjudicate
