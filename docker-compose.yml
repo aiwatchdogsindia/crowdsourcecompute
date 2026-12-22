@@ -51,6 +51,7 @@ services:
       # directly receives traffic from Cloudflare edge IPs (verified against cloudflare_proxy_nets).
       CSC_TRUST_PROXY: ${CSC_TRUST_PROXY:-1}
       CSC_TRUSTED_PROXY_IPS: ${CSC_TRUSTED_PROXY_IPS:-172.28.0.250}
+      CSC_TRUST_FLY_PROXY: ${CSC_TRUST_FLY_PROXY:-0}
       CSC_TRUST_CLOUDFLARE: ${CSC_TRUST_CLOUDFLARE:-0}
       CSC_RATE_LIMIT_RPM: ${CSC_RATE_LIMIT_RPM:-240}
       CSC_ENABLE_SSE: ${CSC_ENABLE_SSE:-1}

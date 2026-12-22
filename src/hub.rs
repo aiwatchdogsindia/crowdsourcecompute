@@ -225,6 +225,9 @@ impl HubState {
             .web_dist
             .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
         let cache = ReadCache::new(store.db.write_generation_arc(), None);
+        if config.proxy_config.trust_fly_proxy && !config.proxy_config.trust_proxy {
+            tracing::warn!("trust_fly_proxy requires trust_proxy=true (CSC_TRUST_PROXY=1); using the socket peer for client IPs");
+        }
         Self {
             store,
             cache,

@@ -226,6 +226,42 @@ docker compose --profile tls up --build -d
 
 Deploy directly to Vercel's Container Runtime (Fluid Compute) backed by **Neon PostgreSQL** using [`Dockerfile.vercel`](Dockerfile.vercel) (non-root user with `cap_net_bind_service=+ep` binding `PORT=80`) and [`vercel.json`](vercel.json) (`"framework": "container"`). Configure `DATABASE_URL`, `CSC_ENV=production`, `CSC_REQUIRE_POSTGRES=1`, `CSC_TOKEN_PEPPER`, and `CSC_IP_HASH_SECRET` in Vercel environment variables (see [`.env.example`](.env.example)).
 
+### Fly.io HTTP Proxy and per-client stream limits
+
+When Fly HTTP Proxy connects directly to the Hub, set these variables in the
+`[env]` section of `fly.toml` and redeploy. Bind to IPv4 (`CSC_HOST = "0.0.0.0"`,
+the default in `Dockerfile`) rather than `[::]` so other Machines on Fly's
+IPv6-only 6PN network cannot bypass Fly Proxy directly. Because
+[Fly Proxy internal peer addresses are not a fixed range and can change](https://community.fly.io/t/security-guidance-verifying-fly-proxy-socket-peers-and-forwarded-headers/28891),
+leaving `CSC_TRUSTED_PROXY_IPS` unset trusts private/loopback proxy peers
+(`172.16.0.0/12`, etc.) while still rejecting public internet and Cloudflare
+peers; you may optionally pin an explicit CIDR if desired.
+
+```toml
+[env]
+  CSC_HOST = "0.0.0.0"
+  CSC_TRUST_PROXY = "1"
+  CSC_TRUST_FLY_PROXY = "1"
+  # Optional explicit CIDR pinning (Fly Machines typically receive proxy peers in 172.16.0.0/12):
+  # CSC_TRUSTED_PROXY_IPS = "172.16.0.0/12"
+```
+
+Only enable this mode when direct private peers are exclusively Fly HTTP
+proxies. Leave it off for the bundled Caddy setup, raw TCP services, or when
+Cloudflare/another proxy sits in front of Fly (where `Fly-Client-IP` is the
+upstream proxy's IP).
+
+Fly places the app's public IP last in [`X-Forwarded-For`](https://docs.fly.io/networking/request-headers).
+Using that address for every visitor can exhaust the default two anonymous
+streams (`CSC_SSE_MAX_PER_CLIENT`) across the whole deployment. In Fly mode
+the Hub uses a single valid `Fly-Client-IP` for SSE, rate limiting, and
+registration IP hashing. An untrusted peer or a missing, repeated, or invalid
+header falls back to the socket IP. IPv6 clients still share a limit per /64.
+
+To check the configuration, keep two anonymous `/v1/events/stream` responses
+open from one client. With default limits, a third request from that IP should
+return 429 while a request from another public IP or IPv6 /64 should return 200.
+
 ---
 
 ## Security & Production Hardening

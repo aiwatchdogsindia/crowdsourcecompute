@@ -12,7 +12,9 @@ use crowdsourcecompute::models::{
     ProjectManifest, RegisterRequest, ReleaseRequest, SeedUnit, SubmitRequest, UnitInput,
     UsageReportRequest, VerifyHandleRequest,
 };
-use crowdsourcecompute::net::{normalize_public_url, validate_host_header};
+use crowdsourcecompute::net::{
+    normalize_public_url, parse_ip_nets, validate_host_header, TrustedProxyConfig,
+};
 use crowdsourcecompute::store::{
     fetch_streaming_capped_text, parse_github_gist_url, verify_github_gist_via_api_base, Store,
     MAX_PROOF_BODY_BYTES,
@@ -951,6 +953,110 @@ async fn cc006_join_txt_gist_url_matches_parse_github_gist_url_contract() {
         parse_github_gist_url(&concrete),
         Some(("alice-dev".into(), "a1b2c3d4e5f60718293a".into()))
     );
+}
+
+#[tokio::test]
+async fn sse_limits_follow_fly_clients_only_behind_a_trusted_proxy() {
+    // 1. Env-loaded Fly mode with default private proxy nets (e.g. Fly's 172.19.x.x peer)
+    //    plus fail-closed verification for invalid CSC_TRUSTED_PROXY_IPS.
+    let (app, bad_cfg) = {
+        let _lock = ENV_LOCK.write().await;
+        let _guard = EnvGuard::set(&[
+            ("CSC_ENABLE_SSE", Some("1")),
+            ("CSC_SSE_MAX_PER_CLIENT", Some("2")),
+            ("CSC_SSE_MAX_OPENS_PER_MIN", Some("0")),
+            ("CSC_TRUST_PROXY", Some("1")),
+            ("CSC_TRUSTED_PROXY_IPS", None),
+            ("CSC_TRUST_FLY_PROXY", Some("1")),
+        ]);
+        let store = Store::open(":memory:", "Fly SSE test").await.unwrap();
+        let state = HubState::new(store, "http://localhost".into(), None, 0);
+        assert!(state.config.proxy_config.trust_fly_proxy);
+        let app = build_router(state);
+
+        let _bad_guard = EnvGuard::set(&[("CSC_TRUSTED_PROXY_IPS", Some("not-a-cidr"))]);
+        let bad_cfg = TrustedProxyConfig::from_env("CSC");
+        (app, bad_cfg)
+    };
+    assert!(!bad_cfg.trust_proxy);
+    assert!(!bad_cfg.trust_fly_proxy);
+
+    let open = |router: &Router, peer: SocketAddr, client: &str| {
+        let req = Request::builder()
+            .uri("/v1/events/stream")
+            .extension(ConnectInfo(peer))
+            .header("fly-client-ip", client)
+            // Fly appends the app's public address after the client.
+            .header("x-forwarded-for", format!("{client}, 203.0.113.10"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        router.clone().oneshot(req)
+    };
+
+    // Keep the response bodies alive so their slots stay occupied.
+    let fly_proxy = "172.19.1.2:1234".parse().unwrap();
+    let first = open(&app, fly_proxy, "198.51.100.1").await.unwrap();
+    let second = open(&app, fly_proxy, "198.51.100.1").await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let capped = open(&app, fly_proxy, "198.51.100.1").await.unwrap();
+    assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(capped.headers()[header::RETRY_AFTER], "5");
+    let other = open(&app, fly_proxy, "198.51.100.2").await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+
+    // A direct public client cannot obtain more slots by varying Fly-Client-IP.
+    let direct = "192.0.2.1:1234".parse().unwrap();
+    let a = open(&app, direct, "198.51.100.3").await.unwrap();
+    let b = open(&app, direct, "198.51.100.4").await.unwrap();
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    let denied = open(&app, direct, "198.51.100.5").await.unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Programmatic HubConfig with explicit CIDR pinning works without env mutation
+    //    and rejects private peers outside the pinned range.
+    let pinned_app = {
+        let _lock = ENV_LOCK.write().await;
+        let _guard = EnvGuard::set(&[
+            ("CSC_SSE_MAX_PER_CLIENT", Some("2")),
+            ("CSC_SSE_MAX_OPENS_PER_MIN", Some("0")),
+            ("CSC_TRUST_FLY_PROXY", Some("0")),
+        ]);
+        let store = Store::open(":memory:", "Fly SSE pinned test")
+            .await
+            .unwrap();
+        let mut cfg = HubConfig::from_env();
+        cfg.enable_sse = true;
+        cfg.rate_limit_rpm = 0;
+        cfg.proxy_config = TrustedProxyConfig {
+            trust_proxy: true,
+            trust_fly_proxy: true,
+            explicit_nets: parse_ip_nets("172.16.0.0/16"),
+            ..Default::default()
+        };
+        build_router(HubState::with_config(store, "http://localhost".into(), cfg))
+    };
+    let pinned_peer = "172.16.1.2:1234".parse().unwrap();
+    let p1 = open(&pinned_app, pinned_peer, "198.51.100.10")
+        .await
+        .unwrap();
+    let p2 = open(&pinned_app, pinned_peer, "198.51.100.10")
+        .await
+        .unwrap();
+    let p3 = open(&pinned_app, pinned_peer, "198.51.100.11")
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), StatusCode::OK);
+    assert_eq!(p2.status(), StatusCode::OK);
+    assert_eq!(p3.status(), StatusCode::OK);
+    // Private peer outside explicit_nets cannot spoof Fly-Client-IP.
+    let u1 = open(&pinned_app, fly_proxy, "198.51.100.20").await.unwrap();
+    let u2 = open(&pinned_app, fly_proxy, "198.51.100.21").await.unwrap();
+    let u3 = open(&pinned_app, fly_proxy, "198.51.100.22").await.unwrap();
+    assert_eq!(u1.status(), StatusCode::OK);
+    assert_eq!(u2.status(), StatusCode::OK);
+    assert_eq!(u3.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 // ---------------------------------------------------------------------------
