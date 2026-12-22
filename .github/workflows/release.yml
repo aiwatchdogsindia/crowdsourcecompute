@@ -58,6 +58,7 @@ jobs:
         run: cargo build --release --locked --target "${TARGET}"
       - name: Build release binary
         if: ${{ !matrix.musl }}
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "${TARGET}"
