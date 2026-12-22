@@ -4,6 +4,17 @@ All notable changes to the CrowdsourceCompute Protocol and reference Rust implem
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.0] - 2026-12-22
+
+### Added
+- **Direct Fly.io HTTP Proxy Client-IP Support (`net.rs`, `hub.rs`, `Caddyfile`, `README.md`, `.env.example`, `docker-compose.yml`):** Added `CSC_TRUST_FLY_PROXY` (`TrustedProxyConfig.trust_fly_proxy`) so Hubs behind Fly HTTP Proxy resolve per-client IPs from a single validated `Fly-Client-IP` header for SSE connection caps, POST rate limits, and registration IP hashing instead of collapsing all clients behind Fly's proxy/app IP (#19, fixes #12). Supports Fly's private proxy peer ranges with optional explicit `CSC_TRUSTED_PROXY_IPS` CIDR pinning, fails closed on missing peer info or ambiguous/invalid headers, and strips `Fly-Client-IP` in the bundled `Caddyfile`.
+- **Token-Gated Admin Console (`hub.rs`, `templates.rs`):** Added `/admin` console for live manifest loading and dynamic unit enqueueing with `no-store` headers, token clearing, and gated dashboard links (#2).
+- **SQLite Multi-Connection Read Pool & Postgres Feature Gate (`db.rs`, `Cargo.toml`, `Dockerfile`):** Added a multi-connection SQLite WAL read pool, eliminated redundant PostgreSQL read-transaction overhead, deduplicated trust-anchor `STOP` fetches, and feature-gated `sqlx` behind `default = ["postgres"]` for SQLite-only builds (#14, #15).
+
+### Security & Fixed
+- **Reject Manifest-Declared `verify`/`adjudicate` Units & Skip Legacy Targetless Reviews (`models.rs`, `manifest.rs`, `store.rs`, `schemas/project-manifest.schema.json`, `spec/SPEC.md`):** Reserved `verify` and `adjudicate` units exclusively for Hub-spawned reviews across `validate_manifest`, `Store::load_project`, and `Store::enqueue_units` (atomic HTTP 422 rejection before any insert). Legacy targetless review rows are skipped before claim pagination, excluded from polling open-unit diagnostics and project summary open/review counts, and explained on targeted `unit_id` claims (#18, fixes #11).
+- **Wave 2 & Wave 3 Audit Hardening (`store.rs`, `verifiers.rs`, `cache.rs`, `net.rs`, `db.rs`, `sse.rs`, `worker.rs`):** Resolved patch-policy `allowed_paths` / octal-mode / symlink / gitlink bypasses, PostgreSQL `READ COMMITTED` DAG unlock & lock-ordering concurrency bugs, read-cache invalidation / SWR fencing, CAS token-rehash guards, multi-header proxy parsing, and Docker/Compose/Caddy/installer hardening (#15, #16, #17).
+
 ## [2.9.0] - 2026-12-06
 
 ### Security & Fixed
