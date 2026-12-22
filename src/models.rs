@@ -835,6 +835,21 @@ pub struct SeedUnit {
     pub payload: Value,
 }
 
+impl SeedUnit {
+    pub(crate) fn kind_violation(&self) -> Option<String> {
+        match self.kind.as_str() {
+            "verify" | "adjudicate" => Some(format!(
+                "unit '{}' cannot declare kind '{}': only the Hub can create review units with a target submission",
+                self.id, self.kind
+            )),
+            kind if !UNIT_KINDS.contains(&kind) => {
+                Some(format!("unit '{}' has invalid kind '{kind}'", self.id))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn default_difficulty() -> String {
     "solid".to_string()
 }

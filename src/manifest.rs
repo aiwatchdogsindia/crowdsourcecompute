@@ -264,8 +264,8 @@ pub fn validate_manifest(
         } else if !seen_ids.insert(u.id.clone()) {
             violations.push(format!("duplicate unit id '{}'", u.id));
         }
-        if !UNIT_KINDS.contains(&u.kind.as_str()) {
-            violations.push(format!("unit '{}' has invalid kind '{}'", u.id, u.kind));
+        if let Some(violation) = u.kind_violation() {
+            violations.push(violation);
         }
         if !DIFFICULTIES.contains(&u.difficulty.as_str()) {
             violations.push(format!(
