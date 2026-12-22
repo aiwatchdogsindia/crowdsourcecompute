@@ -604,6 +604,7 @@ fn vb2_csc_h03_multi_header_proxy_parsing_blocks_ip_and_scheme_spoofing() {
         trust_proxy: true,
         trust_cloudflare: true,
         explicit_nets: crowdsourcecompute::net::default_trusted_proxy_nets().to_vec(),
+        ..Default::default()
     };
     let trusted_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
 

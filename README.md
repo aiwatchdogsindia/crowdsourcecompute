@@ -228,21 +228,28 @@ Deploy directly to Vercel's Container Runtime (Fluid Compute) backed by **Neon P
 
 ### Fly.io HTTP Proxy and per-client stream limits
 
-When Fly Proxy connects directly to the Hub, set these variables in the
-`[env]` section of `fly.toml` and redeploy. Use the socket peer IPs or CIDRs
-for your deployment. The range below is an example. [Fly Proxy addresses can
-change](https://community.fly.io/t/security-guidance-verifying-fly-proxy-socket-peers-and-forwarded-headers/28891).
+When Fly HTTP Proxy connects directly to the Hub, set these variables in the
+`[env]` section of `fly.toml` and redeploy. Bind to IPv4 (`CSC_HOST = "0.0.0.0"`,
+the default in `Dockerfile`) rather than `[::]` so other Machines on Fly's
+IPv6-only 6PN network cannot bypass Fly Proxy directly. Because
+[Fly Proxy internal peer addresses are not a fixed range and can change](https://community.fly.io/t/security-guidance-verifying-fly-proxy-socket-peers-and-forwarded-headers/28891),
+leaving `CSC_TRUSTED_PROXY_IPS` unset trusts private/loopback proxy peers
+(`172.16.0.0/12`, etc.) while still rejecting public internet and Cloudflare
+peers; you may optionally pin an explicit CIDR if desired.
 
 ```toml
 [env]
+  CSC_HOST = "0.0.0.0"
   CSC_TRUST_PROXY = "1"
-  CSC_TRUSTED_PROXY_IPS = "172.16.0.0/16" # Confirm the proxy range before use
   CSC_TRUST_FLY_PROXY = "1"
+  # Optional explicit CIDR pinning (Fly Machines typically receive proxy peers in 172.16.0.0/12):
+  # CSC_TRUSTED_PROXY_IPS = "172.16.0.0/12"
 ```
 
-Only enable this mode when the allowed peers are exclusively Fly HTTP proxies.
-Restrict direct access to the Hub. Leave it off for the bundled Caddy setup,
-raw TCP services, or another proxy in front of Fly.
+Only enable this mode when direct private peers are exclusively Fly HTTP
+proxies. Leave it off for the bundled Caddy setup, raw TCP services, or when
+Cloudflare/another proxy sits in front of Fly (where `Fly-Client-IP` is the
+upstream proxy's IP).
 
 Fly places the app's public IP last in [`X-Forwarded-For`](https://docs.fly.io/networking/request-headers).
 Using that address for every visitor can exhaust the default two anonymous

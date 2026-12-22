@@ -104,39 +104,53 @@ pub fn env_truthy(var_name: &str) -> bool {
 }
 
 /// Configuration for trusting proxy-forwarded IP and scheme headers (`X-Real-IP`, `X-Forwarded-For`,
-/// `X-Forwarded-Proto`, `CF-Connecting-IP`).
+/// `X-Forwarded-Proto`, `CF-Connecting-IP`, `Fly-Client-IP`).
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxyConfig {
     pub trust_proxy: bool,
     pub trust_cloudflare: bool,
+    pub trust_fly_proxy: bool,
     pub explicit_nets: Vec<IpNet>,
 }
 
 impl TrustedProxyConfig {
     /// Load proxy trust settings from `<PREFIX>_TRUST_PROXY`, `<PREFIX>_TRUSTED_PROXY_IPS`,
-    /// `<PREFIX>_TRUST_CLOUDFLARE` (and automatically trust loopback/private proxies on Vercel).
+    /// `<PREFIX>_TRUST_CLOUDFLARE`, `<PREFIX>_TRUST_FLY_PROXY` (and automatically trust
+    /// loopback/private proxies on Vercel).
     pub fn from_env(prefix: &str) -> Self {
         let on_vercel = env_truthy("VERCEL");
         let trust_proxy = on_vercel || env_truthy(&format!("{prefix}_TRUST_PROXY"));
         let trust_cloudflare = env_truthy(&format!("{prefix}_TRUST_CLOUDFLARE"));
+        let trust_fly_proxy = env_truthy(&format!("{prefix}_TRUST_FLY_PROXY"));
         let raw_ips = std::env::var(format!("{prefix}_TRUSTED_PROXY_IPS")).unwrap_or_default();
         let explicit_nets = parse_ip_nets(&raw_ips);
         // Fail closed: if `<PREFIX>_TRUSTED_PROXY_IPS` was explicitly configured with non-empty
         // text but none of the entries parsed as valid IPs/CIDRs, disable proxy header trust
         // rather than silently falling back to `default_trusted_proxy_nets()`.
-        let (trust_proxy, trust_cloudflare) = if !raw_ips.trim().is_empty()
+        let (trust_proxy, trust_cloudflare, trust_fly_proxy) = if !raw_ips.trim().is_empty()
             && explicit_nets.is_empty()
         {
             tracing::warn!(
                 "{prefix}_TRUSTED_PROXY_IPS is set but contains no valid IP/CIDR entries; failing closed and disabling proxy header trust"
             );
-            (false, false)
+            (false, false, false)
         } else {
-            (trust_proxy, trust_cloudflare)
+            (trust_proxy, trust_cloudflare, trust_fly_proxy)
         };
+        if trust_fly_proxy && !trust_proxy {
+            tracing::warn!(
+                "{prefix}_TRUST_FLY_PROXY requires {prefix}_TRUST_PROXY=1; using the socket peer for client IPs"
+            );
+        }
+        if trust_fly_proxy && trust_cloudflare {
+            tracing::warn!(
+                "{prefix}_TRUST_FLY_PROXY and {prefix}_TRUST_CLOUDFLARE are both enabled; Fly mode uses Fly-Client-IP directly and ignores CF-Connecting-IP — disable {prefix}_TRUST_FLY_PROXY if Cloudflare fronts Fly"
+            );
+        }
         Self {
             trust_proxy,
             trust_cloudflare,
+            trust_fly_proxy,
             explicit_nets,
         }
     }
@@ -145,13 +159,7 @@ impl TrustedProxyConfig {
         if !self.trust_proxy {
             return false;
         }
-        let normalized = match peer_ip {
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => IpAddr::V6(v6),
-            },
-            other => other,
-        };
+        let normalized = normalize_ip_addr(peer_ip);
         if !self.explicit_nets.is_empty() {
             if self.explicit_nets.iter().any(|n| n.contains(&normalized)) {
                 return true;
@@ -171,6 +179,24 @@ impl TrustedProxyConfig {
             && cloudflare_proxy_nets()
                 .iter()
                 .any(|n| n.contains(&normalized))
+    }
+
+    /// Return `true` when `peer_ip` is an allowed direct Fly HTTP Proxy socket peer.
+    ///
+    /// Uses `explicit_nets` exclusively when configured, or falls back to private/loopback
+    /// `default_trusted_proxy_nets()` (covering Fly's internal `172.16.0.0/12` and 6PN ranges)
+    /// while never trusting public internet or Cloudflare edge peers.
+    pub fn is_trusted_fly_peer(&self, peer_ip: IpAddr) -> bool {
+        if !self.trust_proxy || !self.trust_fly_proxy {
+            return false;
+        }
+        let normalized = normalize_ip_addr(peer_ip);
+        if !self.explicit_nets.is_empty() {
+            return self.explicit_nets.iter().any(|n| n.contains(&normalized));
+        }
+        default_trusted_proxy_nets()
+            .iter()
+            .any(|n| n.contains(&normalized))
     }
 }
 
@@ -222,15 +248,15 @@ pub fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
 }
 
 /// Fly Proxy appends the app's public IP to X-Forwarded-For. Use only the
-/// single Fly-Client-IP it sets, and only from explicitly allowed socket peers.
-/// Generic private-network and Cloudflare trust do not imply Fly header trust.
-pub(crate) fn extract_fly_client_ip(
+/// single `Fly-Client-IP` it sets, and only from trusted direct Fly socket peers
+/// (failing closed when socket peer info is unavailable or the header is ambiguous).
+fn extract_fly_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     proxy_cfg: &TrustedProxyConfig,
 ) -> Option<String> {
     let peer_ip = normalize_ip_addr(peer?.ip());
-    if proxy_cfg.trust_proxy && proxy_cfg.explicit_nets.iter().any(|n| n.contains(&peer_ip)) {
+    if proxy_cfg.is_trusted_fly_peer(peer_ip) {
         let mut values = headers.get_all("fly-client-ip").iter();
         if let (Some(value), None) = (values.next(), values.next()) {
             if let Some(ip) = value
@@ -249,7 +275,9 @@ pub(crate) fn extract_fly_client_ip(
 ///
 /// Never trusts caller-supplied `X-Real-IP` / `X-Forwarded-For` unless `proxy_cfg.trust_proxy`
 /// is enabled AND the socket peer address is inside a trusted proxy CIDR (or no peer info is
-/// available in unit tests with `trust_proxy = true`). Only trusts `CF-Connecting-IP` when
+/// available in unit tests with `trust_proxy = true`). When `proxy_cfg.trust_fly_proxy` is
+/// enabled, reads only a single valid `Fly-Client-IP` from a trusted Fly peer (never falling
+/// back to `X-Forwarded-For` or `X-Real-IP`). Only trusts `CF-Connecting-IP` when
 /// `trust_cloudflare` is enabled AND the socket peer belongs to `cloudflare_proxy_nets()`.
 /// Always validates forwarded tokens as real IP addresses and falls back to the socket peer IP.
 pub fn extract_client_ip(
@@ -257,6 +285,9 @@ pub fn extract_client_ip(
     peer: Option<SocketAddr>,
     proxy_cfg: &TrustedProxyConfig,
 ) -> Option<String> {
+    if proxy_cfg.trust_fly_proxy {
+        return extract_fly_client_ip(headers, peer, proxy_cfg);
+    }
     let peer_ip = peer.map(|sa| normalize_ip_addr(sa.ip()));
     let peer_trusted = match peer_ip {
         Some(ip) => proxy_cfg.is_trusted_peer(ip),
@@ -838,9 +869,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fly_client_ip_requires_one_address_and_an_explicitly_trusted_peer() {
+    fn fly_client_ip_requires_one_address_and_a_trusted_fly_peer() {
         let mut cfg = TrustedProxyConfig {
             trust_proxy: true,
+            trust_fly_proxy: true,
             explicit_nets: parse_ip_nets("172.16.0.0/16"),
             ..Default::default()
         };
@@ -849,32 +881,58 @@ mod tests {
         headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
         headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.2"));
         let fallback = Some("172.16.1.2".to_string());
-        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        // Missing Fly-Client-IP falls back to peer IP, never XFF/X-Real-IP.
+        assert_eq!(extract_client_ip(&headers, peer, &cfg), fallback);
         for invalid in ["bad-ip", "192.0.2.3, 192.0.2.4", "192.0.2.5:8080"] {
             headers.insert("fly-client-ip", HeaderValue::from_static(invalid));
-            assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+            assert_eq!(extract_client_ip(&headers, peer, &cfg), fallback);
         }
         headers.insert(
             "fly-client-ip",
             HeaderValue::from_static("::ffff:192.0.2.6"),
         );
         assert_eq!(
-            extract_fly_client_ip(&headers, peer, &cfg).as_deref(),
+            extract_client_ip(&headers, peer, &cfg).as_deref(),
             Some("192.0.2.6")
         );
-        assert_eq!(extract_fly_client_ip(&headers, None, &cfg), None);
+        // Fail closed when peer ConnectInfo is unavailable.
+        assert_eq!(extract_client_ip(&headers, None, &cfg), None);
+        // Requires trust_proxy=true.
         cfg.trust_proxy = false;
-        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        assert_eq!(extract_client_ip(&headers, peer, &cfg), fallback);
         cfg.trust_proxy = true;
+        // Duplicate Fly-Client-IP header lines fall back to peer IP.
         headers.append("fly-client-ip", HeaderValue::from_static("192.0.2.7"));
-        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        assert_eq!(extract_client_ip(&headers, peer, &cfg), fallback);
         headers.insert("fly-client-ip", HeaderValue::from_static("2001:db8::1"));
         assert_eq!(
-            extract_fly_client_ip(&headers, peer, &cfg).as_deref(),
+            extract_client_ip(&headers, peer, &cfg).as_deref(),
             Some("2001:db8::1")
         );
+        // Explicit CIDR pinning rejects private peers outside the configured range.
+        let other_private = Some("172.19.1.2:1234".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&headers, other_private, &cfg).as_deref(),
+            Some("172.19.1.2")
+        );
+        // When explicit_nets is empty, default private/loopback proxy nets (e.g. Fly's 172.19.x.x
+        // and 6PN fdaa::) are accepted, while public and Cloudflare edge peers are never trusted.
         cfg.explicit_nets.clear();
-        assert_eq!(extract_fly_client_ip(&headers, peer, &cfg), fallback);
+        cfg.trust_cloudflare = true;
+        assert_eq!(
+            extract_client_ip(&headers, other_private, &cfg).as_deref(),
+            Some("2001:db8::1")
+        );
+        let direct_public = Some("192.0.2.10:1234".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&headers, direct_public, &cfg).as_deref(),
+            Some("192.0.2.10")
+        );
+        let cf_peer = Some("173.245.48.10:1234".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&headers, cf_peer, &cfg).as_deref(),
+            Some("173.245.48.10")
+        );
     }
 
     #[test]

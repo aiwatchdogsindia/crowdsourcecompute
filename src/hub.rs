@@ -20,8 +20,8 @@ use crate::models::{
 };
 use crate::net::{
     apply_security_headers, build_cors_layer, collapse_client_ip_for_sse, extract_client_ip,
-    extract_fly_client_ip, is_https_request, normalize_public_url, validate_host_header,
-    InMemoryRateLimiter, TrustedProxyConfig, DEFAULT_SECURITY_CSP,
+    is_https_request, normalize_public_url, validate_host_header, InMemoryRateLimiter,
+    TrustedProxyConfig, DEFAULT_SECURITY_CSP,
 };
 use crate::store::{DeskError, Store};
 use crate::templates::{
@@ -191,7 +191,6 @@ pub struct HubState {
     pub default_url: String,
     pub config: HubConfig,
     pub min_client_version: String,
-    trust_fly_proxy: bool,
     rate_limiter: Arc<InMemoryRateLimiter>,
 }
 
@@ -226,11 +225,8 @@ impl HubState {
             .web_dist
             .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
         let cache = ReadCache::new(store.db.write_generation_arc(), None);
-        let trust_fly_proxy = crate::net::env_truthy("CSC_TRUST_FLY_PROXY");
-        if trust_fly_proxy
-            && (!config.proxy_config.trust_proxy || config.proxy_config.explicit_nets.is_empty())
-        {
-            tracing::warn!("CSC_TRUST_FLY_PROXY requires CSC_TRUST_PROXY=1 and explicit CSC_TRUSTED_PROXY_IPS; using the socket peer for client IPs");
+        if config.proxy_config.trust_fly_proxy && !config.proxy_config.trust_proxy {
+            tracing::warn!("trust_fly_proxy requires trust_proxy=true (CSC_TRUST_PROXY=1); using the socket peer for client IPs");
         }
         Self {
             store,
@@ -238,7 +234,6 @@ impl HubState {
             default_url,
             config,
             min_client_version: MIN_CLIENT_VERSION.to_string(),
-            trust_fly_proxy,
             rate_limiter: Arc::new(InMemoryRateLimiter::new()),
         }
     }
@@ -323,12 +318,8 @@ impl HubState {
         headers: &HeaderMap,
         peer: Option<SocketAddr>,
     ) -> (String, Option<String>) {
-        let raw_ip = if self.trust_fly_proxy {
-            extract_fly_client_ip(headers, peer, &self.config.proxy_config)
-        } else {
-            extract_client_ip(headers, peer, &self.config.proxy_config)
-        }
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+        let raw_ip = extract_client_ip(headers, peer, &self.config.proxy_config)
+            .unwrap_or_else(|| "127.0.0.1".to_string());
         let collapsed = collapse_client_ip_for_sse(&raw_ip);
         let hash = self
             .store

@@ -1530,6 +1530,7 @@ async fn audit_f15_f30_trusted_proxy_hardening_and_cors_ipv6() {
         trust_proxy: true,
         trust_cloudflare: true,
         explicit_nets: vec![],
+        ..Default::default()
     };
     let mut hdrs = HeaderMap::new();
     hdrs.insert("cf-connecting-ip", HeaderValue::from_static("127.0.0.1"));
