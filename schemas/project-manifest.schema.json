@@ -41,13 +41,17 @@
     "units": {
       "type": "array",
       "items": {
-        "$ref": "./work-unit.schema.json",
-        "properties": {
-          "kind": {
-            "description": "Only the Hub can create review units for a target submission.",
-            "not": { "enum": ["verify", "adjudicate"] }
+        "allOf": [
+          { "$ref": "./work-unit.schema.json" },
+          {
+            "properties": {
+              "kind": {
+                "description": "Only the Hub can create review units for a target submission.",
+                "not": { "enum": ["verify", "adjudicate"] }
+              }
+            }
           }
-        }
+        ]
       }
     }
   }

@@ -2642,10 +2642,15 @@ impl Store {
         manifest: &ProjectManifest,
     ) -> Result<(String, usize), DeskError> {
         // Library callers can pass a manifest directly without running validate_manifest.
-        if let Some(violation) = manifest.units.iter().find_map(SeedUnit::kind_violation) {
+        let violations: Vec<String> = manifest
+            .units
+            .iter()
+            .filter_map(SeedUnit::kind_violation)
+            .collect();
+        if !violations.is_empty() {
             return Err(
                 DeskError::new(422, "invalid_manifest", "Invalid project manifest")
-                    .with_violations(vec![violation]),
+                    .with_violations(violations),
             );
         }
         let mut tx = self.db.tx().await.map_err(map_db_err)?;
@@ -4566,9 +4571,11 @@ impl Store {
         };
 
         // Older hubs allowed targetless review units. Skip them before paging candidates.
+        const CLAIMABLE_REVIEW_SQL: &str =
+            "(u.kind NOT IN ('verify', 'adjudicate') OR NULLIF(TRIM(u.target_submission_id), '') IS NOT NULL)";
         let mut base_sql = format!(
             "SELECT u.*, {sort_tier_expr} AS _sort_tier FROM units u WHERE u.state = 'open' AND (u.available_at = '' OR u.available_at <= ?) \
-             AND (u.kind NOT IN ('verify', 'adjudicate') OR u.target_submission_id IS NOT NULL)"
+             AND {CLAIMABLE_REVIEW_SQL}"
         );
         let mut base_params: Vec<DbValue> = vec![DbValue::from(now_s.as_str())];
 
@@ -5030,13 +5037,17 @@ impl Store {
                                     ),
                                 )
                             } else if matches!(r.get_str("kind").as_str(), "verify" | "adjudicate")
-                                && r.get_opt_str("target_submission_id").is_none()
+                                && r.get_opt_str("target_submission_id")
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .is_none()
                             {
                                 (
                                     st,
                                     Value::Null,
                                     15,
-                                    1,
+                                    0,
                                     0,
                                     format!("Review unit '{uid}' has no target submission and cannot be claimed."),
                                 )
@@ -5110,21 +5121,30 @@ impl Store {
                     ""
                 };
                 let mut total_params: Vec<DbValue> = Vec::new();
-                let total_sql = if let Some(pf) = proj_filter {
+                if let Some(pf) = proj_filter {
                     total_params.push(DbValue::from(pf));
-                    "SELECT COUNT(*) AS c FROM units WHERE state = 'open' AND project_slug = ?"
-                } else {
-                    "SELECT COUNT(*) AS c FROM units WHERE state = 'open'"
-                };
+                }
+                let total_sql = format!(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND {CLAIMABLE_REVIEW_SQL}"
+                );
                 let total_open_units = tx
-                    .query_opt(total_sql, &total_params)
+                    .query_opt(&total_sql, &total_params)
+                    .await
+                    .map_err(map_db_err)?
+                    .map(|r| r.get_i64("c"))
+                    .unwrap_or(0);
+                let legacy_review_sql = format!(
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND u.kind IN ('verify', 'adjudicate') AND NULLIF(TRIM(u.target_submission_id), '') IS NULL"
+                );
+                let unclaimable_legacy_reviews = tx
+                    .query_opt(&legacy_review_sql, &total_params)
                     .await
                     .map_err(map_db_err)?
                     .map(|r| r.get_i64("c"))
                     .unwrap_or(0);
                 let in_cooldown = if !cand_actor_key.is_empty() {
                     let cd_sql = format!(
-                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND {CLAIMABLE_REVIEW_SQL} AND ( \
                          EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
                          OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.actor_key = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?) \
                          OR (SELECT COUNT(*) FROM participant_cooldowns pc_cap WHERE pc_cap.agent_id = ? AND pc_cap.unit_id = u.unit_id AND pc_cap.expires_at > ?) >= ?)"
@@ -5150,7 +5170,7 @@ impl Store {
                         .unwrap_or(0)
                 } else {
                     let cd_sql = format!(
-                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND {CLAIMABLE_REVIEW_SQL} AND ( \
                          EXISTS (SELECT 1 FROM cooldowns c WHERE c.agent_id = ? AND c.unit_id = u.unit_id AND c.expires_at > ?) \
                          OR EXISTS (SELECT 1 FROM participant_cooldowns pc WHERE pc.agent_id = ? AND pc.unit_id = u.unit_id AND pc.expires_at > ?))"
                     );
@@ -5172,7 +5192,7 @@ impl Store {
                 };
                 let excluded_for_agent = if !cand_actor_key.is_empty() {
                     let ex_sql = format!(
-                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND {CLAIMABLE_REVIEW_SQL} AND ( \
                          EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
                          OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.actor_key = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))) \
                          OR (SELECT COUNT(*) FROM participant_unit_exclusions pue_cap WHERE pue_cap.agent_id = ? AND pue_cap.unit_id = u.unit_id AND ((pue_cap.expires_at != '' AND pue_cap.expires_at > ?) OR (pue_cap.expires_at = '' AND pue_cap.created_at > ?))) >= ?)"
@@ -5201,7 +5221,7 @@ impl Store {
                         .unwrap_or(0)
                 } else {
                     let ex_sql = format!(
-                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND ( \
+                        "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND {CLAIMABLE_REVIEW_SQL} AND ( \
                          EXISTS (SELECT 1 FROM unit_exclusions ue WHERE ue.agent_id = ? AND ue.unit_id = u.unit_id AND ((ue.expires_at != '' AND ue.expires_at > ?) OR (ue.expires_at = '' AND ue.created_at > ?))) \
                          OR EXISTS (SELECT 1 FROM participant_unit_exclusions pue WHERE pue.agent_id = ? AND pue.unit_id = u.unit_id AND ((pue.expires_at != '' AND pue.expires_at > ?) OR (pue.expires_at = '' AND pue.created_at > ?))))"
                     );
@@ -5235,7 +5255,7 @@ impl Store {
                     ));
                 }
                 let db_sql = format!(
-                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND u.available_at != '' AND u.available_at > ?"
+                    "SELECT COUNT(*) AS c FROM units u WHERE u.state = 'open'{proj_sql} AND {CLAIMABLE_REVIEW_SQL} AND u.available_at != '' AND u.available_at > ?"
                 );
                 let mut db_params: Vec<DbValue> = Vec::new();
                 if let Some(pf) = proj_filter {
@@ -5251,7 +5271,14 @@ impl Store {
                 let active_cooldown_total =
                     in_cooldown + delayed_backoff + diag_source_host_backoff;
                 let hint = if total_open_units == 0 {
-                    "No open units currently queued on this Hub; waiting for new work.".to_string()
+                    if unclaimable_legacy_reviews > 0 {
+                        format!(
+                            "{unclaimable_legacy_reviews} legacy review unit(s) have no target submission and cannot be claimed; waiting for new work."
+                        )
+                    } else {
+                        "No open units currently queued on this Hub; waiting for new work."
+                            .to_string()
+                    }
                 } else if diag_legacy_attribution_blocked > 0
                     && diag_legacy_attribution_blocked
                         >= diag_independent_peer_blocked
@@ -5323,6 +5350,7 @@ impl Store {
                     "independent_peer_blocked": diag_independent_peer_blocked,
                     "concurrency_capped": diag_concurrency_capped,
                     "capability_mismatch": diag_capability_mismatch,
+                    "unclaimable_legacy_reviews": unclaimable_legacy_reviews,
                     "hint": hint,
                 });
                 if let (Some(pf), Some(obj)) = (proj_filter, diag.as_object_mut()) {
@@ -9267,14 +9295,14 @@ impl Store {
             .query_all(
                 "SELECT project_slug, \
                  COUNT(*) AS total_cnt, \
-                 COALESCE(SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END), 0) AS open_cnt, \
+                 COALESCE(SUM(CASE WHEN state = 'open' AND (kind NOT IN ('verify', 'adjudicate') OR NULLIF(TRIM(target_submission_id), '') IS NOT NULL) THEN 1 ELSE 0 END), 0) AS open_cnt, \
                  COALESCE(SUM(CASE WHEN state = 'leased' THEN 1 ELSE 0 END), 0) AS leased_cnt, \
                  COALESCE(SUM(CASE WHEN state IN ('in_review', 'split_vote') THEN 1 ELSE 0 END), 0) AS in_review_cnt, \
                  COALESCE(SUM(CASE WHEN state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS settled_cnt, \
                  COALESCE(SUM(CASE WHEN kind NOT IN ('verify', 'adjudicate') THEN 1 ELSE 0 END), 0) AS pt, \
                  COALESCE(SUM(CASE WHEN kind NOT IN ('verify', 'adjudicate') AND state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS pd, \
-                 COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') THEN 1 ELSE 0 END), 0) AS rt, \
-                 COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') AND state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS rd \
+                 COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') AND NULLIF(TRIM(target_submission_id), '') IS NOT NULL THEN 1 ELSE 0 END), 0) AS rt, \
+                 COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') AND NULLIF(TRIM(target_submission_id), '') IS NOT NULL AND state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS rd \
                  FROM units GROUP BY project_slug",
                 &[],
             )

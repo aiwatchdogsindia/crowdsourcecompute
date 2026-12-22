@@ -169,6 +169,10 @@ async fn test_review_units_rejected_in_manifests_and_admin_batches() {
         assert!(invalid.violations[0].contains("target submission"));
         let direct = store.load_project(&project).await.unwrap_err();
         assert_eq!(direct.error, "invalid_manifest");
+        assert_eq!(
+            direct.violations.as_deref(),
+            Some(invalid.violations.as_slice())
+        );
 
         let batch = EnqueueUnitsRequest {
             units: project.units.clone(),
@@ -193,6 +197,21 @@ async fn test_review_units_rejected_in_manifests_and_admin_batches() {
             assert_eq!(err.body["violations"], json!(invalid.violations));
         }
     }
+    // Direct load_project reports all invalid review units in a manifest, not only the first.
+    let mut bad_verify = primary.clone();
+    bad_verify.id = "bad-verify".into();
+    bad_verify.kind = "verify".into();
+    let mut bad_adjudicate = primary.clone();
+    bad_adjudicate.id = "bad-adjudicate".into();
+    bad_adjudicate.kind = "adjudicate".into();
+    project.units = vec![primary.clone(), bad_verify, bad_adjudicate];
+    let multi = store.load_project(&project).await.unwrap_err();
+    assert_eq!(multi.error, "invalid_manifest");
+    let multi_violations = multi.violations.unwrap();
+    assert_eq!(multi_violations.len(), 2);
+    assert!(multi_violations[0].contains("bad-verify"));
+    assert!(multi_violations[1].contains("bad-adjudicate"));
+
     // No valid prefix of a rejected batch should have been inserted.
     project.units = vec![primary];
     assert_eq!(store.load_project(&project).await.unwrap().1, 1);
@@ -215,25 +234,43 @@ async fn test_targetless_review_units_from_older_hubs_are_not_claimable() {
         .register(&reg_req(Some("reviewer"), "Codex", "review-model"))
         .await
         .unwrap();
-    for kind in ["verify", "adjudicate"] {
+    for (kind, target_sql) in [
+        ("verify", "NULL"),
+        ("adjudicate", "NULL"),
+        ("adjudicate", "''"),
+    ] {
         let mut tx = store.db.tx().await.unwrap();
-        tx.execute("UPDATE units SET kind = ?", &[kind.into()])
-            .await
-            .unwrap();
+        tx.execute(
+            &format!("UPDATE units SET kind = ?, target_submission_id = {target_sql}"),
+            &[kind.into()],
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
 
         let poll = worker.claim(&ClaimRequest::default(), None).await.unwrap();
         assert!(poll["lease"].is_null());
+        assert_eq!(poll["total_open_units"], 0);
+        assert_eq!(poll["diagnostics"]["total_open_units"], 0);
+        assert_eq!(poll["diagnostics"]["unclaimable_legacy_reviews"], 1);
+        assert!(poll["diagnostics"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("no target submission"));
         let request = ClaimRequest {
             unit_id: Some(project.units[0].id.clone()),
             ..ClaimRequest::default()
         };
         let targeted = worker.claim(&request, None).await.unwrap();
         assert!(targeted["lease"].is_null());
+        assert_eq!(targeted["total_open_units"], 0);
         assert!(targeted["diagnostics"]["hint"]
             .as_str()
             .unwrap()
             .contains("no target submission"));
+        let summaries = store.get_projects_summary().await.unwrap();
+        assert_eq!(summaries[0]["open_units"], 0);
+        assert_eq!(summaries[0]["reviews_total"], 0);
     }
 }
 
