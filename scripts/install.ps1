@@ -27,7 +27,15 @@ function Download-HttpsOnly {
         $Req.Timeout = 60000
         $Resp = $null
         try {
-            $Resp = [System.Net.HttpWebResponse]$Req.GetResponse()
+            try {
+                $Resp = [System.Net.HttpWebResponse]$Req.GetResponse()
+            } catch [System.Net.WebException] {
+                if ($_.Exception.Response) {
+                    $Resp = [System.Net.HttpWebResponse]$_.Exception.Response
+                } else {
+                    throw
+                }
+            }
             $Code = [int]$Resp.StatusCode
             if ($Code -in 301, 302, 303, 307, 308) {
                 if ($Hop -ge $MaxRedirects) {

@@ -1195,8 +1195,28 @@ pub fn enforce_pg_sslmode_with_flags(
     ))
 }
 
-/// Strip libpq query parameters unrecognized by `sqlx` (such as `channel_binding`).
+/// Strip client-side libpq and connection-pooler query parameters unrecognized by `sqlx`
+/// (which `PgConnectOptions::from_str` otherwise warns on or forwards as PostgreSQL startup GUCs).
 pub fn sanitize_pg_connect_url_for_sqlx(url: &str) -> String {
+    const UNSUPPORTED_SQLX_PG_PARAMS: &[&str] = &[
+        "channel_binding",
+        "uselibpqcompat",
+        "pgbouncer",
+        "connect_timeout",
+        "target_session_attrs",
+        "gssencmode",
+        "krbsrvname",
+        "sslnegotiation",
+        "sslcompression",
+        "sslsni",
+        "keepalives",
+        "keepalives_idle",
+        "keepalives_interval",
+        "keepalives_count",
+        "tcp_user_timeout",
+        "pool_timeout",
+        "connection_limit",
+    ];
     let Some((before_q, rest)) = url.split_once('?') else {
         return url.to_string();
     };
@@ -1205,16 +1225,17 @@ pub fn sanitize_pg_connect_url_for_sqlx(url: &str) -> String {
         None => (rest, None),
     };
     let items = parse_query_items(raw_query);
-    let mut dropped_cb = false;
+    let mut dropped_any = false;
     let mut kept = Vec::with_capacity(items.len());
     for (k, v) in items {
-        if k.eq_ignore_ascii_case("channel_binding") {
-            dropped_cb = true;
+        let low = k.to_ascii_lowercase();
+        if UNSUPPORTED_SQLX_PG_PARAMS.contains(&low.as_str()) {
+            dropped_any = true;
             continue;
         }
         kept.push((k, v));
     }
-    if !dropped_cb {
+    if !dropped_any {
         return url.to_string();
     }
     let frag_part = frag.map(|f| format!("#{f}")).unwrap_or_default();
@@ -2938,6 +2959,14 @@ pub fn decode_pg_numeric_binary(bytes: &[u8]) -> DbValue {
     decode_pg_numeric_text(&decimal)
 }
 
+/// Decode PostgreSQL's 16-byte binary wire format for `UUID` into a canonical hyphenated string.
+pub fn decode_pg_uuid_binary(bytes: &[u8]) -> DbValue {
+    match uuid::Uuid::from_slice(bytes) {
+        Ok(u) => DbValue::Text(u.to_string()),
+        Err(_) => DbValue::Null,
+    }
+}
+
 #[cfg(feature = "postgres")]
 fn pg_row_to_db_row(row: &PgRow) -> DbRow {
     let cols = row.columns();
@@ -2997,6 +3026,39 @@ fn pg_row_to_db_row(row: &PgRow) -> DbRow {
                 },
                 _ => DbValue::Null,
             },
+            "JSON" | "JSONB" => row
+                .try_get::<Option<Value>, _>(idx)
+                .ok()
+                .flatten()
+                .map(|v| DbValue::Text(v.to_string()))
+                .unwrap_or(DbValue::Null),
+            "TIMESTAMPTZ" => row
+                .try_get::<Option<chrono::DateTime<Utc>>, _>(idx)
+                .ok()
+                .flatten()
+                .map(|dt| DbValue::Text(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+                .unwrap_or(DbValue::Null),
+            "TIMESTAMP" => row
+                .try_get::<Option<chrono::NaiveDateTime>, _>(idx)
+                .ok()
+                .flatten()
+                .map(|dt| DbValue::Text(dt.format("%Y-%m-%dT%H:%M:%S").to_string()))
+                .unwrap_or(DbValue::Null),
+            "UUID" => match row.try_get_raw(idx) {
+                Ok(raw) if !raw.is_null() => match raw.format() {
+                    PgValueFormat::Text => raw
+                        .as_str()
+                        .ok()
+                        .map(|s| DbValue::Text(s.to_string()))
+                        .unwrap_or(DbValue::Null),
+                    PgValueFormat::Binary => raw
+                        .as_bytes()
+                        .ok()
+                        .map(decode_pg_uuid_binary)
+                        .unwrap_or(DbValue::Null),
+                },
+                _ => DbValue::Null,
+            },
             _ => {
                 if let Ok(Some(s)) = row.try_get::<Option<String>, _>(idx) {
                     DbValue::Text(s)
@@ -3006,6 +3068,15 @@ fn pg_row_to_db_row(row: &PgRow) -> DbRow {
                     DbValue::Float(f)
                 } else if let Ok(Some(b)) = row.try_get::<Option<bool>, _>(idx) {
                     DbValue::Bool(b)
+                } else if let Ok(raw) = row.try_get_raw(idx) {
+                    if !raw.is_null() && matches!(raw.format(), PgValueFormat::Text) {
+                        raw.as_str()
+                            .ok()
+                            .map(|s| DbValue::Text(s.to_string()))
+                            .unwrap_or(DbValue::Null)
+                    } else {
+                        DbValue::Null
+                    }
                 } else {
                     DbValue::Null
                 }
@@ -3479,7 +3550,7 @@ impl Database {
     pub async fn open_with_config(policy: DbPolicy, config: DbConfig) -> Result<Self, DbError> {
         let db_path = config.db_path.as_deref();
         let database_url = config.database_url.as_deref();
-        let read_only = config.read_only;
+        let read_only = config.read_only || (db_path.is_none() && policy.is_read_only_deployment());
         let require_postgres = config.require_postgres;
 
         if let Some(pages) = config.sqlite_wal_autocheckpoint {

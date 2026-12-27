@@ -3330,7 +3330,7 @@ async fn test_v2_to_v3_schema_upgrade_additive_migration() {
     let store = Store::open(db_path.to_str().unwrap(), "Upgraded Hub")
         .await
         .unwrap();
-    assert_eq!(store.db.schema_version().await, 6);
+    assert_eq!(store.db.schema_version().await, 7);
     let live = store.get_live_snapshot().await.unwrap();
     assert_eq!(live.working_now, 1);
     assert_eq!(live.contributors_online, 1);
@@ -4543,7 +4543,7 @@ async fn test_admin_console_page_serves_html_and_is_linked_from_dashboard() {
         "/admin must send Cache-Control: no-store"
     );
     let body = resp.text().await.unwrap();
-    assert!(body.contains("Load / replace project"));
+    assert!(body.contains("Load / update project"));
     assert!(body.contains("/v1/admin/projects"));
     assert!(body.contains("CSC_ADMIN_TOKEN"));
     assert!(body.contains("Clear token"));

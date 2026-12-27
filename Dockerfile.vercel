@@ -14,7 +14,7 @@ RUN cargo build --release --locked --bin crowdsourcecompute \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libcap2-bin \
+    && apt-get install -y --no-install-recommends ca-certificates curl jq libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

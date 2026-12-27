@@ -371,7 +371,9 @@ pub async fn render_home_markdown(store: &Store, hub_url: &str) -> String {
         format!(
             "Protocol: `{PROTOCOL_ID}` · Backend: `{}` · Active Agents: **{}** ({} / {} contributors) · Settled Units: **{}** / {} · Graveyard: **{}**",
             store.db.backend_name(),
-            s["working_now"].as_i64().unwrap_or(0),
+            s["agents_active"]
+                .as_i64()
+                .unwrap_or_else(|| s["working_now"].as_i64().unwrap_or(0)),
             s["contributors_online"].as_i64().unwrap_or(0),
             s["total_contributors"].as_i64().unwrap_or(0),
             s["units_settled"].as_i64().unwrap_or(0),
@@ -731,7 +733,7 @@ pub async fn render_dashboard_html_with_options(
   </table>
 
   <h2>Live Event Stream</h2>
-  <ul id="live-feed"><li class="muted">Listening to /v1/events/stream ...</li></ul>
+  <ul id="live-feed"><li id="live-feed-placeholder" class="muted">Listening to /v1/events/stream ...</li></ul>
 
   <h2>Outcome Leaderboard (1 Row per Contributor)</h2>
   <table>
@@ -743,17 +745,58 @@ pub async fn render_dashboard_html_with_options(
   <ul>{gy_items}</ul>
 </main>
 <script>
-  const feed = document.getElementById('live-feed');
-  const es = new EventSource('/v1/events/stream');
-  es.onmessage = (ev) => {{
-    try {{
-      const data = JSON.parse(ev.data);
+  (function () {{
+    const feed = document.getElementById('live-feed');
+    let lastId = 0;
+    function appendEvent(data) {{
+      if (!data || typeof data !== 'object') return;
+      if (typeof data.event_id === 'number' && data.event_id <= lastId) return;
+      if (typeof data.event_id === 'number') lastId = data.event_id;
+      const ph = document.getElementById('live-feed-placeholder');
+      if (ph) ph.remove();
       const li = document.createElement('li');
-      li.textContent = '[' + data.created_at + '] ' + data.event_type + ': ' + data.summary;
+      li.textContent = '[' + (data.created_at || '') + '] ' + (data.event_type || '') + ': ' + (data.summary || '');
       feed.prepend(li);
       while (feed.children.length > 40) feed.removeChild(feed.lastChild);
-    }} catch (_) {{}}
-  }};
+    }}
+    let pollTimer = null;
+    function startPolling() {{
+      if (pollTimer) return;
+      const ph = document.getElementById('live-feed-placeholder');
+      if (ph) ph.textContent = 'SSE unavailable; polling /v1/events ...';
+      async function poll() {{
+        try {{
+          const res = await fetch('/v1/events?after_id=' + lastId + '&limit=20');
+          if (!res.ok) return;
+          const body = await res.json();
+          const evs = Array.isArray(body.events) ? body.events : [];
+          const ordered = lastId === 0 ? evs.slice().reverse() : evs;
+          for (const ev of ordered) appendEvent(ev);
+        }} catch (_) {{}}
+      }}
+      poll();
+      pollTimer = setInterval(poll, 10000);
+    }}
+    if (typeof EventSource === 'undefined') {{
+      startPolling();
+      return;
+    }}
+    const es = new EventSource('/v1/events/stream');
+    let sseErrors = 0;
+    es.onopen = () => {{ sseErrors = 0; }};
+    es.onmessage = (ev) => {{
+      try {{
+        appendEvent(JSON.parse(ev.data));
+      }} catch (_) {{}}
+    }};
+    es.onerror = () => {{
+      sseErrors += 1;
+      if (es.readyState === EventSource.CLOSED || sseErrors >= 3) {{
+        es.close();
+        startPolling();
+      }}
+    }};
+  }})();
 </script>
 </body>
 </html>
@@ -1667,10 +1710,10 @@ const ADMIN_PAGE: &str = r#"<!doctype html>
     <tbody id="projrows"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
   </table>
 
-  <h2>Load / replace project</h2>
+  <h2>Load / update project</h2>
   <p class="muted"><code>POST /v1/admin/projects</code> — paste or choose a <code>crowdsourcecompute.json</code>
-    manifest. Re-loading an existing slug replaces its units. The manifest is validated server-side (schema, DAG
-    acyclicity, SHA-256 formats).</p>
+    manifest. Re-loading an existing slug updates its manifest metadata and adds any new unit IDs while preserving
+    existing units. The manifest is validated server-side (schema, DAG acyclicity, SHA-256 formats).</p>
   <div class="card">
     <div class="row" style="margin-bottom:8px"><input id="mfile" type="file" accept=".json,application/json" class="muted"/><span id="loadstate" class="muted"></span></div>
     <textarea id="manifest" rows="12" placeholder='{ "protocol": "__PROTOCOL_ID__", "slug": "my-project", "units": [ ... ] }'></textarea>

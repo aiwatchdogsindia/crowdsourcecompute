@@ -127,6 +127,7 @@ pub fn validate_manifest(
             }
         }
     }
+    let mut defined_stages: HashSet<String> = HashSet::new();
     if prof == "staged_pipeline" {
         if manifest.verification.stages.is_empty() {
             violations
@@ -147,6 +148,8 @@ pub fn validate_manifest(
                     violations.push(format!(
                         "duplicate verification.stages stage name '{sname}'"
                     ));
+                } else {
+                    defined_stages.insert(sname.to_string());
                 }
                 if !UNIT_KINDS.contains(&st.kind.as_str())
                     || matches!(st.kind.as_str(), "verify" | "adjudicate")
@@ -244,6 +247,13 @@ pub fn validate_manifest(
         }
     }
 
+    if manifest.policies.max_artifact_bytes == 0 {
+        violations.push("policies.max_artifact_bytes must be greater than 0".to_string());
+    }
+    if manifest.policies.allowed_transports.is_empty() {
+        violations
+            .push("policies.allowed_transports must contain at least one transport".to_string());
+    }
     for t in &manifest.policies.allowed_transports {
         if !TRANSPORTS.contains(&t.as_str()) {
             violations.push(format!("invalid policies.allowed_transports entry '{t}'"));
@@ -255,6 +265,15 @@ pub fn validate_manifest(
                 "invalid policies.forbidden_code_patterns[{idx}] regex '{pat}': {err}"
             ));
         }
+    }
+    if manifest.lease_defaults.initial_ttl_s <= 0 {
+        violations.push("lease_defaults.initial_ttl_s must be greater than 0".to_string());
+    }
+    if manifest.lease_defaults.beat_extend_s <= 0 {
+        violations.push("lease_defaults.beat_extend_s must be greater than 0".to_string());
+    }
+    if manifest.lease_defaults.max_duration_s <= 0 {
+        violations.push("lease_defaults.max_duration_s must be greater than 0".to_string());
     }
 
     let mut seen_ids = HashSet::new();
@@ -273,6 +292,20 @@ pub fn validate_manifest(
                 u.id, u.difficulty
             ));
         }
+        if u.estimated_tokens < 0 {
+            violations.push(format!("unit '{}' estimated_tokens must be >= 0", u.id));
+        }
+        if prof == "staged_pipeline" && !defined_stages.is_empty() {
+            if let Some(ref raw_stage) = u.stage {
+                let st = raw_stage.trim();
+                if st.is_empty() || !defined_stages.contains(st) {
+                    violations.push(format!(
+                        "unit '{}' stage '{}' does not reference a defined verification.stages entry",
+                        u.id, st
+                    ));
+                }
+            }
+        }
         let ulen = u.title.trim().len();
         if !(5..=200).contains(&ulen) {
             violations.push(format!("unit '{}' title must be 5-200 chars", u.id));
@@ -282,12 +315,20 @@ pub fn validate_manifest(
             violations.push(format!("unit '{}' instructions must be 5-8000 chars", u.id));
         }
         for (j, inp) in u.inputs.iter().enumerate() {
-            if inp.name.trim().is_empty() {
-                violations.push(format!("unit '{}' inputs[{j}].name is required", u.id));
+            if !crate::verifiers::is_safe_input_name(&inp.name) {
+                violations.push(format!(
+                    "unit '{}' inputs[{j}].name must be a safe relative filename without path traversal",
+                    u.id
+                ));
             }
             if let Some(ref raw_url) = inp.url {
                 let trimmed_url = raw_url.trim();
-                if !trimmed_url.is_empty() && !is_safe_fetch_url(trimmed_url) {
+                if trimmed_url.is_empty() {
+                    violations.push(format!(
+                        "unit '{}' inputs[{j}].url must not be empty when specified",
+                        u.id
+                    ));
+                } else if !is_safe_fetch_url(trimmed_url) {
                     violations.push(format!(
                         "unit '{}' inputs[{j}].url is not a safe public HTTP(S) URL",
                         u.id
@@ -314,9 +355,14 @@ pub fn validate_manifest(
     }
 
     if let Some(dir) = base_dir {
-        manifest.base_dir = dir
+        let effective_dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        manifest.base_dir = effective_dir
             .canonicalize()
-            .unwrap_or_else(|_| dir.to_path_buf())
+            .unwrap_or_else(|_| effective_dir.to_path_buf())
             .to_string_lossy()
             .to_string();
     } else {

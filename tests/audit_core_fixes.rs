@@ -852,7 +852,7 @@ async fn audit_f06_pre_v4_schema_upgrade_without_priority_score_or_expires_at() 
     let store = Store::open(db_path.to_str().unwrap(), "Upgraded Pre-v4 Hub")
         .await
         .expect("pre-v4 upgrade must succeed without no-such-column errors");
-    assert_eq!(store.db.schema_version().await, 6);
+    assert_eq!(store.db.schema_version().await, 7);
 
     // Verify newly migrated columns, tables, and indexes exist
     let reader = store.db.read().await;
