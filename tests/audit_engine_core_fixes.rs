@@ -1060,7 +1060,7 @@ async fn core_f07_sse_empty_table_forward_poll_and_out_of_order_event_one() {
         .unwrap();
     let broker = store.sse.clone();
     let guard = broker.acquire_slot("198.51.100.1", false).unwrap();
-    let mut stream = Box::pin(broker.stream(guard, None));
+    let mut stream = std::pin::pin!(broker.stream(guard, None));
 
     // Give the spawned stream task a moment to complete its empty initial snapshot.
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1104,7 +1104,7 @@ async fn core_f07_sse_empty_table_forward_poll_and_out_of_order_event_one() {
         .unwrap();
     let broker2 = store2.sse.clone();
     let guard2 = broker2.acquire_slot("198.51.100.2", false).unwrap();
-    let mut stream2 = Box::pin(broker2.stream(guard2, None));
+    let mut stream2 = std::pin::pin!(broker2.stream(guard2, None));
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     broker2.publish(json!({

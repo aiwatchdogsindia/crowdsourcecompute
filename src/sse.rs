@@ -1192,7 +1192,7 @@ mod tests {
 
         let guard = broker.acquire_slot("127.0.0.10", false).unwrap();
         assert_eq!(broker.slot_counts(), (1, 1));
-        let _stream = Box::pin(broker.stream(guard, None));
+        let _stream = std::pin::pin!(broker.stream(guard, None));
 
         // Let the producer task subscribe to the broadcast channel before flooding it.
         tokio::time::sleep(Duration::from_millis(40)).await;
