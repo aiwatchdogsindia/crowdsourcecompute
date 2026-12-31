@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::process::Command;
 use uuid::Uuid;
+mod input_cache;
+use input_cache::Cache as InputCache;
 
 /// Maximum byte size fetched for a single input or fingerprint URL (default 64 MiB).
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
@@ -1464,6 +1466,16 @@ pub async fn materialize_claim_bundle_with_options(
     allow_loopback: bool,
     max_fetch_bytes: usize,
 ) -> Result<Value, WorkerError> {
+    materialize_bundle(claimed, bundle_dir, allow_loopback, max_fetch_bytes, None).await
+}
+
+async fn materialize_bundle(
+    claimed: &Value,
+    bundle_dir: &Path,
+    allow_loopback: bool,
+    max_fetch_bytes: usize,
+    cache: Option<InputCache>,
+) -> Result<Value, WorkerError> {
     if let Ok(meta) = std::fs::symlink_metadata(bundle_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(WorkerError::Other(format!(
@@ -1478,15 +1490,20 @@ pub async fn materialize_claim_bundle_with_options(
     let inputs_dir = bundle_dir.join("inputs");
     let unit_inputs = parse_unit_inputs_strict(&unit)?;
 
-    let fetched = fetch_and_verify_inputs_with_options(
+    let (fetched, provenance) = fetch_inputs(
         &unit_inputs,
         &inputs_dir,
         allow_loopback,
         max_fetch_bytes,
+        cache,
     )
     .await?;
 
     let unit_path = bundle_dir.join("unit.json");
+    write_file_no_symlink(
+        &bundle_dir.join("input_provenance.json"),
+        &serde_json::to_vec_pretty(&provenance).map_err(|e| WorkerError::Other(e.to_string()))?,
+    )?;
     let gy_path = bundle_dir.join("graveyard.json");
     let tpl_path = bundle_dir.join("submission_template.json");
 
@@ -2335,6 +2352,21 @@ pub async fn fetch_and_verify_inputs_with_options(
     allow_loopback: bool,
     max_fetch_bytes: usize,
 ) -> Result<HashMap<String, PathBuf>, WorkerError> {
+    Ok(
+        fetch_inputs(inputs, dest_dir, allow_loopback, max_fetch_bytes, None)
+            .await?
+            .0,
+    )
+}
+
+async fn fetch_inputs(
+    inputs: &[UnitInput],
+    dest_dir: &Path,
+    allow_loopback: bool,
+    max_fetch_bytes: usize,
+    cache: Option<InputCache>,
+) -> Result<(HashMap<String, PathBuf>, Vec<Value>), WorkerError> {
+    let mut provenance = Vec::new();
     if let Ok(meta) = std::fs::symlink_metadata(dest_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(WorkerError::Other(format!(
@@ -2393,6 +2425,10 @@ pub async fn fetch_and_verify_inputs_with_options(
                 }
             }
             write_file_no_symlink(&target_path, bytes)?;
+            provenance.push(
+                json!({"name":name, "via":"inline", "sha256":sha256_hex(bytes),
+                "bytes":bytes.len(), "verified_at":chrono::Utc::now()}),
+            );
             used_names.insert(name.clone());
             out.insert(name, target_path);
         } else if let Some(ref url) = inp.url {
@@ -2443,12 +2479,27 @@ pub async fn fetch_and_verify_inputs_with_options(
                 sanitize_terminal_text(&name, 80),
                 sanitize_terminal_text(&host_disp, 80)
             );
-            let fetch_res =
+            let entry = match (&cache, &inp.sha256) {
+                (Some(cache), Some(digest)) => cache.entry(url, digest, allow_loopback).await,
+                _ => None,
+            };
+            let cached = match (&entry, &inp.sha256) {
+                (Some(entry), Some(digest)) => {
+                    entry.copy_hit(&mut tmp_file, digest, max_fetch_bytes)?
+                }
+                _ => false,
+            };
+            let (size, actual_sha) = if cached {
+                let size = tmp_file
+                    .metadata()
+                    .map_err(|e| WorkerError::Other(e.to_string()))?
+                    .len();
+                (size as usize, inp.sha256.clone().unwrap())
+            } else {
                 safe_fetch_streaming(url, allow_loopback, max_fetch_bytes, Some(&mut tmp_file))
-                    .await;
+                    .await?
+            };
             drop(tmp_file);
-
-            let (_nbytes, actual_sha) = fetch_res?;
 
             if let Some(ref expected) = inp.sha256 {
                 if actual_sha != *expected {
@@ -2463,6 +2514,12 @@ pub async fn fetch_and_verify_inputs_with_options(
                         "Refusing to overwrite symlink/directory at {}",
                         target_path.display()
                     )));
+                }
+            }
+            if !cached {
+                if let Some(entry) = &entry {
+                    // Cache storage is best effort once the task input is verified.
+                    let _ = entry.store(&tmp_path, size as u64).await;
                 }
             }
             let rename_res = match std::fs::rename(&tmp_path, &target_path) {
@@ -2482,13 +2539,17 @@ pub async fn fetch_and_verify_inputs_with_options(
                 )));
             }
             tmp_guard.disarm();
+            provenance.push(
+                json!({"name":name, "url":url, "sha256":actual_sha, "bytes":size,
+                "via":if cached {"cache"} else {"download"}, "verified_at":chrono::Utc::now()}),
+            );
             used_names.insert(name.clone());
             out.insert(name, target_path);
         } else {
             continue;
         }
     }
-    Ok(out)
+    Ok((out, provenance))
 }
 
 #[derive(Clone)]
@@ -3550,11 +3611,12 @@ pub async fn run_worker_loop_with_attribution(
             }
         };
 
-        match fetch_and_verify_inputs_with_options(
+        match fetch_inputs(
             &unit_inputs,
             &inputs_dir,
             allow_loopback,
             max_fetch_bytes,
+            InputCache::configured(&loop_client),
         )
         .await
         {
@@ -4320,11 +4382,12 @@ async fn claim_and_materialize_relentless_inner(
                 client.disconnect_best_effort(false).await;
                 return Ok(json!({ "lease": Value::Null, "unit": Value::Null, "interrupted": true }));
             }
-            res = materialize_claim_bundle_with_options(
+            res = materialize_bundle(
                 &v,
                 &target_dir,
                 allow_loopback,
                 max_fetch_bytes,
+                InputCache::configured(client),
             ) => res,
         };
 
