@@ -13,116 +13,6 @@ pub(super) struct Cache {
     scope: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::{fetch_inputs, UnitInput};
-    use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-
-    #[tokio::test]
-    async fn five_workers_fetch_once_and_repair_corruption() {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counter = requests.clone();
-        let app = axum::Router::new().route(
-            "/data",
-            axum::routing::get(move || {
-                let counter = counter.clone();
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    "evidence"
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/data", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
-        let digest = sha256_hex(b"evidence");
-        let make_cache = || Cache {
-            root: root.path().join("cache"),
-            scope: "test".into(),
-            budget: 8,
-        };
-        let input = UnitInput {
-            name: "data".into(),
-            url: Some(url.clone()),
-            sha256: Some(digest.clone()),
-            inline_text: None,
-        };
-        let run = |worker: usize| {
-            let dir = root.path().join(worker.to_string());
-            let input = input.clone();
-            let cache = make_cache();
-            async move {
-                fetch_inputs(&[input], &dir, true, 100, Some(cache))
-                    .await
-                    .unwrap()
-            }
-        };
-        futures_util::future::join_all((0..5).map(run)).await;
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        fs::write(root.path().join("0/data"), b"edited").unwrap();
-        assert_eq!(fs::read(root.path().join("1/data")).unwrap(), b"evidence");
-        let cache = make_cache();
-        let entry = cache.entry(&url, &digest, true).await.unwrap();
-        fs::write(&entry.path, b"tampered").unwrap();
-        drop(entry);
-        assert_eq!(run(5).await.1[0]["via"], "download");
-        assert_eq!(requests.load(Ordering::SeqCst), 2);
-        assert_eq!(run(6).await.1[0]["via"], "cache");
-        // Force the cache staging write to fail after a verified download.
-        let entry = cache.entry(&url, &digest, true).await.unwrap();
-        fs::remove_file(&entry.path).unwrap();
-        drop(entry);
-        fs::create_dir(cache.root.join("admission.partial")).unwrap();
-        assert_eq!(run(7).await.1[0]["via"], "download");
-        assert_eq!(fs::read(root.path().join("7/data")).unwrap(), b"evidence");
-        assert!(cache
-            .entry(&format!("{url}?token=example"), &digest, true)
-            .await
-            .is_none());
-        assert!(cache.entry(&url, &digest, false).await.is_none());
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn admission_recovers_staging_and_evicts_within_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache {
-            root: dir.path().join("cache"),
-            scope: "test".into(),
-            budget: 4,
-        };
-        let source = dir.path().join("source");
-        fs::write(&source, b"data").unwrap();
-        let digest = sha256_hex(b"data");
-        let first = cache
-            .entry("https://example.org/one", &digest, false)
-            .await
-            .unwrap();
-        first.store(&source, 4).await.unwrap();
-        let old = first.path.clone();
-        drop(first);
-        let second = cache
-            .entry("https://example.org/two", &digest, false)
-            .await
-            .unwrap();
-        fs::write(cache.root.join("admission.partial"), b"unfinished").unwrap();
-        second.store(&source, 4).await.unwrap();
-        assert!(!old.exists());
-        assert_eq!(fs::read(&second.path).unwrap(), b"data");
-        assert!(!cache.root.join("admission.partial").exists());
-        let third = cache.entry("https://example.org/three", &digest, false);
-        drop(second);
-        let third = third.await.unwrap();
-        third.store(&source, 5).await.unwrap();
-        assert!(!third.path.exists());
-    }
-}
-
 fn worker_error(err: io::Error) -> WorkerError {
     WorkerError::Other(format!("Verified input cache: {err}"))
 }
@@ -328,5 +218,115 @@ impl Entry<'_> {
             let _ = fs::remove_file(stage);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{fetch_inputs, UnitInput};
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    async fn five_workers_fetch_once_and_repair_corruption() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let app = axum::Router::new().route(
+            "/data",
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    "evidence"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/data", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let digest = sha256_hex(b"evidence");
+        let make_cache = || Cache {
+            root: root.path().join("cache"),
+            scope: "test".into(),
+            budget: 8,
+        };
+        let input = UnitInput {
+            name: "data".into(),
+            url: Some(url.clone()),
+            sha256: Some(digest.clone()),
+            inline_text: None,
+        };
+        let run = |worker: usize| {
+            let dir = root.path().join(worker.to_string());
+            let input = input.clone();
+            let cache = make_cache();
+            async move {
+                fetch_inputs(&[input], &dir, true, 100, Some(cache))
+                    .await
+                    .unwrap()
+            }
+        };
+        futures_util::future::join_all((0..5).map(run)).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        fs::write(root.path().join("0/data"), b"edited").unwrap();
+        assert_eq!(fs::read(root.path().join("1/data")).unwrap(), b"evidence");
+        let cache = make_cache();
+        let entry = cache.entry(&url, &digest, true).await.unwrap();
+        fs::write(&entry.path, b"tampered").unwrap();
+        drop(entry);
+        assert_eq!(run(5).await.1[0]["via"], "download");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(run(6).await.1[0]["via"], "cache");
+        // Force the cache staging write to fail after a verified download.
+        let entry = cache.entry(&url, &digest, true).await.unwrap();
+        fs::remove_file(&entry.path).unwrap();
+        drop(entry);
+        fs::create_dir(cache.root.join("admission.partial")).unwrap();
+        assert_eq!(run(7).await.1[0]["via"], "download");
+        assert_eq!(fs::read(root.path().join("7/data")).unwrap(), b"evidence");
+        assert!(cache
+            .entry(&format!("{url}?token=example"), &digest, true)
+            .await
+            .is_none());
+        assert!(cache.entry(&url, &digest, false).await.is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn admission_recovers_staging_and_evicts_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            root: dir.path().join("cache"),
+            scope: "test".into(),
+            budget: 4,
+        };
+        let source = dir.path().join("source");
+        fs::write(&source, b"data").unwrap();
+        let digest = sha256_hex(b"data");
+        let first = cache
+            .entry("https://example.org/one", &digest, false)
+            .await
+            .unwrap();
+        first.store(&source, 4).await.unwrap();
+        let old = first.path.clone();
+        drop(first);
+        let second = cache
+            .entry("https://example.org/two", &digest, false)
+            .await
+            .unwrap();
+        fs::write(cache.root.join("admission.partial"), b"unfinished").unwrap();
+        second.store(&source, 4).await.unwrap();
+        assert!(!old.exists());
+        assert_eq!(fs::read(&second.path).unwrap(), b"data");
+        assert!(!cache.root.join("admission.partial").exists());
+        let third = cache.entry("https://example.org/three", &digest, false);
+        drop(second);
+        let third = third.await.unwrap();
+        third.store(&source, 5).await.unwrap();
+        assert!(!third.path.exists());
     }
 }
