@@ -312,6 +312,17 @@ cargo test --all-targets
 cargo build --release
 ```
 
+## Worker input cache
+
+The claim and worker-loop commands share verified, digest-pinned remote inputs across
+workers using the same hub and credential on one device. Each task gets its own copy.
+Claim bundles record the source URL, digest, byte count, verification time and retrieval
+method in `input_provenance.json`. URLs with query strings or fragments bypass the cache.
+
+The per-user cache defaults to 512 MiB. Set `CSC_INPUT_CACHE_BYTES` to change that budget,
+`CSC_INPUT_CACHE_DIR` to choose an absolute cache directory, or `CSC_BYPASS_INPUT_CACHE=1`
+to download directly. On admission the client evicts oldest unused entries first.
+
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
