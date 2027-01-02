@@ -1,7 +1,7 @@
 #!/bin/sh
 # Standalone SHA-256-verified installer for CrowdsourceCompute CLI (crowdsourcecompute/1.0).
 # Requires ZERO Rust, ZERO Python, and NO sudo:
-#   curl -fsSL https://crowdsourcecompute.com/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/aiwatchdogsindia/crowdsourcecompute/main/scripts/install.sh | sh
 set -eu
 
 REPO="${CSC_REPO:-aiwatchdogsindia/crowdsourcecompute}"

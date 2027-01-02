@@ -105,7 +105,7 @@ impl DeskError {
 }
 
 const PG_CSC_SCHEMA_ADVISORY_LOCK_KEY: i64 = 74_829_101;
-const CSC_SCHEMA_VERSION: i64 = 6;
+const CSC_SCHEMA_VERSION: i64 = 7;
 const MAX_PARTICIPANT_COOLDOWNS_PER_ACCOUNT_UNIT: i64 = 3;
 const MAX_PARTICIPANT_EXCLUSIONS_PER_ACCOUNT_UNIT: i64 = 2;
 
@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS units (
     program TEXT NOT NULL DEFAULT 'main',
     title TEXT NOT NULL,
     instructions TEXT NOT NULL,
-    estimated_tokens INTEGER NOT NULL DEFAULT 100000,
+    estimated_tokens BIGINT NOT NULL DEFAULT 100000,
     depends_on_json TEXT NOT NULL DEFAULT '[]',
     inputs_json TEXT NOT NULL DEFAULT '[]',
     constraints_json TEXT NOT NULL DEFAULT '{}',
@@ -380,8 +380,8 @@ CREATE INDEX IF NOT EXISTS idx_recovery_challenges_handle_exp ON recovery_challe
 
 CREATE TABLE IF NOT EXISTS rate_limit_buckets (
     bucket_key TEXT PRIMARY KEY,
-    window_start INTEGER NOT NULL,
-    window_end INTEGER NOT NULL,
+    window_start BIGINT NOT NULL,
+    window_end BIGINT NOT NULL,
     count INTEGER NOT NULL
 );
 
@@ -486,6 +486,16 @@ fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rngs::OsRng.fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+fn tail_suffix(s: &str, count: usize) -> &str {
+    if count == 0 {
+        return "";
+    }
+    match s.char_indices().rev().nth(count - 1) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
 }
 
 fn map_db_err(e: DbError) -> DeskError {
@@ -814,7 +824,7 @@ async fn fetch_streaming_capped_text_with_accept(
         .build()
         .map_err(|e| DeskError::new(500, "http_client_error", e.to_string()))?;
 
-    let mut req = http.get(url);
+    let mut req = http.get(parsed.as_str());
     if let Some(acc) = accept_header {
         req = req.header("Accept", acc);
     }
@@ -1067,17 +1077,11 @@ impl Store {
         hub_name: impl Into<String>,
         crypto: CryptoPolicy,
     ) -> Result<Self, String> {
-        if !db.is_read_only() {
-            if db.schema_version().await < CSC_SCHEMA_VERSION {
-                Self::bootstrap_schema(&db)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ = db.enforce_sqlite_sidecar_permissions();
-            } else {
-                Self::ensure_additive_columns(&db)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+        if !db.is_read_only() && db.schema_version().await < CSC_SCHEMA_VERSION {
+            Self::bootstrap_schema(&db)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = db.enforce_sqlite_sidecar_permissions();
         }
         let sse = SseBroker::new(db.clone());
         Ok(Self {
@@ -1209,12 +1213,6 @@ impl Store {
         Ok(())
     }
 
-    async fn ensure_additive_columns(db: &Database) -> Result<(), DbError> {
-        let mut tx = db.tx_no_bump().await?;
-        Self::migrate_recovery_challenges_and_indexes_tx(&mut tx).await?;
-        tx.commit().await
-    }
-
     async fn bootstrap_schema(db: &Database) -> Result<(), DbError> {
         let mut tx = db.tx().await?;
         if tx.is_postgres() {
@@ -1271,12 +1269,38 @@ impl Store {
             tx.execute(idx_sql, &[]).await?;
         }
         Self::migrate_recovery_challenges_and_indexes_tx(&mut tx).await?;
+        if tx.is_postgres() {
+            // Upgrade 32-bit INTEGER columns to 64-bit BIGINT on pre-v7 PostgreSQL databases
+            // only when they are still `integer`, avoiding redundant table rewrites.
+            for (table, col) in [
+                ("units", "estimated_tokens"),
+                ("rate_limit_buckets", "window_start"),
+                ("rate_limit_buckets", "window_end"),
+            ] {
+                let needs_bigint = tx
+                    .query_opt(
+                        "SELECT 1 AS ok FROM information_schema.columns \
+                         WHERE table_schema = current_schema() AND table_name = ? \
+                         AND column_name = ? AND data_type = 'integer' LIMIT 1",
+                        &[DbValue::from(table), DbValue::from(col)],
+                    )
+                    .await?
+                    .is_some();
+                if needs_bigint {
+                    tx.execute(
+                        &format!("ALTER TABLE {table} ALTER COLUMN {col} TYPE BIGINT"),
+                        &[],
+                    )
+                    .await?;
+                }
+            }
+        }
         let now_s = iso_utc(utc_now());
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
             &[
                 DbValue::Int(CSC_SCHEMA_VERSION),
-                DbValue::from("crowdsourcecompute_v6_host_backoff_and_perf_indexes"),
+                DbValue::from("crowdsourcecompute_v7_recovery_pk_and_bigint_columns"),
                 DbValue::from(now_s),
             ],
         )
@@ -3193,6 +3217,16 @@ impl Store {
             }
         };
 
+        let canon_key = canonical_handle_key(&handle);
+        let lock_key = if canon_key.is_empty() {
+            handle.as_str()
+        } else {
+            canon_key.as_str()
+        };
+        tx.pg_advisory_xact_lock("reg_handle", lock_key)
+            .await
+            .map_err(map_db_err)?;
+
         let existing_row = tx
             .query_opt(
                 "SELECT agent_id, handle, pseudonym, verified, verify_challenge, token_hash, revoked FROM agents WHERE handle = ?",
@@ -3212,16 +3246,7 @@ impl Store {
         // Canonical separator-collapsed collision check (`piyush-bodaa` vs `piyushbodaa`) scoped
         // to the SAME client network (`ip_hash`): blocks accidental same-user multi-agent splits
         // without locking out different humans on GitHub (`john-smith` vs `johnsmith`) or enabling squatting.
-        let canon_key = canonical_handle_key(&handle);
         if !canon_key.is_empty() && !ip_hash.is_empty() {
-            if tx.is_postgres() {
-                let lock_hex = sha256_hex(format!("csc-canon-handle:{canon_key}").as_bytes());
-                let lock_key = i64::from_str_radix(&lock_hex[..15], 16).unwrap_or(1);
-                let _ = tx
-                    .query_opt("SELECT pg_advisory_xact_lock(?)", &[DbValue::Int(lock_key)])
-                    .await
-                    .map_err(map_db_err)?;
-            }
             if let Some(dup_row) = tx
                 .query_opt(
                     "SELECT handle FROM agents WHERE REPLACE(REPLACE(LOWER(handle), '-', ''), '_', '') = ? AND revoked = 0 AND ip_hash = ? LIMIT 1",
@@ -3277,7 +3302,17 @@ impl Store {
             ],
         )
         .await
-        .map_err(map_db_err)?;
+        .map_err(|e| {
+            if e.is_integrity() {
+                DeskError::new(
+                    409,
+                    "handle_already_registered",
+                    format!("Handle '{handle}' is already registered; reuse your saved token or recover via POST /v1/agents/recover/challenge."),
+                )
+            } else {
+                map_db_err(e)
+            }
+        })?;
         let eff_instance_id = Self::upsert_agent_instance_register(
             &mut tx,
             &eff_instance_id,
@@ -4478,11 +4513,16 @@ impl Store {
             ));
         }
         let cand_actor_key = participant_actor_key(&eff_harness, &eff_model);
+        let now_dt = utc_now();
+        let now_s = iso_utc(now_dt);
 
         let active_leases: Vec<LeaseRow> = tx
             .query_all(
-                "SELECT * FROM leases WHERE agent_id = ? AND status = 'active' ORDER BY issued_at DESC",
-                &[DbValue::from(agent.agent_id.as_str())],
+                "SELECT * FROM leases WHERE agent_id = ? AND status = 'active' AND expires_at > ? ORDER BY issued_at DESC",
+                &[
+                    DbValue::from(agent.agent_id.as_str()),
+                    DbValue::from(now_s.as_str()),
+                ],
             )
             .await
             .map_err(map_db_err)?
@@ -4508,6 +4548,9 @@ impl Store {
                             .map_err(map_db_err)?
                         {
                             let u = db_row_to_unit(&u_row);
+                            if TERMINAL_UNIT_STATES.contains(&u.state.as_str()) {
+                                continue;
+                            }
                             let gy = Self::get_graveyard_context(
                                 &mut tx,
                                 &u.project_slug,
@@ -4515,6 +4558,7 @@ impl Store {
                                 &u.unit_id,
                             )
                             .await?;
+                            tx.set_bump_generation(false);
                             tx.commit().await.map_err(map_db_err)?;
                             return Ok(json!({
                                 "lease": lease_to_json(al),
@@ -4560,8 +4604,6 @@ impl Store {
                 .or_insert(0) += 1;
         }
 
-        let now_dt = utc_now();
-        let now_s = iso_utc(now_dt);
         let legacy_excl_cutoff = iso_utc(now_dt - Duration::hours(24));
 
         let sort_tier_expr = if req.prefer_verify {
@@ -5649,24 +5691,61 @@ impl Store {
             ));
         }
 
+        // Enforce canonical `units -> leases` lock ordering on PostgreSQL before any lease write
+        // to prevent 40P01 AB-BA deadlocks with `expire_stale_leases` / `commit_submission` / `release_lease`.
+        let unit_select_sql = if tx.is_postgres() {
+            "SELECT * FROM units WHERE unit_id = ? FOR UPDATE"
+        } else {
+            "SELECT * FROM units WHERE unit_id = ?"
+        };
         let unit = tx
-            .query_opt(
-                "SELECT * FROM units WHERE unit_id = ?",
-                &[DbValue::from(lease.unit_id.as_str())],
-            )
+            .query_opt(unit_select_sql, &[DbValue::from(lease.unit_id.as_str())])
             .await
             .map_err(map_db_err)?
             .map(|r| db_row_to_unit(&r));
+
+        // Re-read lease state under the `units` row lock so concurrent settlement/withdrawal is visible.
+        let lease = tx
+            .query_opt(
+                "SELECT * FROM leases WHERE lease_id = ?",
+                &[DbValue::from(lease_id)],
+            )
+            .await
+            .map_err(map_db_err)?
+            .map(|r| db_row_to_lease(&r))
+            .unwrap_or(lease);
 
         let unit_terminal = unit
             .as_ref()
             .map(|u| TERMINAL_UNIT_STATES.contains(&u.state.as_str()))
             .unwrap_or(false);
 
-        if lease.status == "withdrawn" || unit_terminal {
+        if lease.status != "active" {
+            let is_withdrawn = lease.status == "withdrawn";
+            tx.set_bump_generation(false);
+            tx.commit().await.map_err(map_db_err)?;
+            return Err(DeskError::new(
+                410,
+                "lease_ended",
+                if is_withdrawn {
+                    "Unit was settled or withdrawn; stop work immediately and claim the next unit."
+                        .to_string()
+                } else {
+                    format!("Lease is no longer active (status={}).", lease.status)
+                },
+            )
+            .with_withdrawn(is_withdrawn)
+            .with_extra("lease_status", json!(lease.status))
+            .with_extra(
+                "unit_state",
+                json!(unit.map(|u| u.state).unwrap_or_else(|| "withdrawn".into())),
+            ));
+        }
+
+        if unit_terminal {
             let now_s = iso_utc(utc_now());
             tx.execute(
-                "UPDATE leases SET status = 'withdrawn' WHERE lease_id = ?",
+                "UPDATE leases SET status = 'withdrawn' WHERE lease_id = ? AND status = 'active'",
                 &[DbValue::from(lease_id)],
             )
             .await
@@ -5685,42 +5764,34 @@ impl Store {
             ));
         }
 
-        if lease.status != "active" {
-            tx.commit().await.map_err(map_db_err)?;
-            return Err(DeskError::new(
-                410,
-                "lease_ended",
-                format!("Lease is no longer active (status={}).", lease.status),
-            )
-            .with_withdrawn(false)
-            .with_extra("lease_status", json!(lease.status)));
-        }
-
         let proj = Self::get_manifest_tx(&mut tx, &lease.project_slug).await?;
         let now_dt = utc_now();
         let now_s = iso_utc(now_dt);
         let hard_dt = parse_iso(&lease.hard_deadline_at).unwrap_or(now_dt);
         if now_dt >= hard_dt {
-            tx.execute(
-                "UPDATE leases SET status = 'expired' WHERE lease_id = ? AND status = 'active'",
-                &[DbValue::from(lease_id)],
-            )
-            .await
-            .map_err(map_db_err)?;
-            Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await?;
-            tx.execute(
-                "UPDATE units SET state = 'open', updated_at = ? \
-                 WHERE unit_id = ? AND state = 'leased' \
-                 AND NOT EXISTS (SELECT 1 FROM leases WHERE unit_id = ? AND status = 'active' AND expires_at > ?)",
-                &[
-                    DbValue::from(now_s.as_str()),
-                    DbValue::from(lease.unit_id.as_str()),
-                    DbValue::from(lease.unit_id.as_str()),
-                    DbValue::from(now_s.as_str()),
-                ],
-            )
-            .await
-            .map_err(map_db_err)?;
+            let exp_updated = tx
+                .execute(
+                    "UPDATE leases SET status = 'expired' WHERE lease_id = ? AND status = 'active'",
+                    &[DbValue::from(lease_id)],
+                )
+                .await
+                .map_err(map_db_err)?;
+            if exp_updated == 1 {
+                Self::clear_instance_for_lease(&mut tx, lease_id, &now_s).await?;
+                tx.execute(
+                    "UPDATE units SET state = 'open', updated_at = ? \
+                     WHERE unit_id = ? AND state = 'leased' \
+                     AND NOT EXISTS (SELECT 1 FROM leases WHERE unit_id = ? AND status = 'active' AND expires_at > ?)",
+                    &[
+                        DbValue::from(now_s.as_str()),
+                        DbValue::from(lease.unit_id.as_str()),
+                        DbValue::from(lease.unit_id.as_str()),
+                        DbValue::from(now_s.as_str()),
+                    ],
+                )
+                .await
+                .map_err(map_db_err)?;
+            }
             tx.commit().await.map_err(map_db_err)?;
             return Err(DeskError::new(
                 410,
@@ -7401,7 +7472,7 @@ impl Store {
                 }
                 Self::withdraw_other_leases(&mut tx, &prep.unit_id, effective_lease_id.as_deref())
                     .await?;
-                let suffix = &sub_id[sub_id.len().saturating_sub(4)..];
+                let suffix = tail_suffix(&sub_id, 4);
                 let v_prio = compute_priority_for(&prep.proj, "verify", &unit.difficulty, 0);
                 for slot in 1..=quorum_size {
                     let v_uid = format!("verify-{}-{suffix}-{slot}", prep.unit_id);
@@ -7741,7 +7812,7 @@ impl Store {
             .execute(
                 "UPDATE units SET state = ?, updated_at = ? \
                  WHERE unit_id = ? \
-                 AND state NOT IN ('accepted', 'refuted', 'cleared', 'exhausted', 'disputed', 'quarantined', 'withdrawn')",
+                 AND state NOT IN ('accepted', 'refuted', 'cleared', 'exhausted', 'disputed', 'retracted', 'quarantined', 'withdrawn')",
                 &[
                     DbValue::from(settled_state),
                     DbValue::from(now_s),
@@ -7866,12 +7937,10 @@ impl Store {
 
         // Expand `artifact.sources` ONLY for validated `discovery` outcomes, capped at
         // MAX_DISCOVERY_SOURCES with defensive validation of name/url/sha256.
+        // Valid negative discovery checks (`sources: []` with `seed_outcomes`) intentionally
+        // spawn zero downstream units and must NOT fall through to the generic next-stage block.
         if outcome == "discovery" {
-            if let Some(sources) = artifact
-                .get("sources")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-            {
+            if let Some(sources) = artifact.get("sources").and_then(|v| v.as_array()) {
                 for (idx, src) in sources.iter().take(MAX_DISCOVERY_SOURCES).enumerate() {
                     let src_name = src
                         .get("name")
@@ -7939,8 +8008,8 @@ impl Store {
                     .await?;
                     spawned.push(new_uid);
                 }
-                return Ok(spawned);
             }
+            return Ok(spawned);
         }
         {
             let new_uid = format!("{}-{next_name}", unit.unit_id);
@@ -8044,7 +8113,7 @@ impl Store {
         }
 
         let red_id = format!("red-{}", rand_hex(5));
-        let suffix = &red_id[red_id.len().saturating_sub(4)..];
+        let suffix = tail_suffix(&red_id, 4);
         let mut sub_ids = Vec::new();
         let subs = artifact
             .get("sub_units")
@@ -8250,23 +8319,22 @@ impl Store {
             }
 
             let parent_sql = if tx.is_postgres() {
-                "SELECT state, parent_reduction_id FROM units WHERE unit_id = ? FOR UPDATE"
+                "SELECT * FROM units WHERE unit_id = ? FOR UPDATE"
             } else {
-                "SELECT state, parent_reduction_id FROM units WHERE unit_id = ?"
+                "SELECT * FROM units WHERE unit_id = ?"
             };
-            let parent_row = tx
+            let parent_unit = tx
                 .query_opt(parent_sql, &[DbValue::from(parent_id.as_str())])
                 .await
-                .map_err(map_db_err)?;
-            let parent_state = parent_row.as_ref().map(|r| r.get_str("state"));
-            let grandparent_red_id = parent_row
+                .map_err(map_db_err)?
+                .map(|r| db_row_to_unit(&r));
+            let grandparent_red_id = parent_unit
                 .as_ref()
-                .and_then(|r| r.get_opt_str("parent_reduction_id"));
+                .and_then(|u| u.parent_reduction_id.clone());
 
-            if parent_state
-                .as_deref()
-                .map(|s| TERMINAL_UNIT_STATES.contains(&s))
-                .unwrap_or(true)
+            if parent_unit
+                .as_ref()
+                .is_none_or(|u| TERMINAL_UNIT_STATES.contains(&u.state.as_str()))
             {
                 tx.execute(
                     "UPDATE reductions SET status = 'superseded' WHERE reduction_id = ? AND status = 'active'",
@@ -8300,7 +8368,7 @@ impl Store {
                 .execute(
                     "UPDATE units SET state = 'accepted', updated_at = ? \
                      WHERE unit_id = ? \
-                     AND state NOT IN ('accepted', 'refuted', 'cleared', 'exhausted', 'disputed', 'quarantined', 'withdrawn')",
+                     AND state NOT IN ('accepted', 'refuted', 'cleared', 'exhausted', 'disputed', 'retracted', 'quarantined', 'withdrawn')",
                     &[DbValue::from(now_s), DbValue::from(parent_id.as_str())],
                 )
                 .await
@@ -8327,6 +8395,27 @@ impl Store {
                 .round()
                 .max(1.0) as i64;
             Self::withdraw_other_leases(tx, &parent_id, None).await?;
+            // Supersede any competing direct `in_review` submissions on `parent_id` and withdraw
+            // their open `verify`/`adjudicate` review units so workers cannot claim zombie reviews.
+            let competing_in_review = tx
+                .query_all(
+                    "SELECT submission_id FROM submissions WHERE unit_id = ? AND verdict = 'in_review' ORDER BY submission_id ASC",
+                    &[DbValue::from(parent_id.as_str())],
+                )
+                .await
+                .map_err(map_db_err)?;
+            for srow in competing_in_review {
+                let rsub_id = srow.get_str("submission_id");
+                if rsub_id != submission_id {
+                    tx.execute(
+                        "UPDATE submissions SET verdict = 'superseded' WHERE submission_id = ? AND verdict = 'in_review'",
+                        &[DbValue::from(rsub_id.as_str())],
+                    )
+                    .await
+                    .map_err(map_db_err)?;
+                    Self::withdraw_open_review_units_for_submission(tx, &rsub_id, now_s).await?;
+                }
+            }
             Self::withdraw_superseded_reductions(tx, &parent_id, Some(&cur_red_id), now_s).await?;
             tx.execute(
                 "UPDATE agents SET points = points + ?, verified_outcomes = verified_outcomes + 1 WHERE agent_id = ?",
@@ -8343,6 +8432,25 @@ impl Store {
                 .map_err(map_db_err)?;
             }
             spawned_units.extend(Self::unlock_ready_units(tx, &project_slug).await?);
+            if proj.verification.profile == "staged_pipeline" {
+                if let Some(ref punit) = parent_unit {
+                    let red_artifact = json!({
+                        "reduction_id": cur_red_id,
+                        "sub_unit_ids": sub_ids,
+                    });
+                    spawned_units.extend(
+                        self.spawn_pipeline_next_stage(
+                            tx,
+                            proj,
+                            punit,
+                            "reduction",
+                            &red_artifact,
+                            now_s,
+                        )
+                        .await?,
+                    );
+                }
+            }
             self.emit_event(
                 tx,
                 "unit_settled",
@@ -8624,7 +8732,7 @@ impl Store {
                 .await?
             }
             QuorumDecision::NeedsAdjudication => {
-                let suffix = &target_sub_id[target_sub_id.len().saturating_sub(4)..];
+                let suffix = tail_suffix(target_sub_id, 4);
                 let adj_uid = format!("adjudicate-{}-{suffix}", target_unit.unit_id);
                 let adj_prio = compute_priority_for(proj, "adjudicate", &target_unit.difficulty, 0);
                 let split_updated = if has_existing_adjudication {
@@ -8828,7 +8936,7 @@ impl Store {
                 .execute(
                     "UPDATE units SET state = 'disputed', updated_at = ? \
                      WHERE unit_id = ? \
-                     AND state NOT IN ('accepted', 'refuted', 'cleared', 'exhausted', 'disputed', 'quarantined', 'withdrawn')",
+                     AND state NOT IN ('accepted', 'refuted', 'cleared', 'exhausted', 'disputed', 'retracted', 'quarantined', 'withdrawn')",
                     &[
                         DbValue::from(now_s),
                         DbValue::from(target_unit.unit_id.as_str()),
@@ -9294,14 +9402,14 @@ impl Store {
         for row in reader
             .query_all(
                 "SELECT project_slug, \
-                 COUNT(*) AS total_cnt, \
+                 COALESCE(SUM(CASE WHEN state != 'withdrawn' THEN 1 ELSE 0 END), 0) AS total_cnt, \
                  COALESCE(SUM(CASE WHEN state = 'open' AND (kind NOT IN ('verify', 'adjudicate') OR NULLIF(TRIM(target_submission_id), '') IS NOT NULL) THEN 1 ELSE 0 END), 0) AS open_cnt, \
                  COALESCE(SUM(CASE WHEN state = 'leased' THEN 1 ELSE 0 END), 0) AS leased_cnt, \
                  COALESCE(SUM(CASE WHEN state IN ('in_review', 'split_vote') THEN 1 ELSE 0 END), 0) AS in_review_cnt, \
                  COALESCE(SUM(CASE WHEN state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS settled_cnt, \
-                 COALESCE(SUM(CASE WHEN kind NOT IN ('verify', 'adjudicate') THEN 1 ELSE 0 END), 0) AS pt, \
+                 COALESCE(SUM(CASE WHEN state != 'withdrawn' AND kind NOT IN ('verify', 'adjudicate') THEN 1 ELSE 0 END), 0) AS pt, \
                  COALESCE(SUM(CASE WHEN kind NOT IN ('verify', 'adjudicate') AND state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS pd, \
-                 COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') AND NULLIF(TRIM(target_submission_id), '') IS NOT NULL THEN 1 ELSE 0 END), 0) AS rt, \
+                 COALESCE(SUM(CASE WHEN state != 'withdrawn' AND kind IN ('verify', 'adjudicate') AND NULLIF(TRIM(target_submission_id), '') IS NOT NULL THEN 1 ELSE 0 END), 0) AS rt, \
                  COALESCE(SUM(CASE WHEN kind IN ('verify', 'adjudicate') AND NULLIF(TRIM(target_submission_id), '') IS NOT NULL AND state IN ('accepted', 'refuted', 'cleared', 'exhausted') THEN 1 ELSE 0 END), 0) AS rd \
                  FROM units GROUP BY project_slug",
                 &[],

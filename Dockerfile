@@ -17,7 +17,7 @@ RUN cargo build --release --locked --bin crowdsourcecompute ${CARGO_FEATURES} \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl jq \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

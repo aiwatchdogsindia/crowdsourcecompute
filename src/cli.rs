@@ -367,6 +367,16 @@ pub enum Commands {
     Fingerprint { target: String },
 }
 
+/// Format a `host:port` TCP bind address, bracketing bare IPv6 literals (e.g. `::1` -> `[::1]:8787`).
+pub fn format_bind_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
 fn jprint(val: &Value) {
     println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
 }
@@ -657,6 +667,12 @@ pub async fn run() -> Result<u8, String> {
                         })
                         .collect();
                     found.sort();
+                    if found.is_empty() {
+                        eprintln!(
+                            "[crowdsourcecompute] warning: --manifests-dir '{}' contains 0 top-level *.json manifests (subdirectories are not scanned recursively; pass --manifest <path> for nested manifests).",
+                            dir.display()
+                        );
+                    }
                     all_manifests.extend(found);
                 } else {
                     return Err(format!(
@@ -697,7 +713,8 @@ pub async fn run() -> Result<u8, String> {
             if eff_web_dist.is_some() {
                 cfg.web_dist = eff_web_dist;
             }
-            hub::serve_with_config(&format!("{eff_host}:{eff_port}"), store, cfg).await?;
+            let bind_addr = format_bind_addr(&eff_host, eff_port);
+            hub::serve_with_config(&bind_addr, store, cfg).await?;
             Ok(0)
         }
         Commands::Discover { hub } => {

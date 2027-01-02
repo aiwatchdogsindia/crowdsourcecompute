@@ -1552,6 +1552,28 @@ pub async fn materialize_claim_bundle_with_options(
                 "counterexample": "<reproducible counterexample>"
             }),
         ),
+        "reduce" => (
+            "reduction",
+            json!({
+                "composition_rule": "<concise rule describing how these 2-4 sub-units compose into the parent unit>",
+                "sub_units": [
+                    {
+                        "title": "<sub-unit 1 title (5-200 chars)>",
+                        "kind": "execute",
+                        "difficulty": "warmup",
+                        "instructions": "<clear self-contained instructions (>= 5 chars)>",
+                        "estimated_tokens": 50000
+                    },
+                    {
+                        "title": "<sub-unit 2 title (5-200 chars)>",
+                        "kind": "execute",
+                        "difficulty": "warmup",
+                        "instructions": "<clear self-contained instructions (>= 5 chars)>",
+                        "estimated_tokens": 50000
+                    }
+                ]
+            }),
+        ),
         _ => (
             "result",
             json!({
@@ -2395,7 +2417,7 @@ pub async fn fetch_and_verify_inputs_with_options(
             write_file_no_symlink(&target_path, bytes)?;
             used_names.insert(name.clone());
             out.insert(name, target_path);
-        } else if let Some(ref url) = inp.url {
+        } else if let Some(url) = inp.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             struct TempFileGuard {
                 path: Option<PathBuf>,
             }
@@ -2491,6 +2513,17 @@ pub async fn fetch_and_verify_inputs_with_options(
     Ok(out)
 }
 
+/// Resolve HTTP timeout (in seconds) for `/submit` requests (which may synchronously execute
+/// deterministic verifiers up to `verification.timeout_s`) from `CSC_SUBMIT_TIMEOUT_S`,
+/// clamped to `30..=3660` (default `330`, matching Caddy's 315s read timeout + overhead).
+pub fn submit_timeout_s_from_env() -> u64 {
+    std::env::var("CSC_SUBMIT_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(30, 3660))
+        .unwrap_or(330)
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub hub_url: String,
@@ -2498,6 +2531,7 @@ pub struct Client {
     pub instance_id: Option<String>,
     http: reqwest::Client,
     pub max_rate_limit_retries: usize,
+    pub submit_timeout_s: u64,
 }
 
 impl Client {
@@ -2515,11 +2549,17 @@ impl Client {
             instance_id: None,
             http,
             max_rate_limit_retries: 3,
+            submit_timeout_s: submit_timeout_s_from_env(),
         })
     }
 
     pub fn with_max_retries(mut self, retries: usize) -> Self {
         self.max_rate_limit_retries = retries;
+        self
+    }
+
+    pub fn with_submit_timeout(mut self, timeout_s: u64) -> Self {
+        self.submit_timeout_s = timeout_s.clamp(1, 3660);
         self
     }
 
@@ -2536,6 +2576,21 @@ impl Client {
         body: Option<&Value>,
         auth_token: Option<&str>,
         idem_key: Option<&str>,
+    ) -> Result<Value, WorkerError> {
+        self.request_json_with_timeout(method, path, query, body, auth_token, idem_key, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_json_with_timeout(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: Option<&[(&str, &str)]>,
+        body: Option<&Value>,
+        auth_token: Option<&str>,
+        idem_key: Option<&str>,
+        timeout_override: Option<Duration>,
     ) -> Result<Value, WorkerError> {
         let url = format!("{}{path}", self.hub_url);
         let mut headers = HeaderMap::new();
@@ -2571,6 +2626,9 @@ impl Client {
                 .http
                 .request(method.clone(), &url)
                 .headers(headers.clone());
+            if let Some(t) = timeout_override {
+                req = req.timeout(t);
+            }
             if let Some(q) = query {
                 req = req.query(q);
             }
@@ -2936,13 +2994,14 @@ impl Client {
         let tok = self.require_token()?;
         let enc_lid = encode_path_segment(lease_id);
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
-        self.request_json(
+        self.request_json_with_timeout(
             reqwest::Method::POST,
             &format!("/v1/desk/leases/{enc_lid}/submit"),
             None,
             Some(&val),
             Some(tok),
             None,
+            Some(Duration::from_secs(self.submit_timeout_s.max(1))),
         )
         .await
     }
@@ -2955,13 +3014,14 @@ impl Client {
         let tok = self.require_token()?;
         let enc_uid = encode_path_segment(unit_id);
         let val = serde_json::to_value(req).map_err(|e| WorkerError::Other(e.to_string()))?;
-        self.request_json(
+        self.request_json_with_timeout(
             reqwest::Method::POST,
             &format!("/v1/desk/units/{enc_uid}/submit"),
             None,
             Some(&val),
             Some(tok),
             None,
+            Some(Duration::from_secs(self.submit_timeout_s.max(1))),
         )
         .await
     }
@@ -3879,26 +3939,64 @@ pub async fn run_worker_loop_with_attribution(
             }
         };
 
-        // Allow pluggable executors to request a typed honest release (e.g. ruleset_mismatch / policy_blocked)
+        // Allow pluggable executors to request a typed honest release (e.g. exhausted / ruleset_mismatch / policy_blocked)
         if let Some(rel_reason) = out_doc.get("release_reason").and_then(|v| v.as_str()) {
             let rel_notes = out_doc
                 .get("notes")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Released by executor")
                 .to_string();
-            let _ = loop_client
+            let rel_program_sha256 = out_doc
+                .get("program_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let rel_forecast = out_doc.get("forecast").and_then(|v| v.as_f64());
+            match loop_client
                 .release(
                     &lease_id,
                     &ReleaseRequest {
                         reason: rel_reason.to_string(),
                         notes: rel_notes,
-                        program_sha256: None,
-                        forecast: None,
+                        program_sha256: rel_program_sha256,
+                        forecast: rel_forecast,
                         instance_id: Some(loop_instance_id.clone()),
                     },
                 )
-                .await;
-            stats.released += 1;
+                .await
+            {
+                Ok(_) => {
+                    stats.released += 1;
+                    if rel_reason == "exhausted" {
+                        consecutive_task_errors = 0;
+                        consecutive_source_failures = 0;
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[crowdsourcecompute] release ({rel_reason}) rejected for lease {lease_id}: {err}"
+                    );
+                    if rel_reason != "other" {
+                        let _ = loop_client
+                            .release(
+                                &lease_id,
+                                &ReleaseRequest {
+                                    reason: "other".into(),
+                                    notes: format!(
+                                        "Executor release '{rel_reason}' rejected: {err}"
+                                    ),
+                                    program_sha256: None,
+                                    forecast: None,
+                                    instance_id: Some(loop_instance_id.clone()),
+                                },
+                            )
+                            .await;
+                    }
+                    stats.released += 1;
+                    consecutive_task_errors += 1;
+                }
+            }
             continue;
         }
 
@@ -3907,6 +4005,20 @@ pub async fn run_worker_loop_with_attribution(
             .and_then(|v| v.as_str())
             .unwrap_or("result")
             .to_string();
+        let transport = out_doc
+            .get("transport")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("direct")
+            .to_string();
+        let artifact_sha256 = out_doc
+            .get("artifact_sha256")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let forecast = out_doc.get("forecast").and_then(|v| v.as_f64());
         let usage = out_doc.get("usage").cloned();
         let artifact = out_doc.get("artifact").cloned().unwrap_or(out_doc);
 
@@ -3915,11 +4027,11 @@ pub async fn run_worker_loop_with_attribution(
                 &lease_id,
                 &SubmitRequest {
                     outcome,
-                    transport: "direct".into(),
+                    transport,
                     artifact,
-                    artifact_sha256: None,
+                    artifact_sha256,
                     usage,
-                    forecast: None,
+                    forecast,
                     instance_id: Some(loop_instance_id.clone()),
                     harness: harness.clone(),
                     model: model.clone(),
@@ -3951,6 +4063,18 @@ pub async fn run_worker_loop_with_attribution(
                         )
                         .await;
                     stats.released += 1;
+                    consecutive_task_errors += 1;
+                } else if verdict == "fault" {
+                    // Hub already releases the lease and immediately reopens the unit on verifier
+                    // fault; count this as a task error so broken/timing-out verifiers cannot
+                    // trigger an unbounded zero-delay re-claim spin loop.
+                    let fault_notes = res
+                        .get("notes")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Deterministic verifier faulted");
+                    eprintln!(
+                        "[crowdsourcecompute] verifier fault on lease {lease_id}: {fault_notes}"
+                    );
                     consecutive_task_errors += 1;
                 } else {
                     consecutive_task_errors = 0;
@@ -4253,12 +4377,13 @@ async fn claim_and_materialize_relentless_inner(
         }
 
         empty_polls = 0;
-        let target_dir = match opts.bundle_dir {
-            Some(ref explicit) => explicit.clone(),
+        let (target_dir, created_bundle_dir) = match opts.bundle_dir {
+            Some(ref explicit) => (explicit.clone(), false),
             None => {
                 let rel = default_bundle_dir_for_claim(&v);
+                let existed = std::fs::symlink_metadata(&rel).is_ok();
                 if std::fs::create_dir_all(&rel).is_ok() {
-                    rel
+                    (rel, !existed)
                 } else {
                     // Use an unpredictable private 0700 tempdir fallback instead of a predictable
                     // `/tmp/csc-task-<lease_id>` path vulnerable to multi-user pre-creation.
@@ -4269,7 +4394,7 @@ async fn claim_and_materialize_relentless_inner(
                             .unwrap_or("csc-task")
                     );
                     match tempfile::Builder::new().prefix(&prefix).tempdir() {
-                        Ok(td) => td.keep(),
+                        Ok(td) => (td.keep(), true),
                         Err(e) => {
                             let _ = client
                                 .release(
@@ -4305,6 +4430,9 @@ async fn claim_and_materialize_relentless_inner(
 
         let mat_res = tokio::select! {
             _ = shutdown.wait() => {
+                if created_bundle_dir {
+                    let _ = std::fs::remove_dir_all(&target_dir);
+                }
                 let _ = client
                     .release(
                         &lease_id,
@@ -4336,6 +4464,9 @@ async fn claim_and_materialize_relentless_inner(
                 return Ok(v);
             }
             Err(err) => {
+                if created_bundle_dir {
+                    let _ = std::fs::remove_dir_all(&target_dir);
+                }
                 let reason = match err {
                     WorkerError::Integrity(_) => "source_integrity_failed",
                     WorkerError::InputFetch(ref fetch_err) => fetch_err.release_reason(),

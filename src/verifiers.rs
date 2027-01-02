@@ -34,6 +34,10 @@ const SAFE_VERIFIER_ENV_VARS: &[&str] = &[
     "CSC_ALLOWED_PATHS",
 ];
 
+#[cfg(windows)]
+const SAFE_WINDOWS_VERIFIER_ENV_VARS: &[&str] =
+    &["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE"];
+
 fn apply_safe_verifier_env<F>(command: &mut Command, get_var: F)
 where
     F: Fn(&str) -> Option<String>,
@@ -42,6 +46,12 @@ where
     // before executing a deterministic verifier subprocess.
     command.env_clear();
     for safe_var in SAFE_VERIFIER_ENV_VARS {
+        if let Some(val) = get_var(safe_var) {
+            command.env(safe_var, val);
+        }
+    }
+    #[cfg(windows)]
+    for safe_var in SAFE_WINDOWS_VERIFIER_ENV_VARS {
         if let Some(val) = get_var(safe_var) {
             command.env(safe_var, val);
         }
@@ -113,17 +123,17 @@ async fn read_bounded_output<R: AsyncRead + Unpin>(
                 } else {
                     truncated = true;
                 }
-                if truncated {
-                    if slice.len() >= TAIL_CAP {
-                        tail.clear();
-                        tail.extend_from_slice(&slice[slice.len() - TAIL_CAP..]);
-                    } else {
-                        let excess = (tail.len() + slice.len()).saturating_sub(TAIL_CAP);
-                        if excess > 0 {
-                            tail.drain(0..excess);
-                        }
-                        tail.extend_from_slice(slice);
+                // Always maintain the rolling tail so a verdict line straddling `cap`
+                // is never split across `head` and `tail`.
+                if slice.len() >= TAIL_CAP {
+                    tail.clear();
+                    tail.extend_from_slice(&slice[slice.len() - TAIL_CAP..]);
+                } else {
+                    let excess = (tail.len() + slice.len()).saturating_sub(TAIL_CAP);
+                    if excess > 0 {
+                        tail.drain(0..excess);
                     }
+                    tail.extend_from_slice(slice);
                 }
             }
             Err(_) => break,
@@ -660,10 +670,66 @@ pub fn validate_discovery_artifact(submission: &SubmitRequest) -> Vec<String> {
         .get("sources")
         .and_then(|v| v.as_array())
     else {
-        return vec!["discovery outcome requires non-empty artifact.sources array".to_string()];
+        return vec!["discovery outcome requires artifact.sources array".to_string()];
     };
     if sources.is_empty() {
-        return vec!["discovery outcome requires non-empty artifact.sources array".to_string()];
+        let Some(seed_outcomes) = submission
+            .artifact
+            .get("seed_outcomes")
+            .and_then(|v| v.as_array())
+            .filter(|arr| !arr.is_empty())
+        else {
+            return vec![
+                "discovery outcome requires non-empty artifact.sources array (or non-empty artifact.seed_outcomes with status='checked_no_qualifying_report')"
+                    .to_string(),
+            ];
+        };
+        if seed_outcomes.len() > MAX_DISCOVERY_SOURCES {
+            return vec![format!(
+                "discovery artifact.seed_outcomes exceeds maximum allowed length of {MAX_DISCOVERY_SOURCES} (got {})",
+                seed_outcomes.len()
+            )];
+        }
+        for (idx, item) in seed_outcomes.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                violations.push(format!("seed_outcomes[{idx}] must be a JSON object"));
+                continue;
+            };
+            let status = obj
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if status != "checked_no_qualifying_report" {
+                violations.push(format!(
+                    "seed_outcomes[{idx}].status must be 'checked_no_qualifying_report' when artifact.sources is empty"
+                ));
+            }
+            let seed_url = obj
+                .get("seed_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if seed_url.is_empty()
+                || seed_url.len() > 2048
+                || seed_url.chars().any(|c| c.is_control())
+            {
+                violations.push(format!(
+                    "seed_outcomes[{idx}].seed_url must be a non-empty URL string"
+                ));
+            }
+            let notes = obj
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if notes.chars().count() < 20 {
+                violations.push(format!(
+                    "seed_outcomes[{idx}].notes must be at least 20 characters"
+                ));
+            }
+        }
+        return violations;
     }
     if sources.len() > MAX_DISCOVERY_SOURCES {
         return vec![format!(

@@ -705,7 +705,7 @@ pub fn build_router_with_extensions(state: HubState, extensions: Option<Router>)
             let index_file = dist_dir.join("index.html");
             if index_file.is_file() {
                 router = router.fallback_service(
-                    ServeDir::new(&dist_dir).not_found_service(ServeFile::new(index_file)),
+                    ServeDir::new(&dist_dir).fallback(ServeFile::new(index_file)),
                 );
             } else {
                 router = router.fallback_service(ServeDir::new(&dist_dir));
@@ -1628,10 +1628,19 @@ fn default_gy_limit() -> i64 {
 }
 
 async fn h_graveyard(State(state): State<HubState>, Query(q): Query<GraveyardQuery>) -> Response {
-    let list = state
-        .store
-        .get_graveyard(q.project.as_deref(), q.limit)
-        .await;
+    let proj = match q.project.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(slug) if is_valid_slug(slug) => Some(slug.to_string()),
+        Some(bad) => {
+            return desk_error_response(DeskError::new(
+                422,
+                "invalid_project",
+                format!("Invalid project slug '{bad}'"),
+            ));
+        }
+    };
+    let lim = q.limit.clamp(1, 200);
+    let list = state.store.get_graveyard(proj.as_deref(), lim).await;
     Json(json!({ "graveyard": list })).into_response()
 }
 
@@ -1685,6 +1694,20 @@ async fn h_events_stream(
         .into_response()
 }
 
+/// Build a connectable fallback Hub URL from the bound socket address, replacing unspecified
+/// wildcard addresses (`0.0.0.0` / `::`) with loopback (`127.0.0.1` / `[::1]`).
+pub fn default_hub_url_for_local_addr(local: SocketAddr) -> String {
+    match local {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            format!("http://127.0.0.1:{}", v4.port())
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            format!("http://[::1]:{}", v6.port())
+        }
+        other => format!("http://{other}"),
+    }
+}
+
 /// Start the production CrowdsourceCompute Hub server with graceful SIGINT/SIGTERM shutdown,
 /// fail-closed production secret validation, ConnectInfo peer IP capture, and background reaper.
 pub async fn serve_with_config(addr: &str, store: Store, config: HubConfig) -> Result<(), String> {
@@ -1698,11 +1721,20 @@ pub async fn serve_with_config(addr: &str, store: Store, config: HubConfig) -> R
     let local = listener
         .local_addr()
         .map_err(|e| format!("Failed reading local_addr: {e}"))?;
-    let default_url = format!("http://{local}");
+    let default_url = default_hub_url_for_local_addr(local);
     let display_url = config
         .public_url
         .clone()
         .unwrap_or_else(|| default_url.clone());
+
+    if store.crypto.is_production_env()
+        && config.public_url.is_none()
+        && config.allowed_hosts.is_empty()
+    {
+        tracing::warn!(
+            "Production mode active without CSC_PUBLIC_URL or CSC_ALLOWED_HOSTS; discovery/onboarding endpoints will advertise fallback URL {default_url}. Set CSC_PUBLIC_URL (e.g. https://your-hub.example) or CSC_ALLOWED_HOSTS."
+        );
+    }
 
     println!(
         "\nCrowdsourceCompute Hub ({PROTOCOL_ID} v{PROTOCOL_VERSION}) listening on {display_url}"

@@ -518,27 +518,8 @@ impl SseBroker {
         })
     }
 
-    async fn fetch_events_after(&self, after_id: i64, limit: i64) -> Vec<Value> {
-        let lim = limit.clamp(1, MAX_PUBLIC_LIMIT as i64);
-        let reader = self.db.read().await;
-        let rows = if after_id > 0 {
-            reader
-                .query_all(
-                    "SELECT event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at FROM events WHERE event_id > ? ORDER BY event_id ASC LIMIT ?",
-                    &[DbValue::Int(after_id), DbValue::Int(lim)],
-                )
-                .await
-        } else {
-            reader
-                .query_all(
-                    "SELECT event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at FROM events ORDER BY event_id DESC LIMIT ?",
-                    &[DbValue::Int(lim)],
-                )
-                .await
-        };
-        let mut out: Vec<Value> = rows
-            .unwrap_or_default()
-            .into_iter()
+    fn map_event_rows(rows: Vec<crate::db::DbRow>) -> Vec<Value> {
+        rows.into_iter()
             .map(|r| {
                 sanitize_json_value(json!({
                     "event_id": r.get_i64("event_id"),
@@ -551,10 +532,39 @@ impl SseBroker {
                     "created_at": r.get_str("created_at"),
                 }))
             })
-            .collect();
-        if after_id <= 0 {
-            out.reverse();
-        }
+            .collect()
+    }
+
+    /// Monotonic forward query (`WHERE event_id > after_id ORDER BY event_id ASC LIMIT limit`),
+    /// safe even when `after_id == 0` on an initially empty `events` table.
+    async fn fetch_events_after(&self, after_id: i64, limit: i64) -> Vec<Value> {
+        let lim = limit.clamp(1, MAX_PUBLIC_LIMIT as i64);
+        let floor = after_id.max(0);
+        let reader = self.db.read().await;
+        let rows = reader
+            .query_all(
+                "SELECT event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at FROM events WHERE event_id > ? ORDER BY event_id ASC LIMIT ?",
+                &[DbValue::Int(floor), DbValue::Int(lim)],
+            )
+            .await
+            .unwrap_or_default();
+        Self::map_event_rows(rows)
+    }
+
+    /// Recent tail snapshot (`ORDER BY event_id DESC LIMIT limit`, reversed to ascending),
+    /// used strictly for the initial connect snapshot when no `Last-Event-ID` is provided.
+    async fn fetch_recent_events(&self, limit: i64) -> Vec<Value> {
+        let lim = limit.clamp(1, MAX_PUBLIC_LIMIT as i64);
+        let reader = self.db.read().await;
+        let rows = reader
+            .query_all(
+                "SELECT event_id, event_type, project_slug, unit_id, agent_handle, summary, payload_json, created_at FROM events ORDER BY event_id DESC LIMIT ?",
+                &[DbValue::Int(lim)],
+            )
+            .await
+            .unwrap_or_default();
+        let mut out = Self::map_event_rows(rows);
+        out.reverse();
         out
     }
 
@@ -589,6 +599,7 @@ impl SseBroker {
                 &broker,
                 start_after,
                 if start_after > 0 { 100 } else { 15 },
+                start_after == 0,
                 &tx,
                 deadline,
                 &mut shutdown_rx,
@@ -602,10 +613,13 @@ impl SseBroker {
                 }
             };
 
-            // For fresh subscribers (`start_after == 0`), `StreamEvalState` initializes
-            // `GapTracker` on the first valid delivered event (`eid >= 1`) so we never synthesize
-            // a permanent bogus `[1..first-1]` gap that pins `contiguous_id = 0`.
-            let mut eval = StreamEvalState::new(start_after);
+            // For fresh subscribers (`start_after == 0`) joining a non-empty event log, anchor
+            // `GapTracker` on the first delivered tail event so we never synthesize a bogus
+            // `[1..first-1]` gap. When `initial` is empty (brand-new DB), keep `contiguous_id = 0`
+            // so forward polling and out-of-order commits starting at `event_id = 1` never drop
+            // early events.
+            let anchor_on_first_event = start_after == 0 && !initial.is_empty();
+            let mut eval = StreamEvalState::new(start_after, anchor_on_first_event);
             for ev in initial {
                 if !eval
                     .process_event(ev, &tx, send_timeout, deadline, &mut shutdown_rx)
@@ -678,6 +692,7 @@ async fn fetch_events_bounded(
     broker: &SseBroker,
     after_id: i64,
     limit: i64,
+    tail_recent: bool,
     tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
     deadline: tokio::time::Instant,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -685,12 +700,19 @@ async fn fetch_events_bounded(
     if tx.is_closed() || *shutdown_rx.borrow() || tokio::time::Instant::now() >= deadline {
         return None;
     }
+    let fetch_fut = async {
+        if tail_recent {
+            broker.fetch_recent_events(limit).await
+        } else {
+            broker.fetch_events_after(after_id, limit).await
+        }
+    };
     tokio::select! {
         biased;
         _ = wait_shutdown(shutdown_rx) => None,
         _ = tokio::time::sleep_until(deadline) => None,
         _ = tx.closed() => None,
-        rows = broker.fetch_events_after(after_id, limit) => {
+        rows = fetch_fut => {
             if tx.is_closed() || *shutdown_rx.borrow() || tokio::time::Instant::now() >= deadline {
                 None
             } else {
@@ -720,7 +742,7 @@ async fn send_event_bounded(
 }
 
 struct StreamEvalState {
-    start_after: i64,
+    anchor_on_first_event: bool,
     tracker: GapTracker,
     seen_set: HashSet<i64>,
     seen_order: VecDeque<i64>,
@@ -728,9 +750,9 @@ struct StreamEvalState {
 }
 
 impl StreamEvalState {
-    fn new(start_after: i64) -> Self {
+    fn new(start_after: i64, anchor_on_first_event: bool) -> Self {
         Self {
-            start_after,
+            anchor_on_first_event,
             tracker: GapTracker::new(
                 start_after,
                 Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
@@ -766,8 +788,9 @@ impl StreamEvalState {
         if eid <= 0 || !self.tracker.expects(eid) || !self.record_seen(eid) {
             return true;
         }
-        if self.start_after == 0 && self.tracker.high_water == 0 {
+        if self.anchor_on_first_event {
             self.tracker = GapTracker::new(eid, Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS));
+            self.anchor_on_first_event = false;
         } else {
             self.tracker
                 .observe(eid, Instant::now(), &self.empty_suppressed);
@@ -799,6 +822,7 @@ impl StreamEvalState {
                     broker,
                     gap_cursor,
                     DB_POLL_PAGE_SIZE as i64,
+                    false,
                     tx,
                     deadline,
                     shutdown_rx,
@@ -847,6 +871,7 @@ impl StreamEvalState {
                 broker,
                 cursor,
                 DB_POLL_PAGE_SIZE as i64,
+                false,
                 tx,
                 deadline,
                 shutdown_rx,

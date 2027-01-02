@@ -871,7 +871,7 @@ pub struct ProjectManifest {
     pub summary: String,
     #[serde(default = "default_license")]
     pub license: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub homepage: String,
     #[serde(default = "default_pledge")]
     pub independence_pledge: String,
@@ -1582,6 +1582,86 @@ fn collect_strings(val: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn glob_match_path(fpath: &str, pattern: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Token {
+        DoubleStarSlash,
+        DoubleStar,
+        Star,
+        Lit(char),
+    }
+
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::with_capacity(p_chars.len());
+    let mut idx = 0;
+    while idx < p_chars.len() {
+        if p_chars[idx] == '*' && idx + 1 < p_chars.len() && p_chars[idx + 1] == '*' {
+            let at_segment_start = idx == 0 || p_chars[idx - 1] == '/';
+            if at_segment_start && idx + 2 < p_chars.len() && p_chars[idx + 2] == '/' {
+                tokens.push(Token::DoubleStarSlash);
+                idx += 3;
+            } else {
+                tokens.push(Token::DoubleStar);
+                idx += 2;
+            }
+        } else if p_chars[idx] == '*' {
+            tokens.push(Token::Star);
+            idx += 1;
+        } else {
+            tokens.push(Token::Lit(p_chars[idx]));
+            idx += 1;
+        }
+    }
+
+    let s_chars: Vec<char> = fpath.chars().collect();
+    let n = s_chars.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    let mut next = vec![false; n + 1];
+
+    for tok in tokens {
+        next.fill(false);
+        match tok {
+            Token::Lit(c) => {
+                for (j, &sc) in s_chars.iter().enumerate() {
+                    if dp[j] && sc == c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Token::Star => {
+                for j in 0..=n {
+                    if dp[j] || (j > 0 && next[j - 1] && s_chars[j - 1] != '/') {
+                        next[j] = true;
+                    }
+                }
+            }
+            Token::DoubleStar => {
+                for j in 0..=n {
+                    if dp[j] || (j > 0 && next[j - 1]) {
+                        next[j] = true;
+                    }
+                }
+            }
+            Token::DoubleStarSlash => {
+                let mut seen_dp = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen_dp = true;
+                        next[j] = true;
+                    }
+                    if j < n && seen_dp && s_chars[j] == '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+
+    dp[n]
+}
+
 fn path_matches_allowed_pattern(fpath: &str, pattern: &str) -> bool {
     let p = pattern.trim();
     if p.is_empty() {
@@ -1591,16 +1671,25 @@ fn path_matches_allowed_pattern(fpath: &str, pattern: &str) -> bool {
         return true;
     }
     if let Some(dir) = p.strip_suffix("/**") {
-        return fpath == dir || fpath.starts_with(&format!("{dir}/"));
+        if !dir.contains('*') {
+            return fpath == dir || fpath.starts_with(&format!("{dir}/"));
+        }
     }
     if let Some(dir) = p.strip_suffix("/*") {
-        return fpath.starts_with(&format!("{dir}/"));
+        if !dir.contains('*') {
+            return fpath.starts_with(&format!("{dir}/"));
+        }
     }
     if let Some(prefix) = p.strip_suffix('*') {
-        return fpath.starts_with(prefix);
+        if !prefix.contains('*') {
+            return fpath.starts_with(prefix);
+        }
     }
-    if p.ends_with('/') {
+    if p.ends_with('/') && !p.contains('*') {
         return fpath.starts_with(p);
+    }
+    if p.contains('*') {
+        return glob_match_path(fpath, p);
     }
     fpath == p
 }
@@ -1954,10 +2043,12 @@ pub fn check_submission_policies_with_context(
                 || fpath.contains('\\')
                 || fpath.contains('\0')
                 || fpath.contains(':')
-                || fpath.split('/').any(|seg| seg == ".." || seg == ".");
+                || fpath.split('/').any(|seg| {
+                    seg.is_empty() || seg == ".." || seg == "." || seg.eq_ignore_ascii_case(".git")
+                });
             if has_illegal_syntax {
                 violations.push(format!(
-                    "illegal artifact file path '{fpath}' (no absolute, backslash, NUL, or '..' paths)"
+                    "illegal artifact file path '{fpath}' (no absolute, backslash, NUL, '.git', empty, or '..' paths)"
                 ));
             }
             if !allowed_paths.is_empty()

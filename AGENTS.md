@@ -79,7 +79,7 @@ crowdsourcecompute serve --manifests-dir ./projects --web-dist ./web/dist --port
 1. Copy `.env.example` to `.env` and generate strong secrets:
    ```sh
    cp .env.example .env
-   # Set CSC_DOMAIN, CSC_TOKEN_PEPPER, CSC_IP_HASH_SECRET (`openssl rand -hex 32` each, distinct)
+   # Set CSC_DOMAIN, CSC_PUBLIC_URL=https://<your-domain>, CSC_TOKEN_PEPPER, CSC_IP_HASH_SECRET (`openssl rand -hex 32` each, distinct)
    ```
 2. Put project manifests in `./projects/` (and if serving a custom SPA frontend, place its build in `./web/dist/`, uncomment `- ./web/dist:/app/web/dist:ro` in `docker-compose.yml`, and set `CSC_WEB_DIST=/app/web/dist` in `.env`).
 3. Launch with automatic Let's Encrypt TLS:

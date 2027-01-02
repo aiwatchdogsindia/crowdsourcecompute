@@ -94,14 +94,18 @@ impl<V: Clone> LruPartition<V> {
             let gen_ok = required_gen.is_none_or(|g| entry.generation >= g);
             let time_ok = entry.expires_at > now;
             let hard_expired = entry.stale_until <= now;
-            (gen_ok && time_ok, hard_expired, entry.value.clone())
+            if gen_ok && time_ok {
+                (Some(entry.value.clone()), false)
+            } else {
+                (None, hard_expired)
+            }
         });
         match state {
-            Some((true, _, val)) => {
+            Some((Some(val), _)) => {
                 self.touch(key);
                 Some(val)
             }
-            Some((false, true, _)) => {
+            Some((None, true)) => {
                 self.map.remove(key);
                 self.order.retain(|k| k != key);
                 None
@@ -122,18 +126,20 @@ impl<V: Clone> LruPartition<V> {
             let gen_ok = required_gen.is_none_or(|g| entry.generation >= g);
             let fresh = gen_ok && entry.expires_at > now;
             let stale_ok = entry.stale_until > now;
-            (fresh, stale_ok, entry.value.clone())
+            if fresh {
+                Some((entry.value.clone(), false))
+            } else if stale_ok {
+                Some((entry.value.clone(), true))
+            } else {
+                None
+            }
         });
         match state {
-            Some((true, _, val)) => {
+            Some(Some((val, needs_refresh))) => {
                 self.touch(key);
-                Some((val, false))
+                Some((val, needs_refresh))
             }
-            Some((false, true, val)) => {
-                self.touch(key);
-                Some((val, true))
-            }
-            Some((false, false, _)) => {
+            Some(None) => {
                 self.map.remove(key);
                 self.order.retain(|k| k != key);
                 None
