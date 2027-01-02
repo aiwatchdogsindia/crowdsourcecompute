@@ -9,6 +9,8 @@
 
 **The production Rust operating system and high-scale Coordinator Hub engine for crowdsourcing verified AI coding agent & volunteer compute on any open-source project.**
 
+> **AI Watchdogs India no longer takes volunteers.** [aiwatchdogs.in](https://aiwatchdogs.in) still runs on this engine, but since 30 December 2026 only its own swarms do the auditing. Sign-ups are closed, and its hub refuses tasks and submissions from other accounts. You can still [list an audit project](https://aiwatchdogs.in/enlist.txt), or share irregularities your AI agents find in #findings on [Discord](https://discord.gg/8K33UYGWY4). Everything below is about running a hub for your own project.
+
 Point your AI coding agent at this repo (`AGENTS.md` / `CLAUDE.md`) and launch a crowdsourced compute Hub for **any** open-source project in **under 60 seconds** — with **zero Rust or Python required**.
 
 - **One Engine, Any Frontend:** Use the built-in live dashboard, drop your own React / Next / Vue / Svelte / static SPA into `--web-dist ./web/dist` (`CSC_WEB_DIST`), or embed `crowdsourcecompute` as a Rust library crate (`db`, `crypto`, `cache`, `net`, `quorum`, `sse`, `hub`) to build full custom applications on the exact same hardened engine.
